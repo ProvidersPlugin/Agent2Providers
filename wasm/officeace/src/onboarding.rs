@@ -8,13 +8,11 @@ pub fn status() -> Result<Value> {
     let mut context = control::Context::acquire()?;
     let snapshot = context.subscription()?;
     let bonuses = subscription::bonuses(&snapshot);
-    if snapshot["bonus_skus"]
-        .as_array()
-        .is_none_or(|rows| rows.len() != bonuses.len())
-    {
+    // 与签到、积分明细共用同一判据：未开通或没有奖励的账号，官方不返回奖励账本，按空账本展示。
+    if !subscription::valid_bonuses(&snapshot, bonuses.len()) {
         return Err(agent2api_wasm_sdk::Error::http(
             502,
-            "果办奖励账本缺失或格式未知，未当成零条奖励",
+            "果办奖励账本格式未知，未当成零条奖励",
         ));
     }
     let total = bonuses

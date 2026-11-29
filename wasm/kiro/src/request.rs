@@ -1,5 +1,5 @@
 //! 组合已验证的Kiro消息、工具、思考与profile；不引全原生provider依赖。
-//! body与出站base64封装受16MiB ABI约束，10MiB JSON前置护栏避免封装后溢出。
+//! 请求体受插件通道单条消息上限约束；前置护栏按上限留出余量，避免封装后在传输环节溢出。
 
 use crate::{
     messages::{self, Entry},
@@ -11,6 +11,8 @@ pub struct Built {
     pub body: Value,
     pub split_thinking: bool,
 }
+/// 传输护栏：取插件通道的单条消息上限并留出一分封装余量，超过即在编码前返回可读的 413。
+pub const MAX_BODY: usize = agent2api_wasm_sdk::MAX_MESSAGE / 8 * 7;
 pub fn build(body: &Value, model: &str, profile: &str, record: &Value) -> Result<Built> {
     if !util::identifier(model, 256) {
         return Err(Error::http(400, "Kiro模型名无效"));
@@ -90,7 +92,7 @@ pub fn build(body: &Value, model: &str, profile: &str, record: &Value) -> Result
             out["additionalModelRequestFields"] = fields;
         }
     }
-    if agent2api_wasm_sdk::http::json_exceeds(&out, 14 * 1024 * 1024)? {
+    if agent2api_wasm_sdk::http::json_exceeds(&out, MAX_BODY)? {
         return Err(Error::http(
             413,
             "Kiro对话超过受控传输上限，请压缩历史或图片",

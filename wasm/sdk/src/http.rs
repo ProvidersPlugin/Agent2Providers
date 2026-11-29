@@ -16,7 +16,8 @@ pub struct Response {
 /// 普通内联发送会把整份正文变成字符串并做 Base64 编码，峰值内存占用数倍于原文；
 /// 大于阈值的正文自动走本通道（旧声明缺少 `resources.v1` 时回落内联），实例里只多一个 64 KiB 缓冲。
 const AUTO_RESOURCE_THRESHOLD: usize = 1024 * 1024;
-const AUTO_RESOURCE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// 与宿主单次调用的资源池对齐；超过它的正文在写入时分片失败，不会先在实例里拼出整份。
+const AUTO_RESOURCE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 pub fn open(method: &str, url: &str, headers: Value, body: Option<&Value>) -> Result<Response> {
     json_params(method, url, headers, body, None)

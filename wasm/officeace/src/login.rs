@@ -109,10 +109,15 @@ pub fn start(params: &Value) -> Result<Value> {
     )? {
         return Err(Error::http(409, "OfficeAce 登录流程已变化，请重新发起"));
     }
+    // allowed_hosts 必须为空（= 只放行任意 HTTPS 站点）：授权页在 auth.huaweicloud.com，
+    // 登录成功后要经华为账号 / SSO 中转，最后 302 到云端回调（endpoints::CALLBACK）——
+    // 云端正是在那里记下本流程轮询的授权码。桌面内嵌窗口按这张表拦导航，只列
+    // auth.huaweicloud.com 会把最后这一跳静默拦下：验证码输完页面不动、轮询一直
+    // 未就绪，而系统浏览器不受影响。HTTP 仍由壳侧限制为回环地址。
     Ok(
         json!({ "flow": flow, "url": url, "poll_interval_ms": INTERVAL,
         "instructions": instructions,
-        "external_browser": false, "allowed_hosts": ["auth.huaweicloud.com"],
+        "external_browser": false, "allowed_hosts": [],
         "login_ui": { "browserMode": "choice", "manualCallback": false, "callbackInput": "url", "cookieCapture": null, "captureCallback": false } }),
     )
 }

@@ -33,7 +33,8 @@ fn marker(value: &Value) -> String {
         v.starts_with("antigravity_")
             || matches!(
                 *v,
-                "credential_conflict"
+                "usage_verification_required"
+                    | "credential_conflict"
                     | "local_precondition"
                     | "plugin_resource_limit"
                     | "aborted"
@@ -192,21 +193,51 @@ fn reset(value: &Value) -> Option<i64> {
     .max()
 }
 
+fn has_reason(value: &Value, expected: &str) -> bool {
+    object(value)["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|detail| detail["reason"].as_str() == Some(expected))
+}
+
+fn has_validation_url(value: &Value) -> bool {
+    object(value)["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|detail| {
+            detail["metadata"]["validation_url"]
+                .as_str()
+                .or_else(|| detail["metadata"]["validationUrl"].as_str())
+                .is_some_and(|url| !url.trim().is_empty())
+        })
+}
+
+pub fn is_account_action(error: &Error) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some(
+            "antigravity_verification_required"
+                | "antigravity_service_restricted"
+                | "antigravity_account_action"
+                | "usage_verification_required"
+        )
+    )
+}
+
+pub fn is_verification_required(error: &Error) -> bool {
+    matches!(
+        error.code.as_deref(),
+        Some("antigravity_verification_required" | "usage_verification_required")
+    )
+}
+
 pub fn upstream(status: u16, value: &Value) -> Error {
     let own = marker(value);
     let message = text(value);
     let code = numeric_code(value);
     let semantic = util::text(object(value), &["status"]);
-    let permanent = object(value)["details"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|detail| {
-            matches!(
-                detail["reason"].as_str(),
-                Some("TOS_VIOLATION" | "VALIDATION_REQUIRED")
-            )
-        });
     let projected = code
         .and_then(|c| u16::try_from(c).ok())
         .filter(|c| (400..=599).contains(c));
@@ -223,6 +254,13 @@ pub fn upstream(status: u16, value: &Value) -> Error {
             _ => 502,
         })
     };
+    let verification_required = own == "antigravity_verification_required"
+        || own == "usage_verification_required"
+        || has_reason(value, "VALIDATION_REQUIRED")
+        || (status == 403
+            && (has_validation_url(value) || message.contains("verify your account")));
+    let service_restricted =
+        own == "antigravity_service_restricted" || has_reason(value, "TOS_VIOLATION");
     let (status, tag, detail) = if matches!(
         own.as_str(),
         "credential_conflict"
@@ -255,7 +293,19 @@ pub fn upstream(status: u16, value: &Value) -> Error {
             "antigravity_credentials",
             "Antigravity 登录凭据已失效，请续期或重新授权",
         )
-    } else if own == "antigravity_account_action" || permanent {
+    } else if verification_required {
+        (
+            403,
+            "antigravity_verification_required",
+            "Antigravity 要求完成官方账号验证，请在官方页面处理；自动续期无法解除",
+        )
+    } else if service_restricted {
+        (
+            403,
+            "antigravity_service_restricted",
+            "Antigravity 已限制该账号服务，请在官方页面处理；自动续期无法解除",
+        )
+    } else if own == "antigravity_account_action" {
         (
             403,
             "antigravity_account_action",

@@ -82,8 +82,11 @@ pub fn form(url: &str, fields: &[(&str, &str)], user_agent: &str) -> Result<Repl
     )
 }
 
+/// 请求信封的受控上限：与插件通道的单条消息上限、宿主单次调用的资源预算对齐。
+const MAX_ENVELOPE_BYTES: usize = agent2api_wasm_sdk::MAX_MESSAGE;
+
 /// 大信封分片序列化到当前调用资源，不分配另一份完整信封或Base64 ABI消息。
-/// 仍受入站 ABI 16MiB / 本模块 48MiB / 主机资源总量 96MiB 约束，超限明确失败。
+/// 仍受入站消息上限 / 本模块信封上限 / 主机单次调用资源总量约束，超限明确失败。
 pub fn stream(url: &str, headers: Value, body: &Value) -> Result<http::Response> {
     let resource = Resource::create("application/octet-stream")?;
     let mut writer = ResourceWriter {
@@ -137,7 +140,7 @@ impl ResourceWriter<'_> {
 impl std::io::Write for ResourceWriter<'_> {
     fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
         let length = bytes.len();
-        if self.total.saturating_add(length) > 48 * 1024 * 1024 {
+        if self.total.saturating_add(length) > MAX_ENVELOPE_BYTES {
             return Err(self.failed(
                 Error::http(413, "Antigravity 请求信封超过资源上限，未丢弃图片")
                     .with_code("plugin_resource_limit"),

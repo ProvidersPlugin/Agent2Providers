@@ -62,12 +62,23 @@ fn metadata() -> Value {
         meta,
         vec![
             class("quota", &[429], &["antigravity_quota"]),
-            class("auth", &[401], &["antigravity_credentials", "antigravity_eligibility", "antigravity_account_action"]),
+            class(
+                "auth",
+                &[401],
+                &[
+                    "antigravity_credentials",
+                    "antigravity_eligibility",
+                    "antigravity_verification_required",
+                    "antigravity_service_restricted",
+                    "antigravity_account_action",
+                ],
+            ),
             class("transient", &[500, 503, 504], &["antigravity_transient"]),
             class("content", &[], &["antigravity_content_blocked"]),
         ],
         vec![
-            rule("ag_account_action", "官方账号验证或受限（403）", "账号需要完成官方页面验证或订阅受限时，冷却该账号并切换其他账号。", "auth", &[403], "antigravity_account_action", "switch_account", "fixed", 1800, true, 7200, "account"),
+            rule("ag_verification_required", "官方账号待验证（403）", "账号需要完成官方页面验证时，冷却该账号并切换其他账号。", "auth", &[403], "antigravity_verification_required", "switch_account", "fixed", 1800, true, 7200, "account"),
+            rule("ag_account_action", "官方账号服务受限（403）", "账号在官方侧受限时，冷却该账号并切换其他账号。", "auth", &[403], "antigravity_service_restricted", "switch_account", "fixed", 1800, true, 7200, "account"),
         ],
     )
 }

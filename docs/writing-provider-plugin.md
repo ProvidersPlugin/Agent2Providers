@@ -1,0 +1,264 @@
+# 开发提供商插件（WASM）
+
+[English](./writing-provider-plugin.en.md) · **简体中文**
+
+本指南介绍如何为 **Agent2API** 开发独立 WebAssembly（`wasm32-unknown-unknown`）提供商插件——无论是向本仓库贡献新的 Agent 提供商，还是作为第三方开发者在自己的 GitHub 仓库中独立维护与发布。
+
+更完整的宿主能力清单与协议规范，可一并参阅主仓库文档：[Agent2API 提供商插件开发指南](https://github.com/aimod-cc/Agent2API/blob/main/docs/provider-plugins.md)。
+
+---
+
+## 1. 核心架构与安全边界
+
+Agent2API 的提供商插件采用**单提供商独立 WASM 包**架构：
+
+- **无 WASI 沙箱**：只允许编译为 `wasm32-unknown-unknown`，禁止任何 `wasi_snapshot_preview1` / `wasi:*` 导入，不能直接访问本机文件系统、环境变量或任意套接字。
+- **按能力与域名最小授权**：所有网络请求、账号读写、流式输出和登录交互都通过宿主能力完成，并在 `wasm.json` 中显式声明 `requires`（能力清单）与 `origins`（精确的 `https://host[:port]` 白名单，不支持通配符）。
+- **单包单提供商**：每个插件包只声明一个提供商身份，账号与模型完全隔离；禁止携带自定义 `ui/` 页面目录，登录表单由主程序在桌面端、网页端和移动端统一渲染。
+- **体积与资源限制**：ZIP 包最大 **24 MiB**，`.wasm` 文件最大 **16 MiB**，`memory_mib` 范围为 **8–256**（默认 `128`；主程序运行期为普通调用保底 `128`、为对话调用保底 `256`，并按入站消息体积放大，封顶 1 GiB）。主程序与插件之间的单条消息上限为 **128 MiB**，单次调用的资源池为 **128 MiB**；用旧版 SDK 构建、未上报上限的插件仍按 16 MiB 运行（详见[第 8 节](#8-协议变更记录)）。
+
+---
+
+## 2. 环境准备
+
+- Rust 1.88+，并安装 WebAssembly 编译目标：
+  ```bash
+  rustup target add wasm32-unknown-unknown
+  ```
+- Node.js 20+（用于本仓库打包脚本 `wasm/build.mjs`）。
+
+---
+
+## 3. 目录结构
+
+### 在本仓库中新增提供商
+
+在 `wasm/<provider>/` 下建立独立目录，并将该成员加入 `wasm/Cargo.toml` 的 `workspace.members`：
+
+```text
+wasm/<provider>/
+├─ Cargo.toml
+├─ pack.json
+├─ wasm.json
+├─ assets/
+│  └─ <provider>.svg    # 或 .png / .webp 图标
+└─ src/
+   └─ lib.rs
+```
+
+### 作为第三方独立仓库发布
+
+如果你希望使用 `#agent2api-plugin` 标签自动收录或支持 GitHub 直装，请将 `pack.json` 与 `wasm.json` 放在仓库**根目录**，并在 `Cargo.toml` 中通过 Git 引用本仓库的 `agent2api-wasm-sdk`：
+
+```text
+my-provider-plugin/
+├─ Cargo.toml
+├─ pack.json
+├─ wasm.json
+├─ assets/
+│  └─ my-provider.svg
+└─ src/
+   └─ lib.rs
+```
+
+---
+
+## 4. 清单文件
+
+### `pack.json`
+
+```json
+{
+  "id": "agent2api-wasm-myprovider",
+  "name": "MyProvider",
+  "description": "一句话说明支持的能力（如对话、登录、模型目录与额度查询）。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "license": "MIT",
+  "providers": [
+    {
+      "id": "myprovider",
+      "label": "MyProvider",
+      "order": 100,
+      "default_enabled": true
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "myprovider.wasm"
+  },
+  "icons": "assets",
+  "homepage": "https://github.com/your-org/agent2api-plugin-myprovider"
+}
+```
+
+- `id`：全局唯一包标识，建议使用 `agent2api-wasm-<name>`，只含小写字母、数字和连字符。
+- `protocol`：固定为 `1`。
+- `providers`：仅允许包含 **1** 个提供商对象；若属于网页端反代提供商，可额外设置 `"provider_category": "web"`（详见 `Agent2WebProviders`）。
+- 禁止在 `pack.json` 中声明 `ui` 字段，也禁止在包内放入 `ui/` 目录。
+
+### `wasm.json`
+
+```json
+{
+  "abi": 1,
+  "verified": false,
+  "requires": [
+    "http.v1",
+    "http.timeout.v1",
+    "accounts.cas.v1",
+    "accounts.identity.v1",
+    "clock.v1",
+    "catalog.v1",
+    "chat.stream.v1",
+    "login.forms.v1",
+    "errors.v1"
+  ],
+  "origins": [
+    "https://api.example.com"
+  ],
+  "memory_mib": 128,
+  "concurrency": 4
+}
+```
+
+- `abi`：固定为 `1`。
+- `verified`：完成真实账号全链路验收前必须保持 `false`，不得虚标。
+- `origins`：仅允许精确的 `https://` 源（不含路径、查询参数或通配符），插件发起的任何 HTTP 请求都必须在白名单内。
+- `requires`：仅声明实际使用到的能力；常用能力包括 `http.v1`、`http.timeout.v1`、`accounts.cas.v1`、`accounts.identity.v1`、`locks.v1`、`clock.v1`、`random.v1`、`state.v1`、`catalog.v1`、`catalog.accounts.v1`、`chat.stream.v1`、`login.forms.v1`、`login.interaction.v1`、`resources.v1`、`errors.v1`。
+
+---
+
+## 5. 最小代码骨架
+
+### `Cargo.toml`
+
+在本仓库 `wasm/<provider>/Cargo.toml` 中直接路径引用 SDK：
+
+```toml
+[package]
+name = "agent2api-wasm-myprovider"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+agent2api-wasm-sdk = { path = "../sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+在第三方独立仓库中，通过 Git 引用 `agent2api-wasm-sdk`：
+
+```toml
+[dependencies]
+agent2api-wasm-sdk = { git = "https://github.com/ProvidersPlugin/Agent2Providers.git", package = "agent2api-wasm-sdk" }
+```
+
+### `src/lib.rs`
+
+```rust
+use agent2api_wasm_sdk as sdk;
+use serde_json::{json, Value};
+
+fn handle(method: &str, params: Value) -> Result<Value, sdk::Error> {
+    match method {
+        "provider.manifest" => Ok(json!({
+            "id": "myprovider",
+            "label": "MyProvider",
+            "supports_chat": true,
+            "supports_models": true,
+            "supports_refresh": false,
+            "supports_usage": false,
+            "supports_checkin": false,
+            "supports_claims": false
+        })),
+        "models.list" => Ok(json!({
+            "models": [
+                { "id": "my-model-1", "label": "My Model 1" }
+            ]
+        })),
+        "chat.stream" => handle_chat_stream(params),
+        _ => Err(sdk::Error::unsupported(method)),
+    }
+}
+
+fn handle_chat_stream(_params: Value) -> Result<Value, sdk::Error> {
+    // 1. 从 params 中取出账号标识与请求内容
+    // 2. 通过 sdk::http 发起白名单内的上游请求
+    // 3. 通过 sdk::chat 推送流式增量文本 / 工具调用 / 用量，并返回结束状态
+    Ok(json!({ "finish_reason": "stop" }))
+}
+
+sdk::export_provider!(handle);
+```
+
+实际实现可直接参考本仓库内的精简范例：[`wasm/commandcode/src/lib.rs`](../wasm/commandcode/src/lib.rs)。
+
+---
+
+## 6. 编译、打包与本地验证
+
+### 在本仓库内构建
+
+```bash
+node wasm/build.mjs <provider>
+```
+
+产物会输出到 `wasm/dist/<id>-<version>-wasm32-unknown-unknown.zip` 及对应的 `.sha256` 文件。
+
+### 独立仓库手动构建与打包
+
+```bash
+cargo build --release --target wasm32-unknown-unknown
+# 将 target/wasm32-unknown-unknown/release/<crate>.wasm 重命名为 pack.json 中 entry 指定的文件名
+# 与 pack.json、wasm.json、assets/ 一起打平压缩为：
+# <id>-<version>-wasm32-unknown-unknown.zip
+```
+
+> 压缩包内 `pack.json`、`wasm.json` 和 `.wasm` 文件必须位于压缩包根层级（不要再多套一层顶层目录）。
+
+### 在 Agent2API 中测试
+
+打开 Agent2API → **插件** → **更多操作** → **从文件安装**，选择打包好的 `.zip`。安装前主程序会自动展示该插件声明的网络白名单和权限清单，确认安装后即可在 **账号** 页面添加测试账号。
+
+---
+
+## 7. 第三方发布与收录
+
+开发完成并测试通过后，有三种方式分发给所有 Agent2API 用户：
+
+1. **GitHub Topic 自动收录（推荐）**：
+   - 将 `pack.json` 与 `wasm.json` 放在 GitHub 公开仓库根目录；
+   - 发布正式 GitHub Release（版本号与 `pack.json` 一致，不能是 Draft/Prerelease），上传 `*-wasm32-unknown-unknown.zip`（建议附带同名 `.sha256`）；
+   - 为仓库添加 GitHub Topic：`agent2api-plugin`。Agent2API 后台定时巡检后会自动收录至社区插件目录。
+2. **GitHub 仓库直装**：用户可直接将你的仓库地址或 `owner/repo` 粘贴到 Agent2API 的 **插件 → 从 GitHub 仓库安装**。
+3. **自建自定义插件源**：提供符合 `schemaVersion: 1` 规范的静态 JSON 清单 URL，用户添加到 **自定义插件源** 后即可一键安装和接收更新（清单格式见[主仓库总览文档](https://github.com/aimod-cc/Agent2API/blob/main/docs/plugin-development.md)）。
+
+---
+
+## 8. 协议变更记录
+
+### 2026-11：单条消息上限由 16 MiB 提到 128 MiB
+
+**变更内容**
+
+- 主程序 ↔ 插件的单条消息上限（入站请求、插件输出、插件发起的宿主调用、宿主回应）：16 MiB → **128 MiB**。
+- `agent2api-wasm-sdk`：自身消息上限提到 128 MiB，自动资源通道的正文上限 64 → 128 MiB，新增 `a2a_message_limit` 导出（由 `sdk::export_provider!` 自动生成），主程序据此决定放行多大的消息。
+- 主程序：单次调用资源池 96 → 128 MiB；实例内存上限与入站计算额度改为随入站体积放大（内存封顶 1 GiB、计算额度封顶 64e9），大消息不再因为内存或额度不足而处理到一半失败。
+- 本仓库各插件：原先按 16 MiB 写死的传输护栏（Kiro、库库、Accio、千问办公、Qoder、Antigravity、Trae、WorkBuddy）改为引用 `agent2api_wasm_sdk::MAX_MESSAGE`。
+- 未调整：`pack.json` / `wasm.json` 格式、ABI（仍为 `1`）、`requires` 能力清单、包体限制、图片生成 / 编辑入口限制、CatPaw 受控轮次协议的内部预算。
+
+**生效版本**：主程序 3.6.1 之后的第一个发布版本，以及本仓库用新版 SDK 重新构建的插件（发版时在此处补上确切版本号）。
+
+**兼容性**
+
+- 旧插件 + 新主程序：行为不变，仍按 16 MiB 运行；超限请求在进入实例前被拦下，返回 413 / `plugin_request_too_large`，并提示更新插件。
+- 新插件 + 旧主程序：行为不变；旧主程序忽略新增的导出，仍按它自己的 16 MiB 上限约束。
+
+**第三方插件迁移**
+
+1. 用新版 `agent2api-wasm-sdk` 重新构建即可，无需修改业务代码；不要手写 `a2a_message_limit`。
+2. 自有传输护栏请引用 `agent2api_wasm_sdk::MAX_MESSAGE`，不要再写死 14 / 16 MiB。
+3. 大正文继续经 `resources.v1` 分片发送（在 `requires` 中声明）；SDK 在正文超过 1 MiB 时自动切换到资源通道。

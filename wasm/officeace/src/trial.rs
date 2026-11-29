@@ -30,7 +30,8 @@ pub fn readonly(credential: &Credentials) -> Result<Vec<Value>> {
     )?)
 }
 
-pub fn zero_order(context: &mut Context) -> Result<Value> {
+/// 校验官方仍把个人体验套餐标为零元一个月，返回下单用的产品标识；任何一项不符都不下单。
+pub fn priced(context: &mut Context) -> Result<String> {
     let offer = context.cloud("GET", PRICING, None)?;
     let rating = &offer["resource_rating"];
     if offer["sku_code"] != SKU
@@ -78,13 +79,16 @@ pub fn zero_order(context: &mut Context) -> Result<Value> {
         .as_str()
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| Error::http(502, "官方没有返回体验套餐产品标识，未提交订单"))?;
-    Ok(
-        json!({ "service_type": "hws.service.type.agentarts", "subscribe_period_type": 2,
+    Ok(id.to_string())
+}
+
+/// 声明清单取自云端最新返回并已全部同意；云端没有声明时为空数组（与官方客户端一致）。
+pub fn order(id: &str, agreements: Vec<Value>) -> Value {
+    json!({ "service_type": "hws.service.type.agentarts", "subscribe_period_type": 2,
         "subscribe_period_value": 1, "auto_renewal": 0, "auto_pay": 1,
         "subscribe_sku_info": { "subscribe_quantity": 1, "subscribe_sku_code": SKU,
             "subscribe_sub_product_code": TYPE, "subscribe_atomic_product_id": id },
-        "agreement_list": [{ "agree_declaration": 1, "version": "1.0", "privacy_statement": "/declaration/agentarts.html" }] }),
-    )
+        "agreement_list": agreements })
 }
 
 fn zero(value: &Value) -> bool {

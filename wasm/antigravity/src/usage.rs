@@ -8,7 +8,14 @@ use super::{
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 
 fn is_terminal_auth_error(error: &Error) -> bool {
-    error.status == Some(401) || error.code.as_deref() == Some("antigravity_account_action")
+    error.status == Some(401) || errors::is_account_action(error)
+}
+
+fn map_usage_error(mut error: Error) -> Error {
+    if errors::is_verification_required(&error) {
+        error.code = Some("usage_verification_required".into());
+    }
+    error
 }
 
 fn should_abort_usage(error: &Error) -> bool {
@@ -44,6 +51,10 @@ fn load_project_meta(body: &Value) -> (String, String, Option<Value>) {
 }
 
 pub fn query() -> Result<Value> {
+    query_inner().map_err(map_usage_error)
+}
+
+fn query_inner() -> Result<Value> {
     let record = refresh::ensure(false, None)?;
     let secret = credentials::parse(&record["secret"])?;
     let token = credentials::token(&secret)?;

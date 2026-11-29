@@ -104,10 +104,15 @@ fn row(
     value
 }
 
-/// 判断订阅响应中的 `bonus_skus` 是否可信：缺省或 null 在包含 `skus` 数组时视为空数组。
+/// 判断订阅响应中的 `bonus_skus` 是否可信：缺省或 null 时，只要带有套餐清单或明确的套餐状态，就按官方客户端的做法视为空数组。
 pub fn valid_bonuses(snapshot: &Value, parsed_count: usize) -> bool {
     match snapshot.get("bonus_skus") {
-        None | Some(Value::Null) => snapshot["skus"].is_array(),
+        None | Some(Value::Null) => {
+            snapshot["skus"].is_array()
+                || snapshot["subscribe_status"]
+                    .as_str()
+                    .is_some_and(|status| !status.trim().is_empty())
+        }
         Some(Value::Array(rows)) => rows.len() == parsed_count,
         Some(_) => false,
     }

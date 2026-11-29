@@ -1,5 +1,5 @@
 //! 官方图片分三档JSON请求；编辑图片为data URL数组，不是multipart。
-//! 公网图片只经resources.fetch-public；大base64入站16MiB限制仍待宿主资源化。
+//! 公网图片只经resources.fetch-public；入站大图受插件通道单条消息上限约束，尚未接入资源化入场。
 use super::{catalog, errors, headers, image_models, network, session};
 use agent2api_wasm_sdk::{self as sdk, images::Resource, json, Error, Result, Value};
 use base64::Engine;

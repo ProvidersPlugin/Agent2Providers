@@ -15,9 +15,13 @@ const IDENTITY_PREFIX: &str = "You are AutoClaw. Answer the user directly and co
 /// 外来身份句只改文本载体，长规则先于短规则；匹配忽略 ASCII 大小写。
 /// 固定规则来自既有实现和已核实公开修复，不处理用户/工具消息。
 const FOREIGN_IDENTITIES: &[(&str, &str)] = &[
-    // ── ZCode（长的在前）──
+    // ── ZCode（长的在前，含 #515 / plugins#1094 子代理身份句）──
     (
         "You are ZCode, an interactive coding agent",
+        "You are an interactive coding agent",
+    ),
+    (
+        "You are ZCode, an interactive agent",
         "You are an interactive coding agent",
     ),
     ("You are ZCode", "You are an interactive coding agent"),
@@ -37,11 +41,13 @@ const FOREIGN_IDENTITIES: &[(&str, &str)] = &[
     ),
     ("You are Codex", "You are a coding agent"),
     ("Codex CLI", "Codex command-line tool"),
-    // ── Claude 系（Claude Code 2.1.30x 起首句换成了 SDK 身份句，长在前）──
+    // ── Claude 系（Claude Code 2.1.30x SDK 身份句与子代理，长在前）──
     (
         "You are a Claude agent, built on Anthropic's Claude Agent SDK",
         "You are a coding assistant",
     ),
+    ("Anthropic's Claude Agent SDK", "the agent framework"),
+    ("the Claude Agent SDK", "the agent framework"),
     ("Claude Agent SDK", "the agent framework"),
     // Claude Code 的整句是 "You are Claude Code, Anthropic's official CLI tool for
     // Claude."；只改到「You are Claude Code」为止，后面的产品说明原样保留。
@@ -50,39 +56,86 @@ const FOREIGN_IDENTITIES: &[(&str, &str)] = &[
         "an agent for Claude Code",
         "an agent for a coding assistant",
     ),
-    // ── DeepSeek Harness（国际版，issue #10）──
+    // ── DeepSeek Harness（#729 / plugins#924：首句 + system 全文品牌遮蔽）──
+    (
+        "You are an AI agent, powered by DeepSeek Harness",
+        "You are a helpful coding assistant",
+    ),
     (
         "You are an AI agent powered by DeepSeek Harness",
-        "You are an AI agent powered by a local coding harness",
+        "You are a helpful coding assistant",
     ),
-    // 国际版 system 中后段也可能含该品牌；只改首句不足以兼容（plugins#924）。
-    ("DeepSeek Harness", "a local coding harness"),
-    // ── 其它 CLI / Agent 身份句（2026-11 照搬 magpie 的 autoclaw 改写清单）──
+    ("DeepSeek Harness", "local coding harness"),
+    // ── Cursor（#730：身份句与 IDE 专属描述，避免误伤 cursor 光标/游标词）──
+    (
+        "You operate exclusively in Cursor, the world's best IDE",
+        "You operate inside a local code editor",
+    ),
+    (
+        "You operate exclusively in Cursor",
+        "You operate inside a local code editor",
+    ),
+    ("operating in Cursor", "operating in a local code editor"),
+    ("running in Cursor", "running in a local code editor"),
+    ("powered by Cursor", "powered by a local assistant"),
+    ("an agent for Cursor", "an agent for a coding assistant"),
+    ("You are Cursor", "You are a coding agent"),
+    ("Cursor Agent", "the coding agent"),
+    ("Cursor IDE", "the local IDE"),
+    // ── 其它 CLI / Agent 身份句（参考 magpie-community/plugins 改写清单）──
     ("You are CodeBuddy Code", "You are a coding assistant"),
     ("You are Hermes Agent", "You are an agent"),
     ("You are Hermes", "You are an agent"),
+    ("Hermes Agent", "a coding agent"),
     ("You are Gemini CLI", "You are a coding agent"),
     ("You are Kimi Code CLI", "You are a coding agent"),
+    ("You are Kimi Code", "You are a coding agent"),
     ("You are Qwen Code", "You are a coding agent"),
     ("You are opencode", "You are a coding agent"),
-    ("You are Cursor", "You are a coding agent"),
     ("You are Cline", "You are a coding agent"),
     ("You are goose", "You are a coding agent"),
-    // ── 其它措辞：pi 的描述句、ZCode 的「powered by GLM-<版本>」开场白 ──
+    // ── pi 描述句 ──
     (
         "operating inside pi, a coding agent harness",
         "operating inside a coding agent harness",
     ),
-    (
-        "This conversation is powered by GLM",
-        "This conversation is powered by the GLM",
-    ),
 ];
 
-/// 未解析的 406 只说明上游拒收，不推导为额度或登录态失效。
+/// 通用「You are <角色> powered by / built by / released by ...」身份句触发动词。
+const AGENT_IDENTITY_VERBS: &[&str] = &[
+    "powered by ",
+    "built on ",
+    "built by ",
+    "created by ",
+    "developed by ",
+    "made by ",
+    "trained by ",
+    "released by ",
+];
+
+/// 仅当前缀为空或包含明确代理/模型角色词时才改写，避免误伤普通开发指令。
+const AGENT_ROLE_WORDS: &[&str] = &[
+    "agent",
+    "assistant",
+    "model",
+    "ai",
+    "llm",
+    "bot",
+    "copilot",
+    "grok",
+    "claude",
+    "gpt",
+    "gemini",
+    "deepseek",
+    "qwen",
+    "kimi",
+    "codex",
+];
+
+/// 未解析的 406 按内容策略拒收处理，不推导为额度或登录态失效。
 pub const UPSTREAM_406_HINT: &str = "；国际版上游拒收（406）且未给出原因。系统提示与请求头已按当前客户端规范处理，\
-不被接受的 max_tokens/max_completion_tokens 不会发送；如果仍复现，请提供脱敏请求以核对，或改用其它提供商。\
-不会把未知拒收当成额度不足或自动修改用户对话。";
+不被接受的 max_tokens/max_completion_tokens 不会发送；可尝试在设置页「网关 → 系统提示词」切到「替换」模式，\
+或提供脱敏后的系统提示以核对，亦可改用其它提供商。不会把未知拒收当成额度不足或自动修改用户对话。";
 
 /// 出站前规范化 body 里的系统提示词（**就地修改**）。
 ///
@@ -218,39 +271,231 @@ fn rewrite_identities(text: &mut String) {
             *text = next;
         }
     }
-    normalize_model_sentence(text);
+    rewrite_agent_identity_clause(text);
+    rewrite_glm_powered_by(text);
 }
 
-// 只处理已确认的 GLM 身份句式（plugins#924），模型ID、文件名和其它正文保持。
-fn normalize_model_sentence(text: &mut String) {
-    let needle = "powered by the model glm-";
-    let mut rest = text.as_str();
+/// 改写通用外来代理身份句（Cursor / DSH / Grok CLI / Fable 等）：
+/// `You are <最多 8 词含角色词> [,] (powered by|built on|...|released by) <至句末>`。
+/// 只改写 system / developer 文本且不依赖正则 crate，保持零 panic 与可控边界。
+fn rewrite_agent_identity_clause(text: &mut String) {
+    const PREFIX: &str = "you are ";
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
+    let mut emit_from = 0usize;
+    let mut cursor = 0usize;
     let mut changed = false;
-    while let Some(start) = find_ignore_ascii_case(rest, needle) {
-        let tail = &rest[start + needle.len()..];
-        let end = tail
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
-            .count();
-        if end == 0 {
-            out.push_str(&rest[..start + needle.len()]);
-            rest = tail;
+    while let Some(rel) = find_ignore_ascii_case(&text[cursor..], PREFIX) {
+        let start = cursor + rel;
+        if start > 0 && is_word_byte(bytes[start - 1]) {
+            cursor = start + PREFIX.len();
             continue;
         }
+        let line_end = find_line_end(bytes, start);
+        let after = &text[start + PREFIX.len()..line_end];
+        if let Some((clause_len, ended_with_period)) = match_agent_identity_tail(after) {
+            let clause_end = start + PREFIX.len() + clause_len;
+            out.push_str(&text[emit_from..start]);
+            out.push_str(if ended_with_period {
+                "You are a helpful coding assistant."
+            } else {
+                "You are a helpful coding assistant"
+            });
+            emit_from = clause_end;
+            cursor = clause_end;
+            changed = true;
+            continue;
+        }
+        cursor = start + PREFIX.len();
+    }
+    if changed {
+        out.push_str(&text[emit_from..]);
+        *text = out;
+    }
+}
+
+fn match_agent_identity_tail(after: &str) -> Option<(usize, bool)> {
+    let bytes = after.as_bytes();
+    let mut pos = 0usize;
+    let mut words = 0usize;
+    let mut has_role = false;
+    loop {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if words > 0 && pos < bytes.len() && bytes[pos] == b',' {
+            pos += 1;
+            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+        }
+        if words == 0 || has_role {
+            if let Some(verb) = AGENT_IDENTITY_VERBS
+                .iter()
+                .find(|verb| starts_with_ignore_ascii_case(&after[pos..], verb))
+            {
+                let (end, period) = find_sentence_end(bytes, pos + verb.len());
+                return Some((end, period));
+            }
+        }
+        if words >= 8 || pos >= bytes.len() {
+            return None;
+        }
+        let word_start = pos;
+        while pos < bytes.len() && is_identity_token_byte(bytes[pos]) {
+            pos += 1;
+        }
+        if pos == word_start {
+            return None;
+        }
+        let word = after[word_start..pos].trim_end_matches('.');
+        if AGENT_ROLE_WORDS
+            .iter()
+            .any(|role| word.eq_ignore_ascii_case(role))
+        {
+            has_role = true;
+        }
+        words += 1;
+    }
+}
+
+/// 中和带 `GLM-<版本>` 的来源声明句（#316 / #729 / plugins#466 / #924），
+/// 不影响路径、代码或配置里的普通模型名。
+fn rewrite_glm_powered_by(text: &mut String) {
+    for (needle, replacement, require_hyphen) in [
+        (
+            "this conversation is powered by glm",
+            "This conversation is powered by a coding model",
+            false,
+        ),
+        ("powered by the model glm-", "powered by a coding model", true),
+        ("powered by the glm-", "powered by a coding model", true),
+    ] {
+        if let Some(next) = replace_glm_phrase(text, needle, replacement, require_hyphen) {
+            *text = next;
+        }
+    }
+}
+
+fn replace_glm_phrase(
+    text: &str,
+    needle: &str,
+    replacement: &str,
+    require_hyphen: bool,
+) -> Option<String> {
+    find_ignore_ascii_case(text, needle)?;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(start) = find_ignore_ascii_case(rest, needle) {
+        let after_needle = &rest[start + needle.len()..];
+        let after_bytes = after_needle.as_bytes();
+        if !require_hyphen
+            && after_bytes
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        {
+            out.push_str(&rest[..start + needle.len()]);
+            rest = after_needle;
+            continue;
+        }
+        let mut consumed = 0usize;
+        if !require_hyphen && after_bytes.first() == Some(&b'-') {
+            consumed = 1 + consume_model_version(&after_needle[1..]);
+        } else if require_hyphen {
+            consumed = consume_model_version(after_needle);
+        }
+        consumed += consume_context_tier(&after_needle[consumed..]);
+        consumed += consume_trailing_model_word(&after_needle[consumed..]);
         out.push_str(&rest[..start]);
-        out.push_str("powered by the GLM-");
-        let version = tail[..end].trim_end_matches('.');
-        out.push_str(version);
-        out.push_str(" model");
-        out.push_str(&tail[version.len()..end]);
-        rest = &tail[end..];
+        out.push_str(replacement);
+        rest = &after_needle[consumed..];
         changed = true;
     }
     out.push_str(rest);
-    if changed {
-        *text = out;
+    changed.then_some(out)
+}
+
+fn consume_model_version(text: &str) -> usize {
+    let raw = text
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        .count();
+    text[..raw].trim_end_matches('.').len()
+}
+
+fn consume_context_tier(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
     }
+    if bytes.get(pos) != Some(&b'[') {
+        return 0;
+    }
+    let inner_start = pos + 1;
+    let mut end = inner_start;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+    {
+        end += 1;
+    }
+    if end > inner_start && bytes.get(end) == Some(&b']') {
+        end + 1
+    } else {
+        0
+    }
+}
+
+fn consume_trailing_model_word(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos == 0 || !starts_with_ignore_ascii_case(&text[pos..], "model") {
+        return 0;
+    }
+    let end = pos + 5;
+    if bytes.get(end).is_some_and(|byte| is_word_byte(*byte)) {
+        0
+    } else {
+        end
+    }
+}
+
+fn find_line_end(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|byte| matches!(byte, b'\r' | b'\n'))
+        .map(|offset| start + offset)
+        .unwrap_or(bytes.len())
+}
+
+fn find_sentence_end(bytes: &[u8], start: usize) -> (usize, bool) {
+    for idx in start..bytes.len() {
+        if bytes[idx] == b'.'
+            && bytes
+                .get(idx + 1)
+                .is_none_or(|next| !next.is_ascii_alphanumeric())
+        {
+            return (idx + 1, true);
+        }
+    }
+    (bytes.len(), false)
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    let haystack = text.as_bytes();
+    let needle = prefix.as_bytes();
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_identity_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'\'')
 }
 
 /// `from` 在 `text` 里的**全量**替换（忽略 ASCII 大小写）；一次都没命中返回
@@ -300,4 +545,48 @@ fn is_system_role(message: &Value) -> bool {
         .and_then(Value::as_str)
         .map(|role| role == "system" || role == "developer")
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize;
+    use serde_json::json;
+
+    #[test]
+    fn rewrites_cursor_dsh_zcode_and_glm_identities_without_touching_user() {
+        let mut body = json!({
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a powerful agentic AI coding assistant, powered by Claude 3.7 Sonnet. You operate exclusively in Cursor, the world's best IDE.\n\
+You are an AI agent, powered by DeepSeek Harness.\n\
+You are a coding agent powered by the glm-x-preview model.\n\
+The runtime context names the DeepSeek Harness implementation checkout.\n\
+You are an agent for ZCode CLI. You are Grok 4.7 released by xAI.\n\
+This conversation is powered by GLM-5.3-flash. Keep cursor position and glm-5.3 in config.json.\n\
+You are writing a web app built on React."
+                },
+                {
+                    "role": "user",
+                    "content": "DeepSeek Harness and You are Cursor should stay verbatim."
+                }
+            ]
+        });
+        normalize(&mut body);
+        let sys = body["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sys.starts_with(super::IDENTITY_LINE));
+        assert!(!sys.to_ascii_lowercase().contains("deepseek harness"));
+        assert!(!sys.to_ascii_lowercase().contains("powered by the glm-"));
+        assert!(!sys.to_ascii_lowercase().contains("powered by claude"));
+        assert!(!sys.to_ascii_lowercase().contains("in cursor"));
+        assert!(!sys.to_ascii_lowercase().contains("for zcode"));
+        assert!(!sys.to_ascii_lowercase().contains("grok 4.7 released by xai"));
+        assert!(!sys.to_ascii_lowercase().contains("powered by glm-5.3"));
+        assert!(sys.contains("Keep cursor position and glm-5.3 in config.json."));
+        assert!(sys.contains("You are writing a web app built on React."));
+        assert_eq!(
+            body["messages"][1]["content"],
+            "DeepSeek Harness and You are Cursor should stay verbatim."
+        );
+    }
 }

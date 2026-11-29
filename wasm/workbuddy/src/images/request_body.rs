@@ -12,8 +12,8 @@ const CHUNK: usize = 64 * 1024;
 const DECODE_CHUNK: usize = CHUNK / 4 * 3;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_INLINE_BYTES: usize = 14 * 1024 * 1024;
-// 对齐现有调用资源预算，不提高标准编辑入口的16/10/14MiB限制。
-const MAX_RESOURCE_BYTES: usize = 96 * 1024 * 1024;
+// 对齐宿主单次调用的资源预算；不提高标准编辑入口的16/10/14MiB限制。
+const MAX_RESOURCE_BYTES: usize = agent2api_wasm_sdk::MAX_MESSAGE;
 
 pub(super) struct References<'a> {
     images: &'a [Value],
@@ -176,7 +176,10 @@ impl Write for ResourceWriter<'_> {
         if self.failure.is_some() { return Err(io::Error::other("图片请求资源已停止写入")); }
         let length = bytes.len();
         let Some(total) = self.total.checked_add(length).filter(|total| *total <= MAX_RESOURCE_BYTES) else {
-            return Err(self.failed(Error::http(413, "WorkBuddy图片请求超过96MiB调用资源上限，未提交请求")));
+            return Err(self.failed(Error::http(
+                413,
+                format!("WorkBuddy图片请求超过{}MiB调用资源上限，未提交请求", MAX_RESOURCE_BYTES / (1024 * 1024)),
+            )));
         };
         while !bytes.is_empty() {
             let length = CHUNK.saturating_sub(self.buffer.len()).min(bytes.len());

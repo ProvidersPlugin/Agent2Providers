@@ -7,7 +7,8 @@ use super::{
 };
 use agent2api_wasm_sdk::{self as sdk, http, json, sse::SseDecoder, Error, Result, Value};
 
-const MAX_ENCODED: usize = 16 * 1024 * 1024;
+/// 编码后请求的受控传输容量，直接取插件通道的单条消息上限；原始请求体按 base64 膨胀留出三分余量。
+const MAX_ENCODED: usize = agent2api_wasm_sdk::MAX_MESSAGE;
 struct Failure {
     error: Error,
     started: bool,

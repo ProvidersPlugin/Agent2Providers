@@ -288,7 +288,8 @@ fn normalize_images(obj: &mut Value) -> Result<(), Error> {
                 .or_else(|| part.get("url").and_then(Value::as_str))
                 .ok_or_else(|| Error::http(400, "Trae 图片缺少有效地址"))?
                 .to_string();
-            if url.is_empty() || url.len() > 16 * 1024 * 1024 || url.chars().any(char::is_control) {
+            // 图片地址（内联 data URL）本身要装进调用消息，上限取插件通道的单条消息上限。
+            if url.is_empty() || url.len() > agent2api_wasm_sdk::MAX_MESSAGE || url.chars().any(char::is_control) {
                 return Err(Error::http(400, "Trae 图片地址无效或超过限制"));
             }
             let detail = part.pointer("/image_url/detail").cloned();

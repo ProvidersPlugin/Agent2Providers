@@ -21,7 +21,7 @@ pub mod monkeycode_checkin;
 pub mod verification;
 pub mod websocket;
 
-pub use abi::{allocate, dispatch};
+pub use abi::{allocate, dispatch, message_limit, MAX_MESSAGE};
 pub use serde_json::{json, Value};
 
 use serde::{Deserialize, Serialize};
@@ -143,6 +143,9 @@ macro_rules! export_provider {
     ($handler:path) => {
         #[no_mangle]
         pub extern "C" fn a2a_abi_version() -> i32 { $crate::ABI_VERSION }
+        /// 向宿主上报本插件的单条消息上限；宿主据此放行大消息，没有这个导出的旧插件仍按历史上限运行。
+        #[no_mangle]
+        pub extern "C" fn a2a_message_limit() -> i32 { $crate::message_limit() }
         #[no_mangle]
         pub extern "C" fn a2a_alloc(length: i32) -> i32 { $crate::allocate(length) }
         #[no_mangle]

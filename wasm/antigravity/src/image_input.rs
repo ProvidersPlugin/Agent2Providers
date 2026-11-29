@@ -1,5 +1,5 @@
 //! 图片输入只生成已确认 inlineData 形状。公网图片用宿主受控无凭证下载；不静默丢图。
-//! 大Base64入站仍受主程序16MiB消息上限；本包能资源化出站，不能扩大入站ABI。
+//! 入站大图仍受主程序单条消息上限约束；本包能资源化出站，不能扩大入站消息上限。
 
 use agent2api_wasm_sdk::{images::Resource, json, Error, Result, Value};
 use base64::Engine;

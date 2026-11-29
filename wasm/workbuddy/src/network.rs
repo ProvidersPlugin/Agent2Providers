@@ -47,8 +47,8 @@ pub fn open(
         e
     })
 }
-/// 对话正文的最大字节数：与图片编辑入口的内联数据上限一致。
-const MAX_CHAT_BODY: usize = 14 * 1024 * 1024;
+/// 对话正文的最大字节数：与插件通道的单条消息上限对齐，宿主固定入口按同一上限校验。
+const MAX_CHAT_BODY: usize = agent2api_wasm_sdk::MAX_MESSAGE;
 /// 中小正文直接内联发出以兼容旧版宿主固定入口，大正文走分片资源通道避免撑爆实例内存。
 const INLINE_CHAT_BODY: usize = 4 * 1024 * 1024;
 

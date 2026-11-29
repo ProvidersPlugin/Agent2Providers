@@ -8,7 +8,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::HashMap;
 use url::Url;
 
-const MAX_JSON: usize = 14 * 1024 * 1024;
+/// 上游请求的传输护栏：取插件通道的单条消息上限并留出一分封装余量；内联图片数据同样受它约束。
+const MAX_JSON: usize = agent2api_wasm_sdk::MAX_MESSAGE / 8 * 7;
 
 fn bad(message: &str) -> Error {
     Error::http(400, message)
@@ -389,11 +390,14 @@ pub fn build(body: &Value, entry: &Value, credential: &Credentials) -> Result<Va
             output["reasoning_effort"] = json!(effort);
         }
     }
-    // body 再 base64 封装后必须小于 16 MiB；不是图片资源化入站的替代品。
+    // 请求体受插件通道单条消息上限约束；这不是图片资源化入站的替代品。
     if http::json_exceeds(&output, MAX_JSON)? {
         return Err(Error::http(
             413,
-            "Accio 含图片的上游请求超过 14 MiB，受宿主 16 MiB 消息封装限制",
+            format!(
+                "Accio 含图片的上游请求超过 {} MiB 的受控传输上限",
+                MAX_JSON / (1024 * 1024)
+            ),
         )
         .with_code("plugin_request_too_large"));
     }

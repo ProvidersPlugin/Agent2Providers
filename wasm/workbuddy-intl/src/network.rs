@@ -41,8 +41,8 @@ pub fn open(
         e
     })
 }
-/// 对话正文的最大字节数：与图片编辑入口的内联数据上限一致。
-const MAX_CHAT_BODY: usize = 14 * 1024 * 1024;
+/// 对话正文的最大字节数：与插件通道的单条消息上限对齐。
+const MAX_CHAT_BODY: usize = agent2api_wasm_sdk::MAX_MESSAGE;
 fn chat_transport_error(mut error: Error) -> Error {
     let preserve = matches!(
         error.code.as_deref(),

@@ -1,5 +1,5 @@
 //! 四档分类：鉴权拒绝、已确认额度码/HTTP 429、内容策略、其余 fatal。
-//! 国际版已复现 810000 免费额度和 810001 高负载；403 不能一律当登录失效。
+//! 国际版已复现 810000 免费额度和 810001 高负载；403 不能一律当登录失效，空 406 按内容策略拒收处理。
 //! 证据：magpie-community/plugins#367 的 0.2.22 双架构回执与 #924。
 use super::{prompt, util};
 use agent2api_wasm_sdk::{json, Error, Value};
@@ -140,7 +140,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
         )
     } else if status == 406 && raw.is_empty() {
         (
-            "fatal",
+            "content_blocked",
             406,
             format!("AutoClaw 上游拒收请求{}", prompt::UPSTREAM_406_HINT),
         )
@@ -174,4 +174,20 @@ pub fn event(error: &Error) -> Value {
     json!({ "error": { "message": error.message, "status": error.status.unwrap_or(502), "code": error.code,
         "upstreamCode": error.upstream_code, "type": if error.status == Some(401) { "authentication_error" }
             else if error.status == Some(429) { "rate_limit_error" } else { "upstream_error" } } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify, failure};
+    use agent2api_wasm_sdk::Value;
+
+    #[test]
+    fn empty_406_classifies_as_content_blocked() {
+        let class = classify(406, &Value::Null);
+        assert_eq!(class["kind"], "content_blocked");
+        assert_eq!(class["status"], 406);
+        let err = failure(406, &Value::Null);
+        assert_eq!(err.status, Some(406));
+        assert_eq!(err.code.as_deref(), Some("content_filter"));
+    }
 }

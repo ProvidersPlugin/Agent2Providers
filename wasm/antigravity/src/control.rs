@@ -73,8 +73,7 @@ pub fn fetch_for_project_with_transport_failures(
         };
         let removed_project_header = reply.status == 403
             && !project.is_empty()
-            && errors::upstream(reply.status, &reply.body).code.as_deref()
-                != Some("antigravity_account_action");
+            && !errors::is_account_action(&errors::upstream(reply.status, &reply.body));
         if removed_project_header {
             check()?;
             let retried = client::post(&url, endpoints::headers(&token, "", plane, false)?, &body);
@@ -99,8 +98,8 @@ pub fn fetch_for_project_with_transport_failures(
         }
         if !(200..300).contains(&reply.status) || errors::failed(&reply.body) {
             last = errors::upstream(reply.status, &reply.body);
-            // 仅令牌失效或上游要求账号核验时立即中止；主机级 400/403/404/429/5xx 继续尝试下一个环境。
-            if reply.status == 401 || last.code.as_deref() == Some("antigravity_account_action") {
+            // 仅令牌失效或上游要求账号核验/限制时立即中止；主机级 400/403/404/429/5xx 继续尝试下一个环境。
+            if reply.status == 401 || errors::is_account_action(&last) {
                 return Err(last);
             }
             continue;

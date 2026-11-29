@@ -55,7 +55,7 @@ pub fn get(c: &Credentials, url: &str) -> Result<Value> {
     )
 }
 pub fn post(url: &str, headers: Value, body: &Value, secrets: &[&str]) -> Result<Value> {
-    if http::json_exceeds(body, 14 * 1024 * 1024)? {
+    if http::json_exceeds(body, crate::request::MAX_BODY)? {
         return Err(
             Error::http(413, "Kiro 请求超过受控传输上限").with_code("plugin_request_too_large")
         );

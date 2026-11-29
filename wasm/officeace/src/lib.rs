@@ -69,9 +69,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             params["payload"]["locale"].as_str().unwrap_or("zh-CN"),
         )),
         "admin.action" if params["action"] == "subscription.preview" => activation::preview(),
-        "admin.action" if params["action"] == "subscription.ensure" => {
-            activation::ensure(params["payload"]["confirmAgreements"] == true)
-        }
+        "admin.action" if params["action"] == "subscription.ensure" => activation::ensure(&params["payload"]),
         "admin.action" if params["action"] == "quota.sources" => {
             Ok(subscription::sources(&params["payload"]))
         }

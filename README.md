@@ -1,6 +1,6 @@
 # Agent2Providers
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [Writing a Provider Plugin](./docs/writing-provider-plugin.en.md)
 
 **Provider Enhancement** (提供商增强) is the official provider plugin for [Agent2API](https://github.com/aimod-cc/Agent2API).
 It supplies provider-specific sign-in and account import, model requests, credential

@@ -1,5 +1,5 @@
 //! 官方图片分三档JSON请求；编辑图片为data URL数组，不是multipart。
-//! 编辑正文分片写调用资源，避免二次base64信封；标准入站14MiB及RPC16MiB限制不变。
+//! 编辑正文分片写调用资源，避免二次base64信封；标准入站14MiB限制不变。
 mod request_body;
 
 use super::{catalog, errors, headers, image_models, network, session};

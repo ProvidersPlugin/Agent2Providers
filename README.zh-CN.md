@@ -1,6 +1,6 @@
 # Agent2Providers
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [开发提供商插件](./docs/writing-provider-plugin.md)
 
 **提供商增强**是 [Agent2API](https://github.com/aimod-cc/Agent2API) 的官方提供商插件，扩展账号登录与导入、模型调用、
 凭证续期、模型目录、余额查询和签到等能力，具体功能以各提供商的支持情况为准。

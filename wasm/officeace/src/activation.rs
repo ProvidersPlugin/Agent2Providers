@@ -83,10 +83,13 @@ fn preview_inner(credential: &Credentials) -> Result<Value> {
                     "官方已有历史套餐记录，这里不会重复购买或续费",
                 ));
             }
-            Ok(view(
+            let mut result = view(
                 "inactive",
                 "尚未开通套餐，可确认服务协议后开通零元体验套餐，不自动续费",
-            ))
+            );
+            // 声明清单由云端动态给出，交给界面逐条展示；查询只读，不签署。
+            result["agreements"] = json!(agreement::preview(credential));
+            Ok(result)
         }
         Some("EXPIRED") => Ok(view(
             "expired",
@@ -100,9 +103,11 @@ fn preview_inner(credential: &Credentials) -> Result<Value> {
     }
 }
 
-pub fn ensure(consent: bool) -> Result<Value> {
+pub fn ensure(payload: &Value) -> Result<Value> {
+    let consent = payload["confirmAgreements"] == true;
+    let consented = agreement::consented(payload);
     let (before, _) = account::snapshot()?;
-    let result = ensure_inner(consent);
+    let result = ensure_inner(consent, &consented);
     result.map_err(|mut error| {
         errors::redact(&mut error, &before["secret"]);
         if let Ok((latest, _)) = account::snapshot() {
@@ -112,7 +117,7 @@ pub fn ensure(consent: bool) -> Result<Value> {
     })
 }
 
-fn ensure_inner(consent: bool) -> Result<Value> {
+fn ensure_inner(consent: bool, consented: &[agreement::Consent]) -> Result<Value> {
     let (_, initial) = account::snapshot()?;
     if initial.control().is_err() {
         return Ok(report("skipped", "缺少套餐开通凭据，请网页登录补齐授权"));
@@ -167,9 +172,9 @@ fn ensure_inner(consent: bool) -> Result<Value> {
     }
     verify_identity(&context)?;
     // 在任何协议写入之前就确认零价；写协议之后再验一次，防止价格/销售周期改变。
-    trial::zero_order(&mut context)?;
-    agreement::confirm(&mut context)?;
-    let body = trial::zero_order(&mut context)?;
+    trial::priced(&mut context)?;
+    let agreements = agreement::settle(&mut context, consented)?;
+    let body = trial::order(&trial::priced(&mut context)?, agreements);
     let latest = context.subscription()?;
     if latest["subscribe_status"] == "SUBSCRIBED" {
         return Ok(report("already_active", "套餐已开通，无需重复操作"));

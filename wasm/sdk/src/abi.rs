@@ -1,6 +1,11 @@
 use crate::{json, Error, Result, Value};
 
-const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+/// 单条消息上限（字节），与宿主通道的四个方向共用：入站请求、插件输出、插件发起的宿主调用与宿主回应。
+/// 宿主在实例化后通过 `a2a_message_limit` 读取它，再决定放不放行大消息。
+pub const MAX_MESSAGE: usize = 128 * 1024 * 1024;
+
+/// `a2a_message_limit` 的返回值：本插件能接受的单条消息上限。旧宿主不调用它，仍按旧宿主自己的上限约束。
+pub fn message_limit() -> i32 { MAX_MESSAGE as i32 }
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "agent2api")]

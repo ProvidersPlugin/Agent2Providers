@@ -4,6 +4,9 @@
 use crate::{credentials::Credentials, endpoints, errors};
 use agent2api_wasm_sdk::{http, json, Error, Result, Value};
 
+/// 传输护栏：取插件通道的单条消息上限并留出一分封装余量，超过即在编码前返回可读的 413。
+const MAX_BODY: usize = agent2api_wasm_sdk::MAX_MESSAGE / 8 * 7;
+
 pub fn headers(c: &Credentials) -> Value {
     json!({ "Cookie": c.cookie(), "User-Agent": endpoints::USER_AGENT,
         "Referer": format!("{}/genflowpro", endpoints::BASE), "Origin": endpoints::BASE,
@@ -49,7 +52,7 @@ pub fn get(url: &str, headers: Value, secrets: &[&str]) -> Result<Value> {
     )
 }
 pub fn post(url: &str, headers: Value, body: &Value, secrets: &[&str]) -> Result<Value> {
-    if http::json_exceeds(body, 14 * 1024 * 1024)? {
+    if http::json_exceeds(body, MAX_BODY)? {
         return Err(
             Error::http(413, "库库请求超过受控传输上限").with_code("plugin_request_too_large")
         );

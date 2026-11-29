@@ -1,4 +1,4 @@
-//! Loomy 生图及参考图编辑都调用 /images/generations，保留官方用途/追踪头。
+//! Loomy 生图及参考图编辑都调用 /images/generations，沿用会话追踪并固定生图用途。
 //! 编辑将 images[].image_url 内联图转为 data URL 数组。大图入站仍受宿主 ABI 限制。
 //! 上游默认签名 URL 由受控公共资源下载，无 token 的公开出口，不开放任意 HTTP。
 
@@ -25,6 +25,7 @@ pub fn generate(mut params: Value, editing: bool) -> Result<Value> {
         .and_then(|object| object.remove("headers"))
         .unwrap_or(Value::Null);
     let mut body = sdk::take_body(&mut params).unwrap_or(Value::Null);
+    let conversation = params["session"].as_str().unwrap_or("").to_string();
     drop(params);
     if !body.is_object() {
         return Err(Error::http(400, "Loomy 图片请求体必须是 JSON 对象"));
@@ -83,7 +84,7 @@ pub fn generate(mut params: Value, editing: bool) -> Result<Value> {
     let response = http::open(
         "POST",
         &format!("{MODEL_BASE}/images/generations"),
-        headers::build(&session, &client_headers, true)?,
+        headers::build(&session, &client_headers, true, &conversation)?,
         Some(&body),
     )
     .map_err(|_| uncertain("请求传输失败"))?;

@@ -192,7 +192,7 @@ pub fn forward(mut params: Value) -> Result<()> {
     body["stream"] = json!(true);
     let anthropic = models::protocol(&model, &session)? == "anthropic";
     super::history::adapt(&mut body, &model)?;
-    let mut headers = headers::build_with_session(&session, &client_headers, false, &conversation)?;
+    let mut headers = headers::build(&session, &client_headers, false, &conversation)?;
     let path = if anthropic {
         body = protocol::request("anthropic", &body, &model)?;
         headers["anthropic-version"] = json!("2023-06-01");

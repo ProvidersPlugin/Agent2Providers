@@ -49,12 +49,12 @@ fn open_stream(session: &session::Session, headers: Value, body: &Value) -> Resu
 }
 
 pub fn forward(params: &Value) -> Result<()> {
-    let session = session::ensure(false)?;
     let model = params["body"]["model"]
         .as_str()
         .filter(|model| !model.trim().is_empty())
         .ok_or_else(|| Error::http(400, "小浣熊请求缺少模型名"))?;
     let mut body = reasoning::normalize(&params["body"], model)?;
+    let session = session::ensure(false)?;
     body["stream"] = json!(true);
     if !body["stream_options"].is_object() {
         body["stream_options"] = json!({});

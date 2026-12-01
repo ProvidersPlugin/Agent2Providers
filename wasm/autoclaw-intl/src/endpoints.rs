@@ -10,6 +10,7 @@ pub const DESKTOP_ID: &str = "autoclaw-intl-desktop";
 pub const ID_PREFIX: &str = "intl-user-";
 pub const CLIENT_VERSION: &str = "1.18.5";
 pub const CHAT_VERSION: &str = "2.0.3";
+pub const CARD_VERSION: &str = "2.6.1";
 pub const MAX_TOKEN: usize = 32 * 1024;
 pub const REFRESH_MARGIN: i64 = 300_000;
 pub const HOURLY_REFRESH: i64 = 3_600_000;

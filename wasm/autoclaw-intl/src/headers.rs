@@ -8,6 +8,8 @@ const APP_ID: &str = "100003";
 const APP_KEY: &str = "38d2391985e2369a5fb8227d8e6cd5e5";
 const OPENAI_VERSION: &str = "6.26.0";
 const NODE_VERSION: &str = "v24.18.0";
+const CHECKIN_CHROME: &str = "152.0.7977.130";
+const CHECKIN_ELECTRON: &str = "44.7.0";
 
 fn platform() -> Result<&'static str> {
     match sdk::host("runtime.platform", json!({}))?.as_str() {
@@ -56,6 +58,38 @@ pub fn active(token: &str) -> Result<Value> {
         "X-Product": "autoclaw", "X-Auth-Appid": APP_ID, "X-Auth-TimeStamp": timestamp,
         "X-Auth-Sign": sign, "X-Trace-Id": util::random_hex(16)?, "X-Lang": "zh-CN",
         "X-Channel": "AutoClaw20", "Authorization": format!("Bearer {token}") }))
+}
+pub fn checkin_card(token: &str) -> Result<Value> {
+    let token = util::strip_bearer(token);
+    util::token_valid(&token, false)?;
+    let (timestamp, sign) = signed_parts()?;
+    let version = endpoints::CARD_VERSION;
+    let host_platform = platform()?;
+    let os = match host_platform {
+        "mac" => "Macintosh; Intel Mac OS X 10_15_7",
+        "win" => "Windows NT 10.0; Win64; x64",
+        _ => "X11; Linux x86_64",
+    };
+    let tm = if host_platform == "mac" { "mac" } else { "win" };
+    let ua = format!(
+        "Mozilla/5.0 ({os}) AppleWebKit/537.36 (KHTML, like Gecko) zwork/{version} Chrome/{CHECKIN_CHROME} Electron/{CHECKIN_ELECTRON} Safari/537.36"
+    );
+    Ok(json!({
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": ua,
+        "X-Version": version,
+        "X-Tm": tm,
+        "X-Product": "autoclaw",
+        "X-Auth-Appid": APP_ID,
+        "X-Auth-TimeStamp": timestamp,
+        "X-Auth-Sign": sign,
+        "X-Lang": "zh-CN",
+        "X-Channel": "official",
+        "X-Request-ID": util::uuid()?,
+        "x-trace-id": util::uuid()?,
+        "Authorization": format!("Bearer {token}")
+    }))
 }
 pub fn chat(token: &str, route: &str, session: &str, input: &Value) -> Result<Value> {
     let token = util::strip_bearer(token);

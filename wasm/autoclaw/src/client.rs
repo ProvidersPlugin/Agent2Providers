@@ -17,6 +17,15 @@ pub fn request(
 ) -> Result<Reply> {
     request_with_headers(method, path, headers::signed(token)?, body, operation)
 }
+pub fn card_request(
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+    operation: &str,
+) -> Result<Reply> {
+    request_with_headers(method, path, headers::checkin_card(token)?, body, operation)
+}
 fn request_with_headers(
     method: &str,
     path: &str,

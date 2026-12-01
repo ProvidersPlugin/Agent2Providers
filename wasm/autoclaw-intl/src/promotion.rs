@@ -4,15 +4,20 @@
 use super::{account, client, util};
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 
-const PATH: &str = "/agent-assetmgr/api/v1/ledgers_std?asset_type=point&wallet_type=all&cursor=&page_size=50&flow_direction=income";
+pub const PATH: &str = "/agent-assetmgr/api/v1/ledgers_std?asset_type=point&wallet_type=all&cursor=&page_size=50&flow_direction=income";
+
+pub fn fetch_income_entries(secret: &Value) -> Result<Vec<Value>> {
+    let payload = client::get(PATH, &account::access(secret), "积分收入流水查询")?;
+    client::business(&payload, "查询积分收入流水")?;
+    payload["data"]["entries"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| Error::http(502, "AutoClaw 积分收入流水没有有效 entries 数组"))
+}
 
 pub fn inspect(secret: &Value) -> Result<Value> {
-    let payload = client::get(PATH, &account::access(secret), "活动奖励查询")?;
-    client::business(&payload, "查询活动奖励")?;
+    let entries = fetch_income_entries(secret)?;
     let today = util::day()?;
-    let entries = payload["data"]["entries"]
-        .as_array()
-        .ok_or_else(|| Error::http(502, "AutoClaw 活动流水没有有效 entries 数组"))?;
     let matched = entries
         .iter()
         .filter(|entry| is_reward(entry))
@@ -82,7 +87,7 @@ fn summary(entry: &Value) -> Value {
     })
 }
 
-fn is_reward(entry: &Value) -> bool {
+pub fn is_reward(entry: &Value) -> bool {
     let metadata = &entry["metadata"];
     let event = util::text(metadata, &["event_type"]);
     if ["autoclaw_user_active", "autoclaw_user_signup_day", "autoclaw_weekly_perks"]
@@ -109,18 +114,6 @@ pub fn activate(secret: &Value) -> Result<()> {
         &json!({ "source_id": "autoclaw", "device_id": account::device(secret) }),
     )?;
     client::strict_business(&payload, "触发登录活跃")
-}
-pub fn attach(mut claim: Value, reward: Value) -> Value {
-    if reward["granted"] == true {
-        if let Some(points) = util::integer(&reward["points"]).filter(|points| *points > 0) {
-            let message = util::text(&claim, &["msg"]);
-            if !message.is_empty() {
-                claim["msg"] = json!(format!("{message}（活动福利 +{points} 已到账）"));
-            }
-        }
-    }
-    claim["promotionReward"] = reward;
-    claim
 }
 
 #[cfg(test)]

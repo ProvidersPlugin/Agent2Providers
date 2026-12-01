@@ -5,6 +5,8 @@ mod account;
 mod campaigns;
 mod chat;
 mod checkin;
+mod checkin_card;
+mod checkin_observe;
 mod client;
 mod config;
 mod desktop;
@@ -39,7 +41,7 @@ fn metadata() -> Value {
             { "kind": "desktop", "button": "导入本机登录态", "hint": "读取所连接网关电脑的官方登录态；续期与安全写回需在插件设置中另行授权，未授权时仍只读" }],
         "account_features": { "usage": true, "credit_detail": true, "identifier": ["userId"],
             "expiry": ["expiresAt", "tokenExpiresAt"] },
-        "checkin": { "description": "官方客户端每日签到任务，并核对登录活跃活动奖励", "modes": ["checkin"], "daily": true },
+        "checkin": { "description": "官方客户端连续签到卡片与每日签到任务，核对积分到账并检查登录活跃活动奖励", "modes": ["checkin"], "daily": true },
         "settings_schema": config::schema(), "settings_group": { "label": "AutoClaw 国内版" }, "default_models": models::defaults() });
     attach(meta, vec![], vec![])
 }
@@ -60,7 +62,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "models.list" => models::cached(),
         "models.refresh" => models::refresh(&params),
         "usage.query" => usage::query(),
-        "checkin.claim" => checkin::claim(),
+        "checkin.claim" => checkin::claim(&params),
         "claim.status" => campaigns::preview(),
         "claim" => campaigns::claim(params["claim"].as_str().unwrap_or("")),
         "conversation" => {

@@ -7,7 +7,7 @@ use crate::{
 use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 
 pub fn forward(mut params: Value) -> Result<Value> {
-    let account = Account::current()?;
+    let mut account = Account::current()?;
     account.readable()?;
     let requested = params["wire_model"]
         .as_str()
@@ -107,7 +107,8 @@ pub fn forward(mut params: Value) -> Result<Value> {
             "CodeArts 请求约 {size_mib:.1} MiB，超过上游 10 MiB 上限；请压缩上下文或新建会话后重试"
         )));
     }
-    account.unchanged()?;
+    account.sync_unchanged()?;
+    account.readable()?;
     let session = sdk::host("codearts.session.open", json!({}))?;
     let mut started = false;
     let outcome = (|| {
@@ -144,7 +145,8 @@ pub fn forward(mut params: Value) -> Result<Value> {
             domainless: false,
             headers,
         };
-        account.unchanged()?;
+        account.sync_unchanged()?;
+        account.readable()?;
         let headers = signer::signed_request("POST", &target, &account.credential, &bytes)?;
         let mut response = sdk::http::open_raw("POST", &target.url(), headers, Some(&bytes))
             .map_err(errors::transport)?;

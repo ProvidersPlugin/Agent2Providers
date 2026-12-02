@@ -30,7 +30,7 @@ pub const MODEL_BASE: &str = "https://loomyad.xunfei.cn/api/v1";
 pub const CLIENT_VERSION: &str = "0.9.39";
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class};
+    use sdk::error_rules::{attach, class, rule};
     let meta = json!({
         "id": ID, "label": "Loomy", "order": 5,
         "capabilities": {
@@ -52,9 +52,23 @@ fn metadata() -> Value {
             class("balance", &[402], &["loomy_balance"]),
             class("rate_limit", &[429], &["loomy_quota"]),
             class("auth", &[401], &["loomy_authentication", "020002", "100002", "20002"]),
+            class("auth", &[], &["loomy_account_disabled", "100003"]),
             class("content", &[], &["loomy_content_blocked"]),
         ],
-        vec![],
+        vec![rule(
+            "loomy_account_disabled",
+            "账号已被停用（403）",
+            "上游返回账号已被停用（100003）时按整个账号长期冷却并立即切换其他可用账号。",
+            "auth",
+            &[403],
+            "loomy_account_disabled",
+            "switch_account",
+            "fixed",
+            3600,
+            true,
+            86400,
+            "account",
+        )],
     )
 }
 

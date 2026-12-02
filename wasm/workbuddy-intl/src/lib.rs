@@ -48,7 +48,7 @@ fn metadata() -> Value {
             class("transient", &[], &["14003", "6001", "6002", "6005", "6006"]),
             class("quota", &[], &["14001", "14012", "14013", "14014", "14015", "14016", "14017", "14018", "14019", "10105"]),
             class("auth", &[401], &["12153", "11140"]),
-            class("content", &[], &["11128", "workbuddy_content_blocked"]),
+            class("content", &[], &["11128", "11\u{2D}128", "workbuddy_content_blocked"]),
             class("bad_request", &[400, 413, 422], &["11115", "11101", "11133", "11158"]),
         ],
         vec![

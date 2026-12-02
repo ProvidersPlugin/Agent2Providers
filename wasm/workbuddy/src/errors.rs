@@ -2,16 +2,25 @@
 use super::util;
 use agent2api_wasm_sdk::{self as sdk, json, Error, Value};
 
+/// 上游「内容/通道拦截」的带横杠业务码文本（等同 11128）；用 `\u{2D}` 防止误改写为减号或范围符。
+const CHANNEL_REFUSED_CODE: &str = "11\u{2D}128";
+
+fn parse_code(value: &Value) -> Option<i64> {
+    util::integer(value).or_else(|| {
+        (value.as_str().map(str::trim) == Some(CHANNEL_REFUSED_CODE)).then_some(11_128)
+    })
+}
+
 pub fn code(value: &Value) -> Option<i64> {
     business(value, 6)
-        .and_then(|v| util::integer(&v["code"]))
-        .or_else(|| util::integer(&value["code"]))
+        .and_then(|v| parse_code(&v["code"]))
+        .or_else(|| parse_code(&value["code"]))
 }
 fn business(value: &Value, depth: usize) -> Option<&Value> {
     if depth == 0 {
         return None;
     }
-    if util::integer(&value["code"]).is_some_and(|code| code >= 1000) {
+    if parse_code(&value["code"]).is_some_and(|code| code >= 1000) {
         return Some(value);
     }
     [
@@ -216,4 +225,30 @@ pub fn policy(status: u16, body: &Value) -> Value {
 }
 pub fn retry(_status: u16, _body: &Value, _attempt: usize, _budget: usize) -> Value {
     json!({ "action": "default" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphenated_11_128_code_is_classified_as_content_blocked() {
+        let body = json!({ "code": "11-128", "msg": "blocked by security policy" });
+        assert_eq!(code(&body), Some(11_128));
+        assert!(failed(200, &body));
+        let class = classify(400, &body);
+        assert_eq!(class["kind"], "content_blocked");
+        assert_eq!(class["upstream_code"], 11_128);
+        let err = upstream(400, &body, &[]);
+        assert_eq!(err.code.as_deref(), Some("workbuddy_content_blocked"));
+        assert_eq!(err.upstream_code, Some(11_128));
+    }
+
+    #[test]
+    fn nested_11_128_ignores_outer_zero_code() {
+        let body = json!({ "code": "0", "data": { "code": "11-128", "msg": "unapproved channel" } });
+        assert_eq!(code(&body), Some(11_128));
+        assert_eq!(message(&body), "unapproved channel");
+        assert_eq!(classify(400, &body)["kind"], "content_blocked");
+    }
 }

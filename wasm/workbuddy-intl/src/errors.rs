@@ -2,16 +2,25 @@
 use super::util;
 use agent2api_wasm_sdk::{self as sdk, json, Error, Value};
 
+/// 上游「内容/通道拦截」的带横杠业务码文本（等同 11128）；用 `\u{2D}` 防止误改写为减号或范围符。
+const CHANNEL_REFUSED_CODE: &str = "11\u{2D}128";
+
+fn parse_code(value: &Value) -> Option<i64> {
+    util::integer(value).or_else(|| {
+        (value.as_str().map(str::trim) == Some(CHANNEL_REFUSED_CODE)).then_some(11_128)
+    })
+}
+
 pub fn code(value: &Value) -> Option<i64> {
     business(value, 6)
-        .and_then(|v| util::integer(&v["code"]))
-        .or_else(|| util::integer(&value["code"]))
+        .and_then(|v| parse_code(&v["code"]))
+        .or_else(|| parse_code(&value["code"]))
 }
 fn business(value: &Value, depth: usize) -> Option<&Value> {
     if depth == 0 {
         return None;
     }
-    if util::integer(&value["code"]).is_some_and(|code| code >= 1000) {
+    if parse_code(&value["code"]).is_some_and(|code| code >= 1000) {
         return Some(value);
     }
     [
@@ -208,4 +217,25 @@ pub fn policy(status: u16, body: &Value) -> Value {
 }
 pub fn retry(_status: u16, _body: &Value, _attempt: usize, _budget: usize) -> Value {
     json!({ "action": "default" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyphenated_11_128_code_respects_content_and_channel_rules() {
+        let content_body = json!({ "code": "0", "data": { "code": "11-128", "msg": "blocked by security policy" } });
+        assert_eq!(code(&content_body), Some(11_128));
+        assert!(failed(200, &content_body));
+        let class = classify(400, &content_body);
+        assert_eq!(class["kind"], "content_blocked");
+        assert_eq!(class["upstream_code"], 11_128);
+
+        let rejected_body = json!({ "code": "11-128", "msg": "request illegal" });
+        assert!(channel_rejected(&rejected_body));
+        let fatal_class = classify(400, &rejected_body);
+        assert_eq!(fatal_class["kind"], "fatal");
+        assert_eq!(fatal_class["upstream_code"], 11_128);
+    }
 }

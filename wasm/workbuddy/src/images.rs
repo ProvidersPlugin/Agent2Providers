@@ -10,6 +10,22 @@ fn uncertain() -> Error {
     Error::http(502, "WorkBuddy图片结果未确认，未自动重新提交以免重复扣费")
         .with_code("image_output_uncertain")
 }
+fn download_failed(error: Error) -> Error {
+    let status = match error.code.as_deref() {
+        Some("timeout") => 504,
+        _ => error
+            .status
+            .filter(|status| (400..600).contains(status))
+            .unwrap_or(502),
+    };
+    let detail = error.message.trim();
+    let message = if detail.is_empty() {
+        "WorkBuddy已生成图片，但下载图片失败，未自动重新提交以免重复扣费".to_string()
+    } else {
+        format!("WorkBuddy已生成图片，但下载图片失败（未自动重新提交以免重复扣费）：{detail}")
+    };
+    Error::http(status, message).with_code("image_download_failed")
+}
 fn mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -136,8 +152,10 @@ pub fn generate(params: &Value, editing: bool) -> Result<Value> {
         .ok_or_else(uncertain)?;
     let mut images = Vec::new();
     for row in rows {
-        let resource = if let Some(url) = row["url"].as_str().filter(|s| !s.is_empty()) {
-            Resource::fetch_public(url).map_err(|_| uncertain())?
+        let mut image = if let Some(url) = row["url"].as_str().filter(|s| !s.is_empty()) {
+            Resource::fetch_public(url)
+                .and_then(Resource::image_result)
+                .map_err(download_failed)?
         } else if let Some(encoded) = row["b64_json"].as_str() {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
@@ -145,11 +163,10 @@ pub fn generate(params: &Value, editing: bool) -> Result<Value> {
             let resource =
                 Resource::create(mime(&bytes).ok_or_else(uncertain)?).map_err(|_| uncertain())?;
             resource.append(&bytes).map_err(|_| uncertain())?;
-            resource
+            resource.image_result().map_err(|_| uncertain())?
         } else {
             return Err(uncertain());
         };
-        let mut image = resource.image_result().map_err(|_| uncertain())?;
         if let Some(prompt) = row.get("revised_prompt") {
             image["revised_prompt"] = prompt.clone();
         }

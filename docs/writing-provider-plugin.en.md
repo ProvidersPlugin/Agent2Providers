@@ -205,11 +205,17 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 
 1. **GitHub Topic Auto-Discovery (Recommended)**: Put `pack.json` and `wasm.json` at the repo root, publish a non-draft/non-prerelease GitHub Release with `*-wasm32-unknown-unknown.zip` (and optional `.sha256`), and tag the repository with topic **`agent2api-plugin`**.
 2. **Direct GitHub Install**: Users can paste `owner/repo` or your repository URL into **Plugins → Install from GitHub**.
-3. **Custom Plugin Source**: Host a static `schemaVersion: 1` catalog JSON file (format documented in the [Agent2API Plugin Development Overview](https://github.com/aimod-cc/Agent2API/blob/main/docs/plugin-development.md)).
+3. **Custom Plugin Source**: Host a static `schemaVersion: 2` (backward-compatible with `schemaVersion: 1`) catalog JSON file (format documented in the [Agent2API Plugin Development Overview](https://github.com/aimod-cc/Agent2API/blob/main/docs/plugin-development.md)).
 
 ---
 
 ## 8. Protocol Change Log
+
+### After `3.6.2-beta.2` — Unified Catalog & `schemaVersion: 2` Across All 3 Plugin Types
+
+- **What changed**: `#agent2api-plugin` auto-discovery (`community-plugins.json`, `schemaVersion: 2`), direct GitHub installation, and Custom Plugin Sources (`schemaVersion: 1` or `2`) now support all three categories (`agent`/`web`, `scheduled_task`, `local_collector`). Legacy `community-wasm.json` (`schemaVersion: 1`) continues serving provider-only items for older clients.
+- **Effective from**: First Agent2API release after `3.6.2-beta.2`.
+- **Compatibility & migration**: 100% backward-compatible with all existing third-party provider plugins and `schemaVersion: 1` custom sources; no repository or build changes are needed for providers.
 
 ### 2026-11 — Single message limit raised from 16 MiB to 128 MiB
 

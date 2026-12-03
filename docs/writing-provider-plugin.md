@@ -234,11 +234,17 @@ cargo build --release --target wasm32-unknown-unknown
    - 发布正式 GitHub Release（版本号与 `pack.json` 一致，不能是 Draft/Prerelease），上传 `*-wasm32-unknown-unknown.zip`（建议附带同名 `.sha256`）；
    - 为仓库添加 GitHub Topic：`agent2api-plugin`。Agent2API 后台定时巡检后会自动收录至社区插件目录。
 2. **GitHub 仓库直装**：用户可直接将你的仓库地址或 `owner/repo` 粘贴到 Agent2API 的 **插件 → 从 GitHub 仓库安装**。
-3. **自建自定义插件源**：提供符合 `schemaVersion: 1` 规范的静态 JSON 清单 URL，用户添加到 **自定义插件源** 后即可一键安装和接收更新（清单格式见[主仓库总览文档](https://github.com/aimod-cc/Agent2API/blob/main/docs/plugin-development.md)）。
+3. **自建自定义插件源**：提供符合 `schemaVersion: 2`（向下兼容 `schemaVersion: 1`）规范的静态 JSON 清单 URL，用户添加到 **自定义插件源** 后即可一键安装和接收更新（清单格式见[主仓库总览文档](https://github.com/aimod-cc/Agent2API/blob/main/docs/plugin-development.md)）。
 
 ---
 
 ## 8. 协议变更记录
+
+### 2026-12（3.6.2-beta.2 之后）：社区目录与自定义插件源全面支持三类插件
+
+- **变更内容**：`#agent2api-plugin` 自动收录、社区目录（主清单切换为 `community-plugins.json`，`schemaVersion: 2`）以及自定义插件源清单支持全部三类插件（提供商 `agent`/`web`、定时任务 `scheduled_task`、本机采集 `local_collector`）；旧版客户端使用的 `community-wasm.json`（`schemaVersion: 1`）保留，仅返回提供商插件。
+- **生效版本**：主程序 `3.6.2-beta.2` 之后的发布版本及同步更新后的社区巡检服务。
+- **兼容性与迁移**：对已有提供商插件与 `schemaVersion: 1` 自定义插件源 **100% 向后兼容**，提供商仓库与构建流程无需任何修改。
 
 ### 2026-11：单条消息上限由 16 MiB 提到 128 MiB
 

@@ -1,0 +1,83 @@
+name: build-wasm-officeace
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '插件版本号 (留空则使用仓库内 wasm/officeace/pack.json 的版本)'
+        required: false
+        type: string
+  push:
+    branches:
+      - fix/officeace-agreement
+      - main
+    tags:
+      - 'wasm-officeace-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Resolve version
+        id: ver
+        working-directory: wasm/officeace
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ inputs.version }}" ]]; then
+            V="${{ inputs.version }}"
+          elif [[ "$GITHUB_REF" == refs/tags/wasm-officeace-v* ]]; then
+            V="${GITHUB_REF_NAME#wasm-officeace-v}"
+          else
+            V="$(python3 -c "import json;print(json.load(open('pack.json'))['version'])")"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          python3 -c "import json,re,sys;v=sys.argv[1];p='pack.json';d=json.load(open(p));d['version']=v;open(p,'w').write(json.dumps(d,indent=2,ensure_ascii=False)+'\n');c=open('Cargo.toml').read();c=re.sub(r'^version\s*=\s*\"[^\"]*\"','version = \"'+v+'\"',c,count=1,flags=re.M);open('Cargo.toml','w').write(c);print('pack/cargo version ->',v)" "$V"
+
+      - name: Build wasm
+        working-directory: wasm
+        run: cargo build --release --target wasm32-unknown-unknown -p agent2api-wasm-officeace
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          V="${{ steps.ver.outputs.version }}"
+          rm -rf .tmp/pack && mkdir -p .tmp/pack/assets
+          cp wasm/officeace/pack.json .tmp/pack/
+          if [ -f wasm/officeace/wasm.json ]; then cp wasm/officeace/wasm.json .tmp/pack/; fi
+          cp wasm/officeace/assets/* .tmp/pack/assets/
+          cp wasm/target/wasm32-unknown-unknown/release/agent2api_wasm_officeace.wasm .tmp/pack/officeace.wasm
+          cd .tmp/pack && zip -r "../../officeace-${V}.zip" .
+          cd ../..
+          ls -l "officeace-${V}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: officeace-${{ steps.ver.outputs.version }}
+          path: officeace-${{ steps.ver.outputs.version }}.zip
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          V="${{ steps.ver.outputs.version }}"
+          FLAGS=""
+          case "$V" in
+            *-*) FLAGS="--prerelease" ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" "officeace-$V.zip" \
+            --title "officeace $V" \
+            --notes "officeace wasm plugin $V. Built by GitHub Actions from ${{ github.sha }}." \
+            $FLAGS

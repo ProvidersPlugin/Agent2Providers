@@ -23,6 +23,12 @@ pub fn oauth(token: Option<&str>) -> Value {
     value
 }
 
+pub fn settlement(token: &str) -> Value {
+    json!({"accept": "application/json", "content-type": "application/json",
+        "user-agent": format!("Trae/{}", endpoints::IDE_VERSION),
+        "authorization": format!("Cloud-IDE-JWT {token}")})
+}
+
 pub fn chat(secret: &Value, stream: bool) -> Result<Value> {
     let token = credentials::token(secret)?;
     let request = util::uuid()?;

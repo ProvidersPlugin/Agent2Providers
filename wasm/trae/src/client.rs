@@ -26,6 +26,13 @@ pub fn post(url: &str, headers: Value, body: &Value) -> Result<Reply> {
     read(http::open("POST", url, headers, Some(body)).map_err(errors::transport)?)
 }
 
+pub fn post_timeout(url: &str, headers: Value, body: &Value, timeout_ms: u64) -> Result<Reply> {
+    read(
+        http::open_timeout("POST", url, headers, Some(body), timeout_ms)
+            .map_err(errors::transport)?,
+    )
+}
+
 impl Reply {
     pub fn accepted(self) -> Result<Value> {
         if !(200..300).contains(&self.status) || errors::failed(&self.body) {

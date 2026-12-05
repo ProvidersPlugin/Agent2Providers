@@ -20,6 +20,7 @@ mod models;
 mod payload;
 mod profile;
 mod refresh;
+mod settlement;
 mod stream;
 mod usage;
 mod usage_packs;

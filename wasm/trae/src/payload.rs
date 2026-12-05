@@ -28,6 +28,7 @@ pub struct Prepared {
     asked_effort: Option<String>,
     has_images: bool,
     images_normalized: bool,
+    turn_id: Option<(String, String)>,
 }
 
 impl Prepared {
@@ -116,7 +117,28 @@ impl Prepared {
             asked_effort,
             has_images,
             images_normalized: false,
+            turn_id: None,
         })
+    }
+
+    fn bind_turn(
+        &mut self,
+        route: &Route,
+        random: impl FnOnce() -> Result<String, Error>,
+    ) -> Result<(), Error> {
+        let request_id = match &self.turn_id {
+            Some((function, id)) if function == &route.function => id.clone(),
+            _ => random()?,
+        };
+        self.turn_id = Some((route.function.clone(), request_id.clone()));
+        if let Some(out) = self.body.as_object_mut() {
+            out.insert("function".to_string(), json!(route.function));
+            out.insert("config_name".to_string(), json!(route.config_name));
+            out.insert("model".to_string(), json!(route.config_name));
+            out.insert("request_id".to_string(), json!(request_id.clone()));
+            out.insert("session_id".to_string(), json!(request_id));
+        }
+        Ok(())
     }
 
     /// 仅就地覆写当前候选通道的顶层标量字段，不克隆 messages / tools。
@@ -137,7 +159,7 @@ impl Prepared {
             normalize_images(&mut self.body)?;
             self.images_normalized = true;
         }
-        let request_id = super::util::uuid()?;
+        self.bind_turn(route, super::util::uuid)?;
         if let Some(out) = self.body.as_object_mut() {
             out.insert("function".to_string(), json!(route.function));
             out.insert("config_name".to_string(), json!(route.config_name));
@@ -150,7 +172,6 @@ impl Prepared {
                     out.remove("model_name");
                 }
             }
-            out.insert("request_id".to_string(), json!(request_id));
             let output = match (self.asked_max_tokens, route.max_tokens) {
                 (Some(asked), Some(native)) => Some(asked.min(native)),
                 (Some(asked), None) => Some(asked),
@@ -188,6 +209,37 @@ impl Prepared {
             }
         }
         Ok(&self.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_binding_uses_one_isolated_billing_id_for_request_and_session() {
+        let input = json!({"model": "deepseek-v4.1-flash-max", "messages": [{"role": "user", "content": "hello"}]});
+        let mut prepared = Prepared::new(input, "stable-conversation").expect("valid request");
+        let route = Route {
+            config_name: "deepseek-v4.1-flash".into(),
+            function: "chat_v3".into(),
+            model_name: Some("deepseek-v4.1-flash__max".into()),
+            max_tokens: Some(128),
+            max_window: None,
+            supports_images: None,
+            reasoning: Vec::new(),
+        };
+        prepared
+            .bind_turn(&route, || Ok("turn-1".into()))
+            .expect("first bind");
+        let first = prepared.body.clone();
+        prepared
+            .bind_turn(&route, || Ok("turn-2".into()))
+            .expect("same route keeps id");
+        assert_eq!(first["request_id"], "turn-1");
+        assert_eq!(first["session_id"], "turn-1");
+        assert_eq!(first["session_id"], prepared.body["session_id"]);
+        assert_ne!(first["session_id"], "stable-conversation");
     }
 }
 
@@ -289,7 +341,10 @@ fn normalize_images(obj: &mut Value) -> Result<(), Error> {
                 .ok_or_else(|| Error::http(400, "Trae 图片缺少有效地址"))?
                 .to_string();
             // 图片地址（内联 data URL）本身要装进调用消息，上限取插件通道的单条消息上限。
-            if url.is_empty() || url.len() > agent2api_wasm_sdk::MAX_MESSAGE || url.chars().any(char::is_control) {
+            if url.is_empty()
+                || url.len() > agent2api_wasm_sdk::MAX_MESSAGE
+                || url.chars().any(char::is_control)
+            {
                 return Err(Error::http(400, "Trae 图片地址无效或超过限制"));
             }
             let detail = part.pointer("/image_url/detail").cloned();
@@ -512,9 +567,8 @@ fn normalize_tool_results(obj: &mut Value) {
                     }
                 }
                 for field in ["content", "tool_calls"] {
-                    if let Some(Value::Array(mut incoming)) = message
-                        .as_object_mut()
-                        .and_then(|map| map.remove(field))
+                    if let Some(Value::Array(mut incoming)) =
+                        message.as_object_mut().and_then(|map| map.remove(field))
                     {
                         if !incoming.is_empty() {
                             match last.get_mut(field) {

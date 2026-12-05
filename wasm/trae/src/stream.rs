@@ -12,6 +12,7 @@ pub struct Output {
     pub terminal: bool,
     pub failure: Option<Error>,
     usage: Option<Value>,
+    pub settlement: Option<Value>,
     reasoning: String,
     reasoning_chars: usize,
     last_reasoning: String,
@@ -71,7 +72,11 @@ impl JsonBalance {
     }
 
     fn maybe_complete(&self) -> bool {
-        self.has_non_ws && !self.malformed && !self.in_string && self.braces == 0 && self.brackets == 0
+        self.has_non_ws
+            && !self.malformed
+            && !self.in_string
+            && self.braces == 0
+            && self.brackets == 0
     }
 }
 
@@ -388,6 +393,7 @@ impl Output {
             terminal: false,
             failure: None,
             usage: None,
+            settlement: None,
             reasoning: String::new(),
             reasoning_chars: 0,
             last_reasoning: String::new(),
@@ -404,6 +410,13 @@ impl Output {
             self.started = true;
         }
         Ok(())
+    }
+
+    pub fn settle_usage(&mut self, turn_id: &str, secret: &Value) {
+        let Some(usage) = self.usage.take() else {
+            return;
+        };
+        self.usage = Some(super::settlement::recover(secret, turn_id, &usage));
     }
 
     fn frame(&mut self, delta: Value, finish: Option<&str>, only_usage: bool) -> Result<()> {
@@ -554,9 +567,9 @@ impl Output {
                 if !id.is_empty() || upstream_index.is_some() {
                     return None;
                 }
-                self.tool_calls.iter_mut().rposition(|old| {
-                    (name.is_empty() || old.name == name) && !old.is_complete()
-                })
+                self.tool_calls
+                    .iter_mut()
+                    .rposition(|old| (name.is_empty() || old.name == name) && !old.is_complete())
             });
             let index = match index {
                 Some(index) => index,
@@ -698,6 +711,12 @@ impl Output {
                     self.fail(Error::http(502, "Trae 结束前没有返回有效回答"))?;
                 }
                 if self.failure.is_none() {
+                    if let Some(context) = self.settlement.take() {
+                        self.settle_usage(
+                            context["turn_id"].as_str().unwrap_or(""),
+                            &context["secret"],
+                        );
+                    }
                     let reason = if reason == "stop" && self.tools_seen {
                         "tool_calls"
                     } else {

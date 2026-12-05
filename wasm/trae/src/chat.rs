@@ -5,7 +5,7 @@ use super::{
     account, client, credentials, endpoints, errors, events::Decoder, headers, models, payload,
     refresh, stream::Output, util,
 };
-use agent2api_wasm_sdk::{self as sdk, http, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 use sha2::Digest;
 
 struct HashWriter<'a>(&'a mut sha2::Sha256);
@@ -129,13 +129,13 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
-    let session = session(&params, &record)?;
+    let _stable_session = session(&params, &record)?;
     let raw_body = sdk::take_body(&mut params).unwrap_or(Value::Null);
     drop(params);
     if routes.is_empty() {
         return Err(Error::http(404, "Trae 没有可用的模型通道"));
     }
-    let mut prepared = payload::Prepared::new(raw_body, &session)?;
+    let mut prepared = payload::Prepared::new(raw_body, "")?;
     let mut last = Error::http(404, "Trae 没有可用的模型通道");
     for route in routes {
         let body = match prepared.for_route(&route) {
@@ -162,6 +162,8 @@ pub fn forward(mut params: Value) -> Result<()> {
                 .unwrap_or("")
                 .contains("application/json");
             let mut output = Output::new(&shown)?;
+            output.settlement =
+                Some(json!({"secret": secret.clone(), "turn_id": body["request_id"].clone()}));
             let result = if !(200..300).contains(&status) || json_response {
                 match client::read(response) {
                     Ok(reply) => Err(errors::upstream(status, &reply.body)),

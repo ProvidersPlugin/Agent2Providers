@@ -25,8 +25,20 @@ fn field(text: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 pub fn parse(payload: &Value, name: Option<&str>) -> Result<Value> {
-    if !payload.is_object() || payload.to_string().len() > endpoints::MAX_CREDENTIALS {
-        return Err(Error::http(400, "国际版凭据必须为不超过256KiB的JSON对象"));
+    if payload.is_array() {
+        return Err(Error::http(
+            400,
+            "WorkBuddy 国际版凭据格式不正确：仅支持单个账号的 JSON 对象（以 { 开头），不支持列表/数组（以 [ 开头）",
+        ));
+    }
+    if !payload.is_object() {
+        return Err(Error::http(
+            400,
+            "WorkBuddy 国际版凭据格式不正确：内容必须是单个账号的 JSON 对象（以 { 开头）",
+        ));
+    }
+    if payload.to_string().len() > endpoints::MAX_CREDENTIALS {
+        return Err(Error::http(400, "WorkBuddy 国际版凭据内容超过 256 KiB 上限"));
     }
     let edition = util::text(payload, &["edition"]);
     if !edition.is_empty()

@@ -211,6 +211,12 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 
 ## 8. Protocol Change Log
 
+### After `3.6.2-beta.2` — Official Antigravity ACP Host Capability (`antigravity.acp.v1`)
+
+- **What changed**: Added the provider-restricted host capability `antigravity.acp.v1` (exclusive to the official `antigravity` provider; requires `accounts.cas.v1`, `chat.stream.v1`, `catalog.v1`, `login.forms.v1`) and the matching `agent2api_wasm_sdk::antigravity_acp` module. The official `wasm/antigravity` plugin now delegates chat streaming, client tool calls (via the host's built-in loopback MCP bridge), model listing (`agy models`), usage queries (`agy usage --json`), official token refresh, and official login (`agy acp --login`) to the verified unmodified `agy` CLI with per-account isolated `--gemini_dir` directories, clearing `origins` and removing direct CloudCode reverse proxy and direct image generation/editing while seamlessly reusing stored OAuth credentials (returning `antigravity_scope_relogin` if upstream enforces the `aicode` scope on legacy 6-scope tokens). `pack.json` / `wasm.json` schemas, ABI (`1`), and all generic capabilities are unchanged.
+- **Effective from**: First Agent2API host release after `3.6.2-beta.2`, paired with `agent2api-wasm-antigravity` rebuilt against the updated SDK (pin exact versions on release).
+- **Compatibility & migration**: 100% backward-compatible for all third-party and other official plugins (no changes needed; third-party plugins must not declare `antigravity.acp.v1`). Update the Agent2API host before updating to the new Antigravity plugin; existing stored Antigravity accounts are reused without recreating them.
+
 ### After `3.6.2-beta.2` — Unified Catalog & `schemaVersion: 2` Across All 3 Plugin Types
 
 - **What changed**: `#agent2api-plugin` auto-discovery (`community-plugins.json`, `schemaVersion: 2`), direct GitHub installation, and Custom Plugin Sources (`schemaVersion: 1` or `2`) now support all three categories (`agent`/`web`, `scheduled_task`, `local_collector`). Legacy `community-wasm.json` (`schemaVersion: 1`) continues serving provider-only items for older clients.

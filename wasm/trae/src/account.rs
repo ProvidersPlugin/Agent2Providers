@@ -58,8 +58,11 @@ pub fn normalized(mut secret: Value, source: &str, name: Option<&str>) -> Result
 
 fn parse_text(text: &str) -> Result<Value> {
     let text = text.trim();
-    if text.is_empty() || text.len() > 256 * 1024 {
-        return Err(Error::http(400, "Trae 凭据文本为空或超过限制"));
+    if text.is_empty() {
+        return Err(Error::http(400, "Trae 凭据内容为空"));
+    }
+    if text.len() > 256 * 1024 {
+        return Err(Error::http(400, "Trae 凭据内容超过 256 KiB 上限"));
     }
     if text.starts_with('{') {
         serde_json::from_str(text).map_err(|_| Error::http(400, "Trae 凭据 JSON 格式无效"))

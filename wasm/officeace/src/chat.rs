@@ -1,9 +1,129 @@
 //! 上游原生 Chat：保留工具、多模态、思考及 usage 字段，不复制协议转换树。
-//! max_tokens>=16 追加1024并按DeepSeek/GLM硬上限裁剪；不剥参重试、不自动注入thinking。
+//! max_tokens / max_completion_tokens >= 16 按思考档位或显式预算追加推理余量，并按 DeepSeek/GLM 硬上限裁剪；
+//! 不剥参重试、不自动注入 thinking。
 //! 必须收到真实 DONE；审核 finish_reason=content_filter 转失败，不把固定话术当成功。
 
 use super::{account, client, credentials::Credentials, errors, util};
 use agent2api_wasm_sdk::{self as sdk, json, protocol, sse::SseDecoder, Error, Result, Value};
+
+const TINY_MAX_TOKENS: i64 = 16;
+const SHORT_MAX_TOKENS: i64 = 1024;
+const DEEPSEEK_MAX_TOKENS: i64 = 393_216;
+const GLM_MAX_TOKENS: i64 = 131_072;
+
+const ALLOWANCE_MINIMAL: i64 = 1_024;
+const ALLOWANCE_SHORT_DEFAULT: i64 = 4_096;
+const ALLOWANCE_LOW: i64 = 8_192;
+const ALLOWANCE_MEDIUM: i64 = 16_384;
+const ALLOWANCE_HIGH: i64 = 32_768;
+const ALLOWANCE_MAX: i64 = 49_152;
+const MAX_EXPLICIT_ALLOWANCE: i64 = 131_072;
+
+fn is_disabled_label(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "off" | "none" | "disabled"
+    )
+}
+
+fn read_effort(body: &Value) -> Option<String> {
+    for value in [
+        &body["reasoning_effort"],
+        &body["reasoningEffort"],
+        &body["reasoning"]["effort"],
+        &body["output_config"]["effort"],
+        &body["thinking"]["level"],
+        &body["thinking"]["effort"],
+        &body["reasoning"],
+        &body["thinking"],
+    ] {
+        if let Some(level) = value
+            .as_str()
+            .map(str::trim)
+            .filter(|level| !level.is_empty())
+        {
+            return Some(level.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn reasoning_disabled(body: &Value, effort: Option<&str>) -> bool {
+    body["thinking"]["type"]
+        .as_str()
+        .is_some_and(is_disabled_label)
+        || body.get("thinking").and_then(Value::as_bool) == Some(false)
+        || body.get("enable_thinking").and_then(Value::as_bool) == Some(false)
+        || body["chat_template_kwargs"]["enable_thinking"].as_bool() == Some(false)
+        || body["reasoning"]["enabled"].as_bool() == Some(false)
+        || effort.is_some_and(is_disabled_label)
+}
+
+fn thinking_enabled(body: &Value) -> bool {
+    body["thinking"]["type"].as_str().is_some_and(|kind| {
+        matches!(
+            kind.trim().to_ascii_lowercase().as_str(),
+            "enabled" | "adaptive"
+        )
+    }) || body.get("thinking").and_then(Value::as_bool) == Some(true)
+        || body.get("enable_thinking").and_then(Value::as_bool) == Some(true)
+        || body["chat_template_kwargs"]["enable_thinking"].as_bool() == Some(true)
+        || body["reasoning"]["enabled"].as_bool() == Some(true)
+}
+
+fn explicit_budget(body: &Value) -> Option<i64> {
+    [
+        &body["thinking"]["budget_tokens"],
+        &body["reasoning"]["max_tokens"],
+    ]
+    .iter()
+    .find_map(|value| value.as_i64().filter(|budget| *budget > 0))
+    .map(|budget| budget.min(MAX_EXPLICIT_ALLOWANCE))
+}
+
+fn effort_allowance(level: &str) -> i64 {
+    match level {
+        "minimal" => ALLOWANCE_MINIMAL,
+        "light" | "low" => ALLOWANCE_LOW,
+        "medium" => ALLOWANCE_MEDIUM,
+        "high" => ALLOWANCE_HIGH,
+        "xhigh" | "max" => ALLOWANCE_MAX,
+        _ => ALLOWANCE_MEDIUM,
+    }
+}
+
+fn reasoning_allowance(body: &Value, requested: i64) -> i64 {
+    let effort = read_effort(body);
+    if reasoning_disabled(body, effort.as_deref()) {
+        return 0;
+    }
+    let from_effort = effort.as_deref().map(effort_allowance);
+    let from_budget = explicit_budget(body);
+    match (from_effort, from_budget) {
+        (Some(effort), Some(budget)) => effort.max(budget),
+        (Some(effort), None) => effort,
+        (None, Some(budget)) => budget,
+        (None, None) => {
+            if thinking_enabled(body) {
+                ALLOWANCE_HIGH
+            } else if requested < SHORT_MAX_TOKENS {
+                ALLOWANCE_SHORT_DEFAULT
+            } else {
+                ALLOWANCE_MEDIUM
+            }
+        }
+    }
+}
+
+fn clamp_max_tokens(model: &str, tokens: i64) -> i64 {
+    if model.contains("deepseek") {
+        tokens.min(DEEPSEEK_MAX_TOKENS)
+    } else if model.contains("glm") {
+        tokens.min(GLM_MAX_TOKENS)
+    } else {
+        tokens
+    }
+}
 
 fn prepare(body: &Value) -> Result<Value> {
     if !body.is_object() {
@@ -16,17 +136,15 @@ fn prepare(body: &Value) -> Result<Value> {
         .ok_or_else(|| Error::http(400, "OfficeAce 请求缺少模型名"))?
         .to_ascii_lowercase();
     body["stream"] = json!(true);
-    if let Some(requested) = body["max_tokens"].as_i64() {
-        if requested >= 16 {
-            let raised = requested.saturating_add(1024);
-            let raised = if model.contains("deepseek") {
-                raised.min(393_216)
-            } else if model.contains("glm") {
-                raised.min(131_072)
-            } else {
-                raised
-            };
-            body["max_tokens"] = json!(raised);
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if let Some(requested) = body[key].as_i64() {
+            if requested >= TINY_MAX_TOKENS {
+                let allowance = reasoning_allowance(&body, requested);
+                let raised = clamp_max_tokens(&model, requested.saturating_add(allowance));
+                if raised != requested {
+                    body[key] = json!(raised);
+                }
+            }
         }
     }
     if body.get("stream_options").is_none_or(Value::is_null) {
@@ -154,4 +272,178 @@ fn emit(event: &str, credential: &Credentials, started: &mut bool) -> Result<boo
     }
     sdk::stream_event(&value)?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiny_max_tokens_preserved_unchanged() {
+        for tokens in [1, 8, 15] {
+            let out = prepare(&json!({
+                "model": "deepseek-v4.1-flash",
+                "max_tokens": tokens,
+                "reasoning_effort": "max"
+            }))
+            .expect("prepare");
+            assert_eq!(out["max_tokens"], json!(tokens));
+        }
+        let out = prepare(&json!({
+            "model": "glm-5.3",
+            "max_completion_tokens": 12,
+            "reasoning_effort": "high"
+        }))
+        .expect("prepare");
+        assert_eq!(out["max_completion_tokens"], json!(12));
+        assert!(out.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn effort_levels_scale_reasoning_allowance() {
+        let cases = [
+            ("none", 4_096),
+            ("off", 4_096),
+            ("disabled", 4_096),
+            ("minimal", 4_096 + ALLOWANCE_MINIMAL),
+            ("low", 4_096 + ALLOWANCE_LOW),
+            ("medium", 4_096 + ALLOWANCE_MEDIUM),
+            ("high", 4_096 + ALLOWANCE_HIGH),
+            ("xhigh", 4_096 + ALLOWANCE_MAX),
+            ("max", 4_096 + ALLOWANCE_MAX),
+            (" MAX ", 4_096 + ALLOWANCE_MAX),
+        ];
+        for (effort, expected) in cases {
+            let out = prepare(&json!({
+                "model": "oa-deepseek-v4.1-flash",
+                "max_tokens": 4_096,
+                "reasoning_effort": effort
+            }))
+            .expect("prepare");
+            assert_eq!(
+                out["max_tokens"],
+                json!(expected),
+                "unexpected max_tokens for effort={effort:?}"
+            );
+            assert_eq!(out["reasoning_effort"], json!(effort));
+        }
+    }
+
+    #[test]
+    fn default_unset_reasoning_adds_headroom_by_request_size() {
+        let normal = prepare(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 4_096
+        }))
+        .expect("prepare");
+        assert_eq!(normal["max_tokens"], json!(4_096 + ALLOWANCE_MEDIUM));
+
+        let short = prepare(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 256
+        }))
+        .expect("prepare");
+        assert_eq!(short["max_tokens"], json!(256 + ALLOWANCE_SHORT_DEFAULT));
+
+        let omitted = prepare(&json!({
+            "model": "deepseek-v4.1-flash"
+        }))
+        .expect("prepare");
+        assert!(omitted.get("max_tokens").is_none());
+        assert!(omitted.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn thinking_object_and_disable_flags_respected() {
+        let disabled = prepare(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 4_096,
+            "thinking": { "type": "disabled", "budget_tokens": 20_000 }
+        }))
+        .expect("prepare");
+        assert_eq!(disabled["max_tokens"], json!(4_096));
+
+        let enable_false = prepare(&json!({
+            "model": "glm-5.3",
+            "max_tokens": 4_096,
+            "enable_thinking": false
+        }))
+        .expect("prepare");
+        assert_eq!(enable_false["max_tokens"], json!(4_096));
+
+        let budgeted = prepare(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 4_096,
+            "thinking": { "type": "enabled", "budget_tokens": 20_000 }
+        }))
+        .expect("prepare");
+        assert_eq!(budgeted["max_tokens"], json!(24_096));
+
+        let enabled_without_budget = prepare(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 4_096,
+            "thinking": { "type": "enabled" }
+        }))
+        .expect("prepare");
+        assert_eq!(
+            enabled_without_budget["max_tokens"],
+            json!(4_096 + ALLOWANCE_HIGH)
+        );
+
+        let combined = prepare(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 4_096,
+            "reasoning_effort": "max",
+            "thinking": { "type": "enabled", "budget_tokens": 8_000 }
+        }))
+        .expect("prepare");
+        assert_eq!(combined["max_tokens"], json!(4_096 + ALLOWANCE_MAX));
+    }
+
+    #[test]
+    fn max_completion_tokens_and_model_ceilings_handled() {
+        let responses_style = prepare(&json!({
+            "model": "glm-5.3",
+            "max_completion_tokens": 4_096,
+            "reasoning": { "effort": "high" }
+        }))
+        .expect("prepare");
+        assert_eq!(
+            responses_style["max_completion_tokens"],
+            json!(4_096 + ALLOWANCE_HIGH)
+        );
+        assert!(responses_style.get("max_tokens").is_none());
+
+        let glm_capped = prepare(&json!({
+            "model": "glm-5.3",
+            "max_tokens": 100_000,
+            "reasoning_effort": "max"
+        }))
+        .expect("prepare");
+        assert_eq!(glm_capped["max_tokens"], json!(GLM_MAX_TOKENS));
+
+        let deepseek_capped = prepare(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 380_000,
+            "reasoning_effort": "max"
+        }))
+        .expect("prepare");
+        assert_eq!(deepseek_capped["max_tokens"], json!(DEEPSEEK_MAX_TOKENS));
+
+        let disabled_still_clamped = prepare(&json!({
+            "model": "glm-5.3",
+            "max_tokens": 200_000,
+            "reasoning_effort": "none"
+        }))
+        .expect("prepare");
+        assert_eq!(disabled_still_clamped["max_tokens"], json!(GLM_MAX_TOKENS));
+
+        let uncapped_other = prepare(&json!({
+            "model": "kimi-k3",
+            "max_tokens": 4_096,
+            "reasoning_effort": "max"
+        }))
+        .expect("prepare");
+        assert_eq!(uncapped_other["max_tokens"], json!(4_096 + ALLOWANCE_MAX));
+    }
 }

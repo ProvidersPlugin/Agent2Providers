@@ -1,15 +1,8 @@
-//! 真实额度窗口、逐模型配额与订阅档；结合 fetchAvailableModels 与 retrieveUserQuotaSummary。
-//! 上游没有绝对余量时不编造 available=0，不造签到或领取。
+//! 通过官方 `agy usage --json`（及零 token 消耗的 `/credits`）读取账号真实额度窗口、
+//! 订阅档位与 AI Credits，并生成与原界面完全一致的分组双列视图和逐模型配额明细。
 
-use super::{
-    account, argon, catalog_shape, control, credentials, errors, model_quotas, models, project,
-    refresh, usage_windows, util,
-};
-use agent2api_wasm_sdk::{json, Error, Result, Value};
-
-fn is_terminal_auth_error(error: &Error) -> bool {
-    error.status == Some(401) || errors::is_account_action(error)
-}
+use super::{account, argon, catalog_shape, errors, model_quotas, models, refresh, settings, usage_windows, util};
+use agent2api_wasm_sdk::{antigravity_acp, json, Error, Result, Value};
 
 fn map_usage_error(mut error: Error) -> Error {
     if errors::is_verification_required(&error) {
@@ -18,36 +11,47 @@ fn map_usage_error(mut error: Error) -> Error {
     error
 }
 
-fn should_abort_usage(error: &Error) -> bool {
-    is_terminal_auth_error(error) || errors::local(error) || errors::transport_failed(error)
+fn format_credits_wallet(amount: f64) -> Value {
+    let text = if amount.fract().abs() < 1e-6 {
+        format!("{}", amount.round() as i64)
+    } else {
+        format!("{amount:.2}")
+    };
+    json!({
+        "type": "ai_credits",
+        "displayName": "AI Credits",
+        "balance": amount,
+        "balanceView": text,
+    })
 }
 
-fn load_project_meta(body: &Value) -> (String, String, Option<Value>) {
-    let project_id = body["cloudaicompanionProject"]
-        .as_str()
-        .or_else(|| body["cloudaicompanionProject"]["id"].as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let tier = project::tier(body);
-    let credits = body
-        .pointer("/paidTier/availableCredits/0/creditAmount")
-        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))
-        .filter(|amount| amount.is_finite() && *amount >= 0.0)
-        .map(|amount| {
-            let text = if (amount.fract()).abs() < 1e-6 {
-                format!("{}", amount.round() as i64)
-            } else {
-                format!("{amount:.2}")
-            };
-            json!({
-                "type": "ai_credits",
-                "displayName": "AI Credits",
-                "balance": amount,
-                "balanceView": text,
-            })
-        });
-    (project_id, tier, credits)
+fn resolve_tier(tier: &Value, credits: &Value) -> (String, String) {
+    let tier_id = util::text(tier, &["id", "tierId", "tier_id"]);
+    let tier_name = util::text(
+        tier,
+        &["name", "displayName", "tierDisplayName", "planName", "plan_name"],
+    );
+    let credits_plan = util::text(credits, &["planName", "plan_name"]);
+
+    for candidate in [&tier_id, &tier_name, &credits_plan] {
+        if candidate.is_empty() {
+            continue;
+        }
+        let norm = usage_windows::normalize_tier(candidate);
+        if matches!(
+            norm.as_str(),
+            "Ultra 5X" | "Ultra 20X" | "Ultra" | "Pro" | "Free"
+        ) {
+            return (candidate.clone(), norm);
+        }
+    }
+    for candidate in [&tier_name, &credits_plan, &tier_id] {
+        if !candidate.is_empty() {
+            let norm = usage_windows::normalize_tier(candidate);
+            return (candidate.clone(), norm);
+        }
+    }
+    (String::new(), String::new())
 }
 
 pub fn query() -> Result<Value> {
@@ -55,102 +59,46 @@ pub fn query() -> Result<Value> {
 }
 
 fn query_inner() -> Result<Value> {
-    let record = refresh::ensure(false, None)?;
-    let secret = credentials::parse(&record["secret"])?;
-    let token = credentials::token(&secret)?;
-    let mut prior_transport_failures = 0;
-    let load_body = match project::load(&token) {
-        Ok(body) => Some(body),
-        Err(error) if is_terminal_auth_error(&error) || errors::local(&error) => return Err(error),
-        Err(error) => {
-            if errors::transport_failed(&error) {
-                prior_transport_failures = 1;
-            }
-            None
-        }
-    };
-    let (discovered_project, raw_tier, ai_credits) = load_body
-        .as_ref()
-        .map(load_project_meta)
-        .unwrap_or_default();
-    let stored_project = util::text(&secret, &["projectId"]);
-    let effective_project = if stored_project.is_empty() {
-        discovered_project
-    } else {
-        stored_project
-    };
+    let record = account::current()?;
+    let reply = antigravity_acp::usage(settings::agy_path().as_deref())?;
+    let record = refresh::persist_patch(record, &reply["refreshedToken"]);
+    let summary = &reply["summary"];
+    let tier = &reply["tier"];
+    let credits = &reply["credits"];
 
-    let models_res = control::fetch_for_project_with_transport_failures(
-        &secret,
-        &effective_project,
-        false,
-        prior_transport_failures,
-        || account::unchanged(&record["secret"]),
-    );
-    if let Err(ref error) = models_res {
-        if should_abort_usage(error) {
-            return Err(error.clone());
-        }
-    }
+    let mut catalog = models::for_account(&record).unwrap_or_else(|_| catalog_shape::fallback());
+    argon::supplement(&mut catalog, Some(summary));
 
-    let summary_res = control::fetch_for_project(&secret, &effective_project, true, || {
-        account::unchanged(&record["secret"])
-    });
-    if let Err(ref error) = summary_res {
-        if is_terminal_auth_error(error) || errors::local(error) {
-            return Err(error.clone());
-        }
-    }
-
-    let (models_body, summary_body, warnings) = match (models_res, summary_res) {
-        (Ok(m), Ok(s)) => (Some(m), Some(s), Vec::new()),
-        (Ok(m), Err(_)) => (
-            Some(m),
-            None,
-            vec!["分组汇总暂未返回，已按模型列表显示可用额度".to_string()],
-        ),
-        (Err(_), Ok(s)) => (
-            None,
-            Some(s),
-            vec!["单模型配额明细暂未返回，以下为分组汇总读数".to_string()],
-        ),
-        (Err(primary), Err(_)) => return Err(primary),
-    };
-
-    account::unchanged(&record["secret"])?;
-
-    let mut catalog = models_body
-        .as_ref()
-        .map(catalog_shape::parse)
-        .filter(|items| !items.is_empty())
-        .unwrap_or_else(|| models::for_account(&record).unwrap_or_else(|_| catalog_shape::fallback()));
-    argon::supplement(&mut catalog, summary_body.as_ref());
-
-    let group_readings = model_quotas::collect_groups(summary_body.as_ref());
-    let per_model = model_quotas::build(models_body.as_ref(), &group_readings);
+    let group_readings = model_quotas::collect_groups(Some(summary));
+    let per_model = model_quotas::build_from_catalog(&catalog, &group_readings);
 
     let now_ms = util::now().unwrap_or(0);
-    let paid_tier = load_body.is_some()
-        && !raw_tier.trim().is_empty()
-        && usage_windows::normalize_tier(&raw_tier) != "Free";
-    let (mut wallets, windows, available) = if let Some(ref summary) = summary_body {
-        let parsed = usage_windows::wallets_with_models(
-            summary,
-            &catalog,
-            &per_model,
-            paid_tier,
-            now_ms,
-        );
-        if parsed.1.is_empty() && !per_model.is_empty() {
-            usage_windows::fallback_from_models(&per_model)
-        } else {
-            parsed
-        }
+    let has_5h = summary["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|g| g["buckets"].as_array().into_iter().flatten())
+        .any(|b| usage_windows::window_code(b) == "5h");
+
+    let (raw_tier, normalized_tier) = resolve_tier(tier, credits);
+    let paid_tier = if !normalized_tier.is_empty() {
+        normalized_tier != "Free"
     } else {
-        usage_windows::fallback_from_models(&per_model)
+        has_5h
     };
-    if let Some(credit_wallet) = ai_credits {
-        wallets.push(credit_wallet);
+
+    let (mut wallets, windows, available) =
+        usage_windows::wallets_with_models(summary, &catalog, &per_model, paid_tier, now_ms);
+
+    if let Some(amount) = credits
+        .get("remainingCredits")
+        .or_else(|| credits.get("remaining_credits"))
+        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))
+        .filter(|n| n.is_finite() && *n >= 0.0)
+    {
+        if amount > 0.0 || paid_tier {
+            wallets.push(format_credits_wallet(amount));
+        }
     }
 
     let mut result = json!({
@@ -159,23 +107,113 @@ fn query_inner() -> Result<Value> {
         "wallets": wallets,
         "windows": windows,
         "modelQuotas": per_model,
-        "raw": {},
+        "raw": { "quotaSummary": summary },
     });
-    if let Some(ref summary) = summary_body {
-        result["raw"]["quotaSummary"] = summary.clone();
-    }
-    if !warnings.is_empty() {
-        result["warnings"] = json!(warnings);
-    }
-    if load_body.is_some() {
-        let plan = if raw_tier.is_empty() {
-            "Free".into()
-        } else {
-            usage_windows::normalize_tier(&raw_tier)
-        };
+    if !normalized_tier.is_empty() {
         result["raw"]["tier"] = json!(raw_tier);
-        result["subscription"] = json!({ "planName": plan });
+        result["subscription"] = json!({ "planName": normalized_tier });
+    } else if (tier.is_object() || credits.is_object()) && !has_5h {
+        result["raw"]["tier"] = json!("");
+        result["subscription"] = json!({ "planName": "Free" });
     }
     result["quotaSources"] = usage_windows::sources(&result);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_agy_cli_snake_case_groups_into_grouped_windows_and_models() {
+        let summary = json!({
+            "groups": [
+                {
+                    "name": "Gemini",
+                    "buckets": [
+                        {
+                            "id": "gemini-5h",
+                            "name": "5 Hours",
+                            "window": "5h",
+                            "remaining_fraction": 0.7212,
+                            "reset_time": "2026-12-04T13:12:00Z"
+                        },
+                        {
+                            "id": "gemini-weekly",
+                            "name": "Weekly",
+                            "window": "weekly",
+                            "remaining_fraction": 0.9033,
+                            "reset_time": "2026-12-11T08:00:00Z"
+                        }
+                    ]
+                },
+                {
+                    "name": "Claude / GPT Models",
+                    "buckets": [
+                        {
+                            "id": "3p-5h",
+                            "name": "5 Hours",
+                            "window": "5h",
+                            "remaining_fraction": 1.0
+                        },
+                        {
+                            "id": "3p-weekly",
+                            "name": "Weekly",
+                            "window": "weekly",
+                            "remaining_fraction": 0.9605,
+                            "reset_time": "2026-12-09T05:00:00Z"
+                        }
+                    ]
+                }
+            ]
+        });
+        let catalog = catalog_shape::fallback();
+        let groups = model_quotas::collect_groups(Some(&summary));
+        let per_model = model_quotas::build_from_catalog(&catalog, &groups);
+        let (_, windows, _) =
+            usage_windows::wallets_with_models(&summary, &catalog, &per_model, true, 0);
+
+        assert_eq!(windows.len(), 4);
+        assert_eq!(windows[0]["group"], "Gemini");
+        assert_eq!(windows[0]["window"], "5h");
+        assert_eq!(windows[0]["label"], "Gemini · 5 小时");
+        assert_eq!(windows[1]["group"], "Gemini");
+        assert_eq!(windows[1]["window"], "weekly");
+        assert_eq!(windows[1]["label"], "Gemini · 每周");
+        assert_eq!(windows[2]["group"], "Claude/GPT");
+        assert_eq!(windows[2]["label"], "Claude/GPT · 5 小时");
+        assert_eq!(windows[3]["group"], "Claude/GPT");
+        assert_eq!(windows[3]["label"], "Claude/GPT · 每周");
+        assert!(!per_model.is_empty());
+        assert!(per_model.iter().any(|m| m["group"] == "Gemini"));
+        assert!(per_model.iter().any(|m| m["group"] == "Claude/GPT"));
+    }
+
+    #[test]
+    fn resolves_tier_from_acp_meta_and_credits() {
+        assert_eq!(
+            resolve_tier(&json!({ "id": "g1-pro-tier", "name": "Google AI Pro" }), &Value::Null),
+            ("g1-pro-tier".into(), "Pro".into())
+        );
+        assert_eq!(
+            resolve_tier(&json!({ "id": "free-tier", "name": "Antigravity Free" }), &Value::Null),
+            ("free-tier".into(), "Free".into())
+        );
+        assert_eq!(
+            resolve_tier(&json!({ "id": "g1-ultra-lite-tier", "name": "Google AI Ultra" }), &Value::Null),
+            ("g1-ultra-lite-tier".into(), "Ultra 5X".into())
+        );
+        assert_eq!(
+            resolve_tier(&json!({ "id": "g1-ultra-tier", "name": "Google AI Ultra" }), &Value::Null),
+            ("g1-ultra-tier".into(), "Ultra 20X".into())
+        );
+        assert_eq!(
+            resolve_tier(&json!({ "id": "legacy-tier", "name": "Google AI Free" }), &Value::Null),
+            ("Google AI Free".into(), "Free".into())
+        );
+        assert_eq!(
+            resolve_tier(&Value::Null, &json!({ "planName": "Google AI Pro" })),
+            ("Google AI Pro".into(), "Pro".into())
+        );
+    }
 }

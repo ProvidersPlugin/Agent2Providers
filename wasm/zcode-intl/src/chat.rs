@@ -129,9 +129,15 @@ pub fn forward(mut params: Value) -> Result<()> {
         if token.is_empty() {
             return Err(Error::http(400, "套餐池通道缺少 JWT，请核对账号凭据"));
         }
-        let wire_model = ["GLM-5.3", "GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"]
+        let wire_model = ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"]
             .into_iter()
             .find(|id| id.eq_ignore_ascii_case(&model))
+            .or_else(|| {
+                selected
+                    .as_ref()
+                    .and_then(|item| item["name"].as_str())
+                    .filter(|name| name.eq_ignore_ascii_case(&model))
+            })
             .unwrap_or(&model)
             .to_string();
         let mut payload = protocol::request("anthropic", &original, &wire_model)?;

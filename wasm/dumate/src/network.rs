@@ -2,10 +2,10 @@ use agent2api_wasm_sdk::{http, json, Error, Result, Value};
 
 use crate::{credentials::Cookies, endpoints, errors};
 
-pub fn web_headers(cookie: &Cookies) -> Value {
+pub fn web_headers(cookie: &Cookies, origin: &str) -> Value {
     let mut headers = json!({ "Cookie": cookie.header, "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9", "X-Dumate-Client-Type": "web",
-        "Referer": format!("{}/app", cookie.origin), "Origin": cookie.origin,
+        "Referer": format!("{origin}/app"), "Origin": origin,
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" });
     if let Some(csrf) = cookie.values.get("bce-user-info") {
@@ -24,7 +24,13 @@ pub fn gateway_headers(token: &str, tools: bool) -> Value {
     headers
 }
 
-pub fn read(response: http::Response, protected: &[String]) -> Result<Value> {
+struct RawResponse {
+    status: u16,
+    retry_after: Option<u64>,
+    value: Value,
+}
+
+fn read_raw(response: http::Response) -> Result<RawResponse> {
     let status = response.status;
     let retry_after = response
         .header_values("retry-after")
@@ -48,6 +54,19 @@ pub fn read(response: http::Response, protected: &[String]) -> Result<Value> {
             error
         }
     })?;
+    Ok(RawResponse {
+        status,
+        retry_after,
+        value,
+    })
+}
+
+fn interpret(
+    status: u16,
+    retry_after: Option<u64>,
+    value: Value,
+    protected: &[String],
+) -> Result<Value> {
     if !(200..300).contains(&status) || errors::failed(&value) {
         let mut error = errors::upstream(status, &value, protected);
         error.reset_at = crate::util::timestamp(&value["resetAt"])
@@ -68,12 +87,85 @@ pub fn read(response: http::Response, protected: &[String]) -> Result<Value> {
     Ok(value)
 }
 
+pub fn read(response: http::Response, protected: &[String]) -> Result<Value> {
+    let raw = read_raw(response)?;
+    interpret(raw.status, raw.retry_after, raw.value, protected)
+}
+
 pub fn data(value: Value) -> Value {
     value
         .get("result")
         .or_else(|| value.get("data"))
         .cloned()
         .unwrap_or(value)
+}
+
+fn fallback_origin(origin: &str) -> Option<&'static str> {
+    (origin == endpoints::WEB).then_some(endpoints::WEB_BAIDU)
+}
+
+fn is_gateway_forbidden(status: u16, value: &Value) -> bool {
+    if status != 403 {
+        return false;
+    }
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let forbidden = object
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.trim().eq_ignore_ascii_case("forbidden"));
+    forbidden
+        && !["code", "message", "msg", "error_message", "detail", "reason"]
+            .iter()
+            .any(|key| object.get(*key).is_some_and(|v| !v.is_null() && v != ""))
+}
+
+fn open_web(
+    method: &str,
+    origin: &str,
+    path: &str,
+    cookie: &Cookies,
+    body: Option<&Value>,
+) -> Result<RawResponse> {
+    let response = http::open_timeout(
+        method,
+        &format!("{origin}{path}"),
+        web_headers(cookie, origin),
+        body,
+        20_000,
+    )?;
+    read_raw(response)
+}
+
+fn web_with<F>(origin: &str, protected: &[String], mut send: F) -> Result<Value>
+where
+    F: FnMut(&str) -> Result<RawResponse>,
+{
+    let raw = send(origin)?;
+    if is_gateway_forbidden(raw.status, &raw.value) {
+        if let Some(fallback) = fallback_origin(origin) {
+            return send(fallback)
+                .and_then(|retried| {
+                    interpret(
+                        retried.status,
+                        retried.retry_after,
+                        retried.value,
+                        protected,
+                    )
+                    .map(data)
+                })
+                .map_err(|mut error| {
+                    if error.status == Some(403)
+                        && !error.message.contains("dumate.baidu.com")
+                    {
+                        error.message.push_str("（已尝试 dumate.baidu.com）");
+                    }
+                    error
+                });
+        }
+    }
+    interpret(raw.status, raw.retry_after, raw.value, protected).map(data)
 }
 
 pub fn web(
@@ -85,14 +177,9 @@ pub fn web(
 ) -> Result<Value> {
     let empty = json!({});
     let body = body.or_else(|| (method == "POST").then_some(&empty));
-    let response = http::open_timeout(
-        method,
-        &format!("{}{path}", cookie.origin),
-        web_headers(cookie),
-        body,
-        20_000,
-    )?;
-    read(response, protected).map(data)
+    web_with(&cookie.origin, protected, |origin| {
+        open_web(method, origin, path, cookie, body)
+    })
 }
 
 pub fn gateway(
@@ -112,4 +199,169 @@ pub fn gateway(
         30_000,
     )?;
     read(response, protected).map(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(status: u16, value: Value) -> RawResponse {
+        RawResponse {
+            status,
+            retry_after: None,
+            value,
+        }
+    }
+
+    #[test]
+    fn matches_only_bare_gateway_403_forbidden() {
+        assert!(is_gateway_forbidden(403, &json!({ "error": "forbidden" })));
+        assert!(is_gateway_forbidden(
+            403,
+            &json!({ "error": " Forbidden " })
+        ));
+        assert!(!is_gateway_forbidden(
+            403,
+            &json!({ "error": "forbidden", "code": 40301 })
+        ));
+        assert!(!is_gateway_forbidden(
+            403,
+            &json!({ "error": "forbidden", "message": "账号受限" })
+        ));
+        assert!(!is_gateway_forbidden(
+            403,
+            &json!({ "error": "forbidden", "msg": "无权限" })
+        ));
+        assert!(!is_gateway_forbidden(
+            403,
+            &json!({ "error": { "type": "permission_error", "message": "forbidden" } })
+        ));
+        assert!(!is_gateway_forbidden(
+            403,
+            &json!({ "code": 10003, "message": "forbidden" })
+        ));
+        assert!(!is_gateway_forbidden(401, &json!({ "error": "forbidden" })));
+        assert!(!is_gateway_forbidden(500, &json!({ "error": "forbidden" })));
+        assert!(!is_gateway_forbidden(200, &json!({ "error": "forbidden" })));
+    }
+
+    #[test]
+    fn headers_follow_target_origin_and_preserve_cookie() -> Result<()> {
+        let cookie = Cookies::parse(&json!({
+            "cookie": "BDUSS=1234567890abcdef; STOKEN=stoken123"
+        }))?;
+        let headers = web_headers(&cookie, endpoints::WEB_BAIDU);
+        assert_eq!(headers["Origin"], json!(endpoints::WEB_BAIDU));
+        assert_eq!(
+            headers["Referer"],
+            json!(format!("{}/app", endpoints::WEB_BAIDU))
+        );
+        assert_eq!(headers["Cookie"], json!(cookie.header));
+        assert_eq!(headers["X-Dumate-Client-Type"], json!("web"));
+        assert_eq!(headers["Content-Type"], json!("application/json"));
+        Ok(())
+    }
+
+    #[test]
+    fn retries_once_against_dumate_baidu_com_on_bare_403() -> Result<()> {
+        let mut seen = Vec::new();
+        let result = web_with(endpoints::WEB, &[], |origin| {
+            seen.push(origin.to_string());
+            if origin == endpoints::WEB {
+                Ok(raw(403, json!({ "error": "forbidden" })))
+            } else {
+                Ok(raw(200, json!({ "code": 0, "result": true })))
+            }
+        })?;
+        assert_eq!(result, json!(true));
+        assert_eq!(seen, vec![endpoints::WEB, endpoints::WEB_BAIDU]);
+        Ok(())
+    }
+
+    #[test]
+    fn annotates_message_and_stops_when_fallback_also_returns_403() {
+        let mut seen = Vec::new();
+        let err = web_with(endpoints::WEB, &[], |origin| {
+            seen.push(origin.to_string());
+            Ok(raw(403, json!({ "error": "forbidden" })))
+        });
+        assert_eq!(seen, vec![endpoints::WEB, endpoints::WEB_BAIDU]);
+        match err {
+            Err(error) => {
+                assert_eq!(error.status, Some(403));
+                assert_eq!(error.code.as_deref(), Some("dumate_upstream"));
+                assert!(error.message.contains("已尝试 dumate.baidu.com"));
+            }
+            Ok(_) => panic_free_fail("expected 403 error"),
+        }
+    }
+
+    #[test]
+    fn preserves_401_error_when_fallback_reports_session_expired() {
+        let mut seen = Vec::new();
+        let err = web_with(endpoints::WEB, &[], |origin| {
+            seen.push(origin.to_string());
+            if origin == endpoints::WEB {
+                Ok(raw(403, json!({ "error": "forbidden" })))
+            } else {
+                Ok(raw(
+                    401,
+                    json!({ "code": 10001, "message": "登录已经过期" }),
+                ))
+            }
+        });
+        assert_eq!(seen, vec![endpoints::WEB, endpoints::WEB_BAIDU]);
+        match err {
+            Err(error) => {
+                assert_eq!(error.status, Some(401));
+                assert_eq!(error.code.as_deref(), Some("dumate_session_expired"));
+                assert!(!error.message.contains("已尝试 dumate.baidu.com"));
+            }
+            Ok(_) => panic_free_fail("expected 401 error"),
+        }
+    }
+
+    #[test]
+    fn never_retries_business_403_non_403_console_or_baidu_origin() {
+        for (origin, response) in [
+            (
+                endpoints::WEB,
+                Ok(raw(
+                    403,
+                    json!({ "error": "forbidden", "code": 40301, "message": "账号受限" }),
+                )),
+            ),
+            (
+                endpoints::WEB,
+                Ok(raw(401, json!({ "code": 10001, "message": "登录已经过期" }))),
+            ),
+            (
+                endpoints::WEB,
+                Ok(raw(502, json!({ "error": "bad_gateway" }))),
+            ),
+            (endpoints::WEB, Err(Error::new("network timeout"))),
+            (
+                endpoints::CONSOLE,
+                Ok(raw(403, json!({ "error": "forbidden" }))),
+            ),
+            (
+                endpoints::WEB_BAIDU,
+                Ok(raw(403, json!({ "error": "forbidden" }))),
+            ),
+        ] {
+            let mut count = 0usize;
+            let mut slot = Some(response);
+            let result = web_with(origin, &[], |_| {
+                count += 1;
+                slot.take()
+                    .unwrap_or_else(|| Err(Error::new("unexpected extra attempt")))
+            });
+            assert!(result.is_err());
+            assert_eq!(count, 1);
+        }
+    }
+
+    fn panic_free_fail(reason: &str) {
+        assert_eq!(reason, "");
+    }
 }

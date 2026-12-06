@@ -1,8 +1,15 @@
-//! 账号锁单飞 + 完整 secret CAS。401 强刷不再次消费并发任务已落盘的新凭据。
-//! 缺 project 时与原生一样 best-effort 发现，不用全局单飞表。
+//! 官方 `agy` 令牌续期与回写：续期交由官方 `agy` 二进制执行，不直接发 Google OAuth 请求。
+//! 兼容旧版凭证：刷新后通过 CAS 安全写回最新访问令牌与有效期。
 
-use super::{account, credentials, oauth, project, util};
-use agent2api_wasm_sdk::{AccountLock, Result, Value};
+use super::{account, credentials, settings, util};
+use agent2api_wasm_sdk::{antigravity_acp, AccountLock, Result, Value};
+
+pub fn persist_patch(record: Value, patch: &Value) -> Value {
+    if !patch.is_object() || patch.as_object().is_some_and(|m| m.is_empty()) {
+        return record;
+    }
+    account::update(record.clone(), patch).unwrap_or(record)
+}
 
 pub fn locked(record: Value, force: bool) -> Result<Value> {
     let secret = credentials::parse(&record["secret"])?;
@@ -10,10 +17,12 @@ pub fn locked(record: Value, force: bool) -> Result<Value> {
         credentials::token(&secret)?;
         return Ok(record);
     }
-    let patch = oauth::refresh(&util::text(&secret, &["refreshToken"]))?;
-    // 先提交新凭据，project 慢请求或失败不会丢掉已刷新成功的令牌。
-    let record = account::update(record, &patch)?;
-    project::locked(record, false)
+    let reply = antigravity_acp::refresh(force, settings::agy_path().as_deref())?;
+    let patch = &reply["token"];
+    if !patch.is_object() || patch.as_object().is_some_and(|m| m.is_empty()) {
+        return Ok(record);
+    }
+    account::update(record, patch)
 }
 
 pub fn ensure(force: bool, observed: Option<&Value>) -> Result<Value> {
@@ -37,5 +46,9 @@ pub fn ensure(force: bool, observed: Option<&Value>) -> Result<Value> {
 pub fn expiring(min_lead_ms: i64) -> Result<bool> {
     let record = account::current()?;
     let secret = credentials::parse(&record["secret"])?;
-    Ok(credentials::needs_refresh_within(&secret, util::now()?, min_lead_ms))
+    Ok(credentials::needs_refresh_within(
+        &secret,
+        util::now()?,
+        min_lead_ms,
+    ))
 }

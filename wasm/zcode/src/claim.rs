@@ -92,7 +92,7 @@ pub fn preview(display: bool) -> Result<Value> {
                 .and_then(|saved| saved.rejection.as_ref())
                 .filter(|rejection| {
                     rejection.version == version
-                        && sdk::now().saturating_sub(rejection.at) <= 900_000
+                        && sdk::now().saturating_sub(rejection.at) <= 180_000
                 });
             let mut value = plan.view();
             let mut sources = Vec::new();

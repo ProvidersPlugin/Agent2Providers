@@ -6,7 +6,7 @@ use agent2api_wasm_sdk::{json, Value};
 
 pub use catalog_variants::resolve_target;
 
-const FALLBACK: [(&str, &str); 29] = [
+const FALLBACK: [(&str, &str); 27] = [
     ("gemini-3-flash", "Gemini 3 Flash"),
     ("gemini-3.5-flash", "Gemini 3.5 Flash"),
     ("gemini-3.5-flash-high", "Gemini 3.5 Flash (High)"),
@@ -30,8 +30,6 @@ const FALLBACK: [(&str, &str); 29] = [
     ("gemini-2.5-flash-thinking", "Gemini 2.5 Flash Thinking"),
     ("gemini-2.0-flash", "Gemini 2.0 Flash"),
     ("gemini-2.0-flash-exp", "Gemini 2.0 Flash Exp"),
-    ("gemini-3-pro-image", "Gemini 3 Pro Image"),
-    ("gemini-3.1-flash-image", "Gemini 3.1 Flash Image"),
     ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
     ("claude-sonnet-4-6-thinking", "Claude Sonnet 4.6 Thinking"),
     ("claude-opus-4-6-thinking", "Claude Opus 4.6 Thinking"),
@@ -203,10 +201,15 @@ fn default_budget(id: &str) -> Option<i64> {
 
 fn build_raw(id: &str, info: &Value) -> Option<catalog_variants::RawModel> {
     let id = id.trim();
-    if !offered(id) || is_disabled(id, info) || id.len() > 512 || id.chars().any(char::is_control) {
+    if !offered(id)
+        || image(id)
+        || is_disabled(id, info)
+        || id.len() > 512
+        || id.chars().any(char::is_control)
+    {
         return None;
     }
-    let is_image = image(id);
+    let is_image = false;
     let display = util::text(info, &["displayName", "display_name", "name"]);
     let name = if display.is_empty() {
         id.to_string()
@@ -253,6 +256,14 @@ fn build_raw(id: &str, info: &Value) -> Option<catalog_variants::RawModel> {
         {
             entry[to] = json!(n);
         }
+    }
+    if entry.get("maxInputTokens").is_none() {
+        let default_ctx = if id.to_ascii_lowercase().starts_with("gpt-oss-") {
+            131_072
+        } else {
+            512_000
+        };
+        entry["maxInputTokens"] = json!(default_ctx);
     }
     let thinking_mode = if supports_thinking && tiers::uses_thinking_level(id, Some(info)) {
         "level"

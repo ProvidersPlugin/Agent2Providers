@@ -325,8 +325,11 @@ pub fn normalized(mut secret: Value, name: Option<&str>) -> Result<Value> {
 
 fn parse_text(content: &str) -> Result<Value> {
     let content = content.trim();
-    if content.is_empty() || content.len() > 256 * 1024 {
-        return Err(Error::http(400, "AStudio 凭据文本为空或超过大小限制"));
+    if content.is_empty() {
+        return Err(Error::http(400, "AStudio 凭据内容为空"));
+    }
+    if content.len() > 256 * 1024 {
+        return Err(Error::http(400, "AStudio 凭据内容超过 256 KiB 上限"));
     }
     if content.starts_with('{') {
         serde_json::from_str(content).map_err(|_| Error::http(400, "AStudio 凭据不是有效 JSON"))

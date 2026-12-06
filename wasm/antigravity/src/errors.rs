@@ -267,12 +267,26 @@ pub fn upstream(status: u16, value: &Value) -> Error {
             | "local_precondition"
             | "plugin_resource_limit"
             | "aborted"
-            | "image_output_uncertain"
+            | "antigravity_cli_missing"
+            | "antigravity_cli_invalid"
+            | "antigravity_cli_outdated"
     ) {
+        let msg = util::text(value, &["message"]);
+        let fallback_msg = if msg.is_empty() {
+            "Antigravity 当前操作缺少必要条件（请检查官方 agy CLI 安装状态）"
+        } else {
+            // 仅保留宿主本地前置提示
+            "Antigravity 当前操作缺少必要条件或超过资源限制"
+        };
+        (status, own.as_str(), fallback_msg)
+    } else if own == "antigravity_scope_relogin"
+        || message.contains("insufficient authentication scopes")
+        || message.contains("access_token_scope_insufficient")
+    {
         (
-            status,
-            own.as_str(),
-            "Antigravity 当前操作缺少必要条件或超过资源限制",
+            401,
+            "antigravity_scope_relogin",
+            "该旧账号凭证缺少官方新版 Antigravity CLI 所需权限，请在账号列表中重新登录一次以补齐权限",
         )
     } else if own == "antigravity_content_blocked" || content_blocked(value) {
         (
@@ -437,7 +451,9 @@ pub fn local(error: &Error) -> bool {
                 | "local_precondition"
                 | "plugin_resource_limit"
                 | "aborted"
-                | "image_output_uncertain"
+                | "antigravity_cli_missing"
+                | "antigravity_cli_invalid"
+                | "antigravity_cli_outdated"
         )
     )
 }

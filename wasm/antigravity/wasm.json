@@ -2,20 +2,14 @@
   "abi": 1,
   "verified": false,
   "requires": [
-    "http.v1", "http.timeout.v1", "accounts.cas.v1", "accounts.identity.v1", "clock.v1", "random.v1",
-    "runtime.platform.v1", "runtime.architecture.v1", "locks.v1", "state.v1",
-    "catalog.v1", "chat.stream.v1", "protocol.convert.v1",
-    "login.forms.v1", "login.callback.v1", "errors.v1",
-    "images.v1", "resources.v1", "resources.fetch-public.v1", "desktop.launch.v1"
+    "antigravity.acp.v1",
+    "accounts.cas.v1", "accounts.identity.v1", "clock.v1", "random.v1",
+    "locks.v1", "state.v1", "catalog.v1", "chat.stream.v1",
+    "login.forms.v1", "errors.v1",
+    "settings.v1", "settings.schema.v1", "tasks.v1",
+    "resources.v1", "resources.fetch-public.v1", "desktop.launch.v1"
   ],
-  "origins": [
-    "https://accounts.google.com",
-    "https://oauth2.googleapis.com",
-    "https://www.googleapis.com",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
-    "https://daily-cloudcode-pa.googleapis.com",
-    "https://cloudcode-pa.googleapis.com"
-  ],
+  "origins": [],
   "desktop_launch": {
     "version": 1,
     "clients": [

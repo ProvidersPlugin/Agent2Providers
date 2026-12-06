@@ -60,10 +60,26 @@ fn pair(values: &mut BTreeMap<String, String>, name: &str, value: &str) -> Resul
     Ok(())
 }
 
+fn row_matches_host(row: &Value, host: &str) -> bool {
+    let path = row.get("path").and_then(Value::as_str).unwrap_or("/");
+    if !("/api/dumate/".starts_with(path) || path == "/api/dumate") {
+        return false;
+    }
+    let domain = match row.get("domain").filter(|domain| !domain.is_null()) {
+        Some(domain) => match domain.as_str() {
+            Some(domain) => domain.trim_start_matches('.').to_ascii_lowercase(),
+            None => return false,
+        },
+        None => return true,
+    };
+    domain_ok(&domain)
+        && (host == domain || row["hostOnly"] != true && host.ends_with(&format!(".{domain}")))
+}
+
 fn origin(input: &Value) -> Result<String> {
     if let Some(origin) = input.get("webOrigin").filter(|value| !value.is_null()) {
         let origin = origin.as_str().ok_or_else(invalid)?.trim_end_matches('/');
-        if ![endpoints::WEB, endpoints::CONSOLE].contains(&origin) {
+        if ![endpoints::WEB, endpoints::WEB_BAIDU, endpoints::CONSOLE].contains(&origin) {
             return Err(invalid());
         }
         return Ok(origin.to_string());
@@ -88,12 +104,24 @@ fn origin(input: &Value) -> Result<String> {
         || cookie
             .and_then(Value::as_str)
             .is_some_and(|text| text.contains("bce-long-term-sessionid="));
-    Ok(if console {
-        endpoints::CONSOLE
-    } else {
-        endpoints::WEB
+    if console {
+        return Ok(endpoints::CONSOLE.to_string());
     }
-    .to_string())
+    if let Some(rows) = cookie.and_then(Value::as_array) {
+        let has_bduss_for = |host: &str| {
+            rows.iter().any(|row| {
+                matches!(row["name"].as_str(), Some("BDUSS" | "BDUSS_BFESS"))
+                    && row["value"]
+                        .as_str()
+                        .is_some_and(|value| !value.trim().is_empty())
+                    && row_matches_host(row, host)
+            })
+        };
+        if !has_bduss_for("www.dumate.cn") && has_bduss_for("dumate.baidu.com") {
+            return Ok(endpoints::WEB_BAIDU.to_string());
+        }
+    }
+    Ok(endpoints::WEB.to_string())
 }
 
 fn read(
@@ -388,4 +416,64 @@ pub fn input(params: &Value) -> Result<(Value, Option<String>)> {
         _ => return Err(invalid()),
     };
     Ok((value, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_baidu_web_origin_and_rejects_untrusted_origin() -> Result<()> {
+        let parsed = Cookies::parse(&json!({
+            "webOrigin": "https://dumate.baidu.com/",
+            "cookie": "BDUSS=1234567890abcdef; STOKEN=testtoken"
+        }))?;
+        assert_eq!(parsed.origin, endpoints::WEB_BAIDU);
+        assert_eq!(parsed.values.get("BDUSS").map(String::as_str), Some("1234567890abcdef"));
+
+        let rejected = Cookies::parse(&json!({
+            "webOrigin": "https://evil.example.com",
+            "cookie": "BDUSS=1234567890abcdef"
+        }));
+        assert!(rejected.is_err());
+
+        let http_rejected = Cookies::parse(&json!({
+            "webOrigin": "http://dumate.baidu.com",
+            "cookie": "BDUSS=1234567890abcdef"
+        }));
+        assert!(http_rejected.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_legacy_snapshot_and_console_origin_behavior() -> Result<()> {
+        let legacy = Cookies::parse(&json!({
+            "schema": 1,
+            "validatedAt": 1_700_000_000_000_i64,
+            "cookie": "BDUSS=1234567890abcdef"
+        }))?;
+        assert_eq!(legacy.origin, endpoints::WEB);
+
+        let console = Cookies::parse(&json!({
+            "cookie": "bce-long-term-sessionid=session123456; bce-user-info=csrf123456"
+        }))?;
+        assert_eq!(console.origin, endpoints::CONSOLE);
+        Ok(())
+    }
+
+    #[test]
+    fn infers_baidu_origin_for_baidu_domain_cookie_array() -> Result<()> {
+        let parsed = Cookies::parse(&json!([
+            { "name": "BDUSS", "value": "1234567890abcdef", "domain": ".baidu.com", "path": "/" },
+            { "name": "STOKEN", "value": "stoken123456", "domain": "dumate.baidu.com", "path": "/" }
+        ]))?;
+        assert_eq!(parsed.origin, endpoints::WEB_BAIDU);
+        assert_eq!(parsed.values.get("BDUSS").map(String::as_str), Some("1234567890abcdef"));
+
+        let www = Cookies::parse(&json!([
+            { "name": "BDUSS", "value": "1234567890abcdef", "domain": ".dumate.cn", "path": "/" }
+        ]))?;
+        assert_eq!(www.origin, endpoints::WEB);
+        Ok(())
+    }
 }

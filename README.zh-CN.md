@@ -29,6 +29,7 @@ WASM 迁移补齐状态：
 - WorkBuddy 国内版在唯一对话投递前检查官方入口，连接不可用时选择官方备用域或经校验的地址候选；保持原代理和 TLS 校验，不在对话发送后重复提交。
 - 小浣熊直接解析标准流式响应，移除重复的协议转换往返；保留工具、思考、用量、错误识别、真实结束标记与有界流处理。配套宿主按实际输入和新增上游内容分配有硬上限的计算预算，并区分计算、栈、内存和超时原因；链路已实现，未验收。
 - 小浣熊的 `sn-deepseek-v4-1-flash-1017` 将映射或请求中指定的思考档位发给上游；仅开启思考不等于 `high`，不支持的请求档位在发送前报错。此规则不推广到其他型号。
+- Antigravity WASM（`wasm/antigravity`）已移除直连 CloudCode 反代（`origins: []`），改由受控宿主能力 `antigravity.acp.v1` 调用未修改的官方 `agy` CLI（带签名与版本校验、按账号独立隔离 `--gemini_dir`、内置零依赖本地 MCP 工具桥承载客户端工具调用，以及 `agy models`、`agy usage --json`、官方续期与 `agy acp --login` 登录）。已移除直连文生图与参考图编辑；既有存量 Antigravity OAuth 账号可无缝投影复用（如老 6-scope 令牌遇到上游强制 `aicode` 权限会返回 `antigravity_scope_relogin` 提示重登一次）。上述链路已实现，待真实账号验收。
 
 以上均为「已实现，未验收」，编译、打包与签名不代表真实账号功能已通过。
 
@@ -50,7 +51,7 @@ WASM 迁移补齐状态：
 | KukuAI（百度文库） | ✓ | ✗ | ✓ | ✓ | ✓ | — |
 | MonkeyCode（长亭科技，国内版 / 国际版） | ✓ | ✗ | ✓ | 已实现，待实测（WASM；国际资金单位待确认） | 已实现，待实测（WASM） | — |
 | Command Code | ✓ | ✗ | ✓ | — | — | — |
-| Antigravity（Google，Gemini / Claude / GPT-OSS） | ✓（对话 / 生图 / 参考图编辑） | ✓ | ✓ | 已实现，待实测（WASM：分组与逐模型配额、AI Credits） | — | — |
+| Antigravity（Google，Gemini / Claude / GPT-OSS） | 已实现，待实测（WASM 改走官方 `agy` ACP：对话 / 工具 / 思考 / 图片输入；已移除直连生图与改图） | 已实现，待实测（官方 `agy` 续期，无缝复用旧凭据） | 已实现，待实测（`agy models`） | 已实现，待实测（`agy usage --json`：分组与逐模型配额、AI Credits） | — | — |
 | OfficeAce（华为云果办 / OfficeClaw） | ✓ | ✓ | ✓ | ✓ | ✓ | 已实现，未验收（新人奖励与每日签到共用结算） |
 | OrcaTerm（腾讯云遨驰终端） | 已迁至 [Agent2WebProviders](https://github.com/ProvidersPlugin/Agent2WebProviders)（网页提供商） | — | — | — | — | — |
 | ModelScope（魔搭，国内版 / 国际版） | ✓ | ✗ | ✓ | ✓ | ✓ | — |

@@ -1,160 +1,131 @@
-//! 一次HTTP一次生成。保留stateful=false，凭据拒绝/配额/10秒退避由宿主预算统一处理。
-//! 首个真实有效事件前不发成功head，流后异常不补DONE；转换句柄由SDK按调用清理。
+//! 通过官方 `agy acp` 通道完成流式对话、思考输出、图片输入与客户端 MCP 工具往返。
+//! 对话体中的公网图片 URL 先经宿主受控 `resource.fetch_public` 转为内联 base64，不携带账号凭证。
 
-use super::{
-    account, catalog_shape, client, credentials,
-    endpoints::{self, Plane},
-    errors, model_rules, models, outbound, project, refresh,
-    signatures::Cache,
-    sse::Reader,
-    stream::Guard,
-    util,
-};
-use agent2api_wasm_sdk::{self as sdk, http, protocol::Converter, Error, Result, Value};
+use super::{account, catalog_shape, model_rules, models, refresh, settings};
+use agent2api_wasm_sdk::{self as sdk, antigravity_acp, json, Error, Result, Value};
+use base64::Engine;
 
-struct Opening {
-    reader: Reader,
-    guard: Guard,
-    pending: Vec<Value>,
-}
+const MAX_INLINE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
-fn response(response: http::Response) -> Result<Reader> {
-    let mime = response
-        .headers
-        .as_object()
-        .into_iter()
-        .flatten()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .and_then(|(_, value)| value.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !(200..300).contains(&response.status)
-        || mime.contains("application/json")
-        || mime.contains("text/html")
-        || mime.contains("application/xhtml")
-    {
-        let reply = client::read(response, 4 * 1024 * 1024)?;
-        if !(200..300).contains(&reply.status) || errors::failed(&reply.body) {
-            return Err(errors::upstream(reply.status, &reply.body));
-        }
-        return Err(Error::http(502, "Antigravity 对话没有返回 SSE 流"));
-    }
-    Ok(Reader::new(response, 1024 * 1024 - 64))
-}
-fn open(secret: &Value, envelope: &Value, wire_model: &str) -> Result<Opening> {
-    let headers = endpoints::headers(
-        &credentials::token(secret)?,
-        "",
-        Plane::Content,
-        catalog_shape::claude(wire_model),
-    )?;
-    let mut reader = response(client::stream(
-        &endpoints::stream(endpoints::DAILY),
-        headers,
-        envelope,
-    )?)?;
-    let mut guard = Guard::new();
-    let mut pending = Vec::new();
-    let mut size = 0usize;
-    while let Some(event) = guard.next(&mut reader)? {
-        size = size.saturating_add(event.to_string().len());
-        if size > 1024 * 1024 || pending.len() >= 4096 {
-            return Err(Error::http(502, "Antigravity 首个有效输出前事件过多"));
-        }
-        pending.push(event);
-        if guard.output || guard.terminal {
-            return Ok(Opening {
-                reader,
-                guard,
-                pending,
-            });
-        }
-    }
-    guard.finish()?;
-    Ok(Opening {
-        reader,
-        guard,
-        pending,
-    })
-}
-fn convert(converter: &mut Converter, cache: &mut Cache, value: &Value) -> Result<Vec<u8>> {
-    cache.observe(value)?;
-    let bytes = converter.push(format!("data: {value}\n\n").as_bytes())?;
-    cache.remember(&bytes)?;
-    Ok(bytes)
-}
-fn drive(mut opening: Opening, mut cache: Cache, model: &str, session: &str) -> Result<()> {
-    let mut converter = Converter::with_session("gemini", model, session)?;
-    let mut initial = Vec::new();
-    for event in opening.pending {
-        initial.extend(convert(&mut converter, &mut cache, &event)?);
-    }
-    sdk::stream_head(200)?;
-    let result = (|| {
-        sdk::stream_bytes(&initial)?;
-        while let Some(event) = opening.guard.next(&mut opening.reader)? {
-            let bytes = convert(&mut converter, &mut cache, &event)?;
-            sdk::stream_bytes(&bytes)?;
-        }
-        opening.guard.finish()?;
-        cache.finish()?;
-        let final_bytes = converter.finish()?;
-        cache.remember(&final_bytes)?;
-        sdk::stream_bytes(&final_bytes)
-    })();
-    if let Err(error) = &result {
-        let _ = sdk::stream_event(&errors::stream(error));
-    }
-    result
-}
-
-pub fn forward(params: &Value) -> Result<()> {
+pub fn forward(mut params: Value) -> Result<()> {
+    let body = sdk::take_body(&mut params)
+        .filter(Value::is_object)
+        .ok_or_else(|| Error::http(400, "Antigravity 请求缺少有效对话体").with_code("local_precondition"))?;
     let requested = params["wire_model"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| params["body"]["model"].as_str())
+        .or_else(|| body["model"].as_str())
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_string();
     if requested.is_empty() || requested.len() > 512 || requested.chars().any(char::is_control) {
         return Err(
-            Error::http(400, "Antigravity 请求缺少有效模型名称").with_code("local_precondition")
+            Error::http(400, "Antigravity 请求缺少有效模型名称").with_code("local_precondition"),
         );
     }
-    let effort = model_rules::read_client_level(&params["body"]);
-    let record = project::ensure(refresh::ensure(false, None)?, true)?;
-    let secret = credentials::parse(&record["secret"])?;
-    let list = models::for_request(&record, requested)?;
-    let target = catalog_shape::resolve_target(&list, requested, effort.as_deref());
-    let wire = target.wire_model;
-    let mut envelope = outbound::build(
-        &params["body"],
-        &wire,
-        &util::text(&secret, &["projectId"]),
-        credentials::enterprise(&secret),
-        target.entry.as_ref(),
-        target.variant.as_ref(),
-        target.level.as_deref(),
-    )?;
-    let session = envelope["request"]["sessionId"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let caller_session = params["session"].as_str().unwrap_or("");
-    if caller_session.len() > 1024 || caller_session.chars().any(char::is_control) {
-        return Err(Error::http(400, "Antigravity 会话标识无效").with_code("local_precondition"));
+    if catalog_shape::image(&requested) {
+        return Err(Error::http(
+            400,
+            "Antigravity 已切换为官方 ACP 通道，不再支持直连图片生成/编辑模型",
+        )
+        .with_code("local_precondition"));
     }
-    let cache = Cache::load(
-        &session,
-        caller_session,
-        params["antigravityCaller"].as_str().unwrap_or(""),
-        &wire,
-        &secret,
+
+    let effort = model_rules::read_client_level(&body);
+    let record = account::current()?;
+    let list = models::for_account(&record).unwrap_or_else(|_| catalog_shape::fallback());
+    let target = catalog_shape::resolve_target(&list, &requested, effort.as_deref());
+    let effective_effort = effort
+        .filter(|lvl| !model_rules::reasoning_is_off(lvl))
+        .or(target.level);
+
+    let prepared_body = inline_remote_images(body)?;
+    let agy_path = settings::agy_path();
+    let minimal_agent = settings::minimal_agent();
+    let reply = antigravity_acp::chat(
+        &target.wire_model,
+        effective_effort.as_deref(),
+        &prepared_body,
+        agy_path.as_deref(),
+        minimal_agent,
     )?;
-    cache.fill(&mut envelope);
-    account::unchanged(&record["secret"])?;
-    let opening = open(&secret, &envelope, &wire)?;
-    account::unchanged(&record["secret"])?;
-    let cache_session = cache.session_key().to_string();
-    // 转换器标记上游真名，主程序 sse_model_rewrite 将它回写为客户端模型名。
-    drive(opening, cache, &wire, &cache_session)
+    let _ = refresh::persist_patch(record, &reply["refreshedToken"]);
+    Ok(())
+}
+
+fn inline_remote_images(mut body: Value) -> Result<Value> {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return Ok(body);
+    };
+    for msg in messages {
+        let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if part["type"].as_str() != Some("image_url") {
+                continue;
+            }
+            let raw_url = part
+                .pointer("/image_url/url")
+                .and_then(Value::as_str)
+                .or_else(|| part["image_url"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if raw_url.is_empty() || raw_url.starts_with("data:") {
+                continue;
+            }
+            if !raw_url.starts_with("https://") && !raw_url.starts_with("http://") {
+                return Err(Error::http(400, "图片地址仅支持 base64 data URL 或公开 HTTP(S) 链接")
+                    .with_code("local_precondition"));
+            }
+            let data_url = fetch_public_image_as_data_url(&raw_url)?;
+            if part["image_url"].is_object() {
+                part["image_url"]["url"] = json!(data_url);
+            } else {
+                part["image_url"] = json!({ "url": data_url });
+            }
+        }
+    }
+    Ok(body)
+}
+
+fn fetch_public_image_as_data_url(url: &str) -> Result<String> {
+    let fetched = sdk::host("resource.fetch_public", json!({ "url": url }))?;
+    let id = fetched["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::http(400, "下载公开图片失败"))?;
+    let mime = fetched["mime"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.starts_with("image/"))
+        .unwrap_or("image/png")
+        .to_string();
+    let mut raw = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let chunk = sdk::host(
+            "resource.read",
+            json!({ "id": id, "offset": offset, "length": 64 * 1024 }),
+        )?;
+        let data = chunk["data"].as_str().unwrap_or("");
+        if !data.is_empty() {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| Error::http(502, "图片资源解码失败"))?;
+            offset = offset.saturating_add(bytes.len());
+            if offset > MAX_INLINE_IMAGE_BYTES {
+                let _ = sdk::host("resource.remove", json!({ "id": id }));
+                return Err(Error::http(413, "图片体积超过 20 MiB 上限"));
+            }
+            raw.extend_from_slice(&bytes);
+        }
+        if chunk["eof"] == true || data.is_empty() {
+            break;
+        }
+    }
+    let _ = sdk::host("resource.remove", json!({ "id": id }));
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+    Ok(format!("data:{mime};base64,{encoded}"))
 }

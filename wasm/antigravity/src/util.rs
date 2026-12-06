@@ -111,7 +111,15 @@ pub fn bucket_fraction(bucket: &Value) -> Option<f64> {
         .is_some_and(|v| !v.is_null());
     let has_window = !text(
         bucket,
-        &["window", "bucketId", "bucket_id", "displayName", "display_name"],
+        &[
+            "window",
+            "bucketId",
+            "bucket_id",
+            "id",
+            "displayName",
+            "display_name",
+            "name",
+        ],
     )
     .is_empty();
     (!has_amount && has_window).then_some(0.0)

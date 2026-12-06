@@ -40,10 +40,13 @@ pub fn dedicated_token(group: &Value, bucket: &Value) -> Option<&'static str> {
     let texts = [
         group.get("displayName"),
         group.get("display_name"),
+        group.get("name"),
         bucket.get("bucketId"),
         bucket.get("bucket_id"),
+        bucket.get("id"),
         bucket.get("displayName"),
         bucket.get("display_name"),
+        bucket.get("name"),
     ];
     for token in ["argon", "carbon", "hydrogen"] {
         if texts
@@ -88,7 +91,12 @@ fn quota(summary: &Value) -> Value {
         return Value::Null;
     };
     let mut value = json!({ "remainingFraction": fraction });
-    if let Some(reset) = bucket["resetTime"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(reset) = bucket
+        .get("resetTime")
+        .or_else(|| bucket.get("reset_time"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         value["resetTime"] = json!(reset);
     }
     value
@@ -143,8 +151,10 @@ pub fn quota_models(
                 .filter_map(move |b| dedicated_token(g, b))
         })
         .collect();
-    let name = super::util::text(group, &["displayName", "display_name"]).to_ascii_lowercase();
-    let bucket_id = super::util::text(bucket, &["bucketId", "bucket_id"]).to_ascii_lowercase();
+    let name =
+        super::util::text(group, &["displayName", "display_name", "name"]).to_ascii_lowercase();
+    let bucket_id =
+        super::util::text(bucket, &["bucketId", "bucket_id", "id"]).to_ascii_lowercase();
     let third = name.contains("claude") || name.contains("gpt") || bucket_id.starts_with("3p-");
     let gemini = !third && (name.contains("gemini") || bucket_id.starts_with("gemini-"));
     let mut ids: Vec<String> = models

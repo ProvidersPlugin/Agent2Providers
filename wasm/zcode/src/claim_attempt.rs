@@ -9,6 +9,9 @@ use super::{
 };
 use agent2api_wasm_sdk::{self as sdk, json, AccountLock, Error, Result, Value};
 
+const RETRY_COOLDOWN_MS: i64 = 180_000;
+const MAX_UPSTREAM_MESSAGE_CHARS: usize = 300;
+
 pub struct Attempt {
     pub outcome: Outcome,
     pub view: Value,
@@ -25,6 +28,114 @@ fn projected(outcome: Outcome, ledger: &Ledger, marketing_error: Option<String>)
     Attempt { outcome, view }
 }
 
+fn format_cooldown_wait(remaining_ms: i64) -> String {
+    let secs = (remaining_ms.saturating_add(999) / 1000).max(1);
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 && rem > 0 {
+        format!("{mins} 分 {rem} 秒")
+    } else if mins > 0 {
+        format!("{mins} 分钟")
+    } else {
+        format!("{secs} 秒")
+    }
+}
+
+fn sanitize_upstream_text(raw: &str, secrets: &[&str]) -> String {
+    let mut text = String::new();
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !last_space {
+                text.push(' ');
+                last_space = true;
+            }
+        } else {
+            text.push(ch);
+            last_space = false;
+        }
+    }
+    let mut cleaned = text.trim().to_string();
+    for secret in secrets {
+        let token = secret.trim();
+        if token.len() >= 8 && cleaned.contains(token) {
+            cleaned = cleaned.replace(token, "[REDACTED]");
+        }
+    }
+    if cleaned.chars().count() > MAX_UPSTREAM_MESSAGE_CHARS {
+        let truncated: String = cleaned.chars().take(MAX_UPSTREAM_MESSAGE_CHARS).collect();
+        cleaned = format!("{}…", truncated.trim_end());
+    }
+    cleaned
+}
+
+fn extract_upstream_message(value: &Value, secrets: &[&str]) -> Option<String> {
+    let candidates = [
+        value.pointer("/data/message"),
+        value.pointer("/data/msg"),
+        value.get("msg"),
+        value.get("message"),
+        value.pointer("/error/message"),
+        value.pointer("/error/msg"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Some(raw) = candidate.as_str() {
+            let cleaned = sanitize_upstream_text(raw, secrets);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn format_claim_error(
+    value: &Value,
+    biz_code: Option<i64>,
+    status: u16,
+    secrets: &[&str],
+) -> String {
+    let code = biz_code.unwrap_or(status as i64);
+    if let Some(raw) = extract_upstream_message(value, secrets) {
+        let tag = match biz_code {
+            Some(biz) if biz != 0 => {
+                if raw.contains(&biz.to_string()) {
+                    String::new()
+                } else {
+                    format!("（错误码 {biz}）")
+                }
+            }
+            _ if status >= 400 => {
+                if raw.contains(&status.to_string()) {
+                    String::new()
+                } else {
+                    format!("（HTTP {status}）")
+                }
+            }
+            _ => String::new(),
+        };
+        return format!("{raw}{tag}");
+    }
+    let fallback = match code {
+        1001 => "套餐不存在",
+        1002 => "活动已结束或尚未开始",
+        1003 => "该账号已领取过",
+        1004 => "账号或客户端版本不符合活动资格",
+        1005 => "当日领取额度已用尽",
+        3001 => "上游参数校验失败，请核对设备标识",
+        3007 => "官方验证码未通过，请重新完成验证",
+        3012 => "上游风控拒绝，已停止本轮后续领取",
+        401 => "登录态已失效，请重新登录",
+        _ => {
+            return match biz_code {
+                Some(biz) => format!("上游未确认领取成功（HTTP {status}，错误码 {biz}）"),
+                None => format!("上游未确认领取成功（HTTP {status}）"),
+            };
+        }
+    };
+    format!("{fallback}（错误码 {code}）")
+}
+
 fn existing(ledger: &Ledger, plan: &Plan, version: &str) -> Option<Outcome> {
     let saved = ledger.plans.get(&plan.plan_id)?;
     if saved.claimed_for(plan) {
@@ -35,12 +146,13 @@ fn existing(ledger: &Ledger, plan: &Plan, version: &str) -> Option<Outcome> {
             saved.claim_ends_at.or(plan.ends_at),
         ));
     }
-    if let Some(retry) = saved
-        .retry
-        .as_ref()
-        .filter(|retry| retry.retry_at.is_some_and(|at| at > sdk::now()))
-    {
-        // 验证失败允许用户提交新凭据；其它冷却保持，不把每次点击变成上游重复请求。
+    let now = sdk::now();
+    if let Some(retry) = saved.retry.as_ref().filter(|retry| {
+        retry
+            .retry_at
+            .is_some_and(|at| at > now && at.saturating_sub(now) <= RETRY_COOLDOWN_MS)
+    }) {
+        // 验证失败允许用户提交新凭据；其它冷却保持 3 分钟，旧台账遗留的超长冷却自动失效。
         if retry.failure != "captcha"
             && (retry.failure != "ineligible"
                 || saved
@@ -48,7 +160,12 @@ fn existing(ledger: &Ledger, plan: &Plan, version: &str) -> Option<Outcome> {
                     .as_ref()
                     .is_none_or(|reject| reject.version == version))
         {
-            return Some(retry.clone());
+            let mut cached = retry.clone();
+            if let Some(at) = cached.retry_at {
+                let remaining = format_cooldown_wait(at.saturating_sub(now));
+                cached.message = format!("{}；冷却中，约 {remaining}后可重新请求", cached.message);
+            }
+            return Some(cached);
         }
     }
     if saved.submitted_at.is_some() {
@@ -225,19 +342,15 @@ fn upstream(
             retry_at: None,
         });
     }
-    let code = code.unwrap_or(reply.status as i64);
-    let message = match code {
-        1001 => "套餐不存在",
-        1002 => "活动已结束或尚未开始",
-        1003 => "该账号已领取过",
-        1004 => "账号或客户端版本不符合活动资格",
-        1005 => "当日领取额度已用尽",
-        3001 => "上游参数校验失败，请核对设备标识",
-        3007 => "官方验证码未通过，请重新完成验证",
-        3012 => "上游风控拒绝，已停止本轮后续领取",
-        401 => "登录态已失效，请重新登录",
-        _ => "上游未确认领取成功，请稍后查询套餐状态",
-    };
+    let access = account::access(secret);
+    let biz_code = code;
+    let code = biz_code.unwrap_or(reply.status as i64);
+    let message = format_claim_error(
+        &reply.value,
+        biz_code,
+        reply.status,
+        &[jwt.as_str(), access.as_str()],
+    );
     Ok(Outcome::failed(
         plan,
         code,
@@ -280,19 +393,7 @@ fn settle(
         saved.rejection = None;
         ledger.checkin_verification = None;
     } else {
-        let delay = if outcome.failure == "ineligible" {
-            900_000
-        } else {
-            600_000
-        };
-        outcome.retry_at = Some(
-            outcome
-                .ends_at
-                .filter(|_| matches!(outcome.failure.as_str(), "quota_exhausted" | "unavailable"))
-                .map(|at| at.saturating_mul(1000))
-                .unwrap_or(0)
-                .max(sdk::now() + delay),
-        );
+        outcome.retry_at = Some(sdk::now().saturating_add(RETRY_COOLDOWN_MS));
         saved.retry = Some(outcome.clone());
         if outcome.failure == "ineligible" {
             saved.rejection = Some(Rejection {

@@ -1,4 +1,5 @@
 mod abi;
+pub mod antigravity_acp;
 pub mod aws_oidc;
 pub mod catalog;
 pub mod client_device;

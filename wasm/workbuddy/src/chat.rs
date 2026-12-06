@@ -16,10 +16,16 @@ pub fn forward(mut params: Value) -> Result<()> {
     if declared.as_ref().is_some_and(|row| row["kind"] == "image") {
         return Err(Error::http(400, "请通过图片接口使用该模型"));
     }
+    if !params["body"].is_object() {
+        return Err(Error::http(400, "WorkBuddy请求体必须为对象"));
+    }
+    // 轮次摘要必须取归一化之前的原始入站消息：归一化会改写角色与图片形态，
+    // 也会补系统提示；拿它算摘要会改变同一会话的轮次标识。
+    let chat_headers = headers::conversation(&current.secret, &params, &params["body"])?;
     // 正文从入站参数里移交出去：整条出站链路只保留这一份，不再复制。
     let mut body = match params.as_object_mut().and_then(|object| object.remove("body")) {
-        Some(body) if body.is_object() => body,
-        _ => return Err(Error::http(400, "WorkBuddy请求体必须为对象")),
+        Some(body) => body,
+        None => return Err(Error::http(400, "WorkBuddy请求体必须为对象")),
     };
     drop(params);
     let report = normalize::normalize_outbound(&mut body, &current.secret);
@@ -43,7 +49,7 @@ pub fn forward(mut params: Value) -> Result<()> {
     let mut response = network::open_chat(
         &current.endpoint()?,
         "/v2/chat/completions",
-        headers::chat(&current.secret)?,
+        chat_headers,
         &body,
     )?;
     if !(200..300).contains(&response.status)

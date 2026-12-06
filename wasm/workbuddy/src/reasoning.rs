@@ -225,6 +225,43 @@ pub(super) fn annotate(model: &mut Value) {
 }
 
 pub(super) fn normalize_outbound(body: &mut Value, model: Option<&Value>) {
+    // 国内上游跨模型（MiniMax / GLM / Kimi / DeepSeek 等）都读取 reasoning，不读取
+    // reasoning_content；保留原历史并另补等价字段，保证多轮前缀缓存与思考链一致。
+    if let Some(messages) = body["messages"].as_array_mut() {
+        for message in messages {
+            if message["role"] != "assistant"
+                || message["reasoning"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+            {
+                continue;
+            }
+            let trace = message["reasoning_content"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    message["reasoning_details"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|detail| {
+                            detail["text"]
+                                .as_str()
+                                .filter(|text| !text.is_empty())
+                                .or_else(|| {
+                                    detail["summary"]
+                                        .as_str()
+                                        .filter(|text| !text.is_empty())
+                                })
+                        })
+                        .collect::<String>()
+                });
+            if !trace.is_empty() {
+                message["reasoning"] = json!(trace);
+            }
+        }
+    }
     let metadata = Metadata::from_model(model);
     if thinking_disabled(body) {
         if let Some(object) = body.as_object_mut() {
@@ -405,4 +442,95 @@ pub(super) fn outbound_level(body: &Value, model: Option<&Value>) -> Option<Stri
         .or_else(|| given.map(str::to_string))
         .or(metadata.default)
         .filter(|value| !is_thinking_off(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_model_backfills_reasoning_from_content_and_details_without_overwriting() {
+        let mut body = json!({
+            "model": "MiniMax-M4",
+            "messages": [
+                { "role": "user", "content": "hi", "reasoning_content": "ignored-user" },
+                { "role": "assistant", "content": "a1", "reasoning_content": "minimax thought" },
+                {
+                    "role": "assistant",
+                    "content": "a2",
+                    "reasoning_details": [
+                        { "type": "reasoning.text", "text": "step 1; " },
+                        { "type": "reasoning.summary", "text": "", "summary": "step 2" }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": "a3",
+                    "reasoning": "already present",
+                    "reasoning_content": "should not overwrite"
+                },
+                { "role": "assistant", "content": "a4" }
+            ]
+        });
+
+        normalize_outbound(&mut body, None);
+
+        let msgs = body["messages"].as_array().unwrap();
+        assert!(msgs[0].get("reasoning").is_none());
+        assert_eq!(msgs[1]["reasoning"], "minimax thought");
+        assert_eq!(msgs[1]["reasoning_content"], "minimax thought");
+        assert_eq!(msgs[2]["reasoning"], "step 1; step 2");
+        assert_eq!(msgs[3]["reasoning"], "already present");
+        assert!(msgs[4].get("reasoning").is_none());
+    }
+
+    #[test]
+    fn deepseek_reasoning_and_small_budget_remain_intact() {
+        let model = json!({
+            "supportsReasoning": true,
+            "reasoning": { "supportedEfforts": ["low", "high"], "defaultEffort": "high" }
+        });
+        let mut ds = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                { "role": "user", "content": "q1" },
+                { "role": "assistant", "content": "a1", "reasoning_details": [{ "text": "ds detail" }] },
+                { "role": "assistant", "content": "a2" }
+            ]
+        });
+        normalize_outbound(&mut ds, Some(&model));
+        assert_eq!(ds["reasoning_effort"], "high");
+        assert_eq!(ds["thinking"]["type"], "enabled");
+        assert_eq!(ds["messages"][1]["reasoning"], "ds detail");
+        assert_eq!(ds["messages"][1]["reasoning_content"], "ds detail");
+        assert_eq!(ds["messages"][2]["reasoning"], " ");
+        assert_eq!(ds["messages"][2]["reasoning_content"], "");
+
+        // 保留国内版小预算不自动注入默认档位，但已有思考历史仍应补齐 reasoning 字段。
+        let mut small = json!({
+            "model": "MiniMax-M4",
+            "max_tokens": 512,
+            "messages": [
+                { "role": "assistant", "content": "a1", "reasoning_content": "keep trace" }
+            ]
+        });
+        normalize_outbound(&mut small, Some(&model));
+        assert!(small.get("reasoning_effort").is_none());
+        assert_eq!(small["messages"][0]["reasoning"], "keep trace");
+    }
+
+    #[test]
+    fn thinking_disabled_still_backfills_cross_model_history() {
+        let mut body = json!({
+            "model": "glm-5",
+            "thinking": { "type": "disabled" },
+            "reasoning_effort": "high",
+            "messages": [
+                { "role": "assistant", "content": "a1", "reasoning_content": "prior trace" }
+            ]
+        });
+        normalize_outbound(&mut body, None);
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["messages"][0]["reasoning"], "prior trace");
+    }
 }

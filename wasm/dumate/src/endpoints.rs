@@ -1,5 +1,6 @@
 pub const PROVIDER: &str = "dumate";
 pub const WEB: &str = "https://www.dumate.cn";
+pub const WEB_BAIDU: &str = "https://dumate.baidu.com";
 pub const CONSOLE: &str = "https://console.bce.baidu.com";
 pub const GATEWAY: &str = "https://dumate-svc.baidu.com";
 pub const LOGIN: &str =

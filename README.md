@@ -31,6 +31,7 @@ WASM migration additions:
 - WorkBuddy China checks official connectivity before its single chat submission and selects the official backup origin or validated address candidates when needed. It preserves the original proxy and TLS verification and does not replay a submitted chat.
 - Raccoon parses standard streaming responses directly without a redundant protocol-conversion round trip. Tools, reasoning, usage, error detection, real completion markers and bounded streaming are retained. The matching host grants capped compute budgets from actual input and new upstream content, with separate fuel, stack, memory and timeout diagnostics. Implemented but unverified.
 - For Raccoon's `sn-deepseek-v4-1-flash-1017`, the plugin sends the reasoning level specified by the model mapping or request. Enabling thinking alone does not imply `high`; an unsupported request level is rejected before sending. This rule does not apply to other models.
+- Antigravity WASM (`wasm/antigravity`) has moved off direct CloudCode HTTP reverse proxying (`origins: []`) to the controlled `antigravity.acp.v1` host bridge over the official unmodified `agy` CLI (signature- and version-checked, isolated per-account `--gemini_dir`, built-in zero-dependency loopback MCP tool bridge for client tool calls, `agy models`, `agy usage --json`, official token refresh, and `agy acp --login`). Direct image generation and reference-image editing are removed; existing stored Antigravity OAuth accounts are seamlessly reused without re-importing (legacy 6-scope tokens surface `antigravity_scope_relogin` if Google enforces the new `aicode` scope). Implemented, awaiting live-account verification.
 
 All additions are implemented but unverified. Compilation, packaging and signatures do not establish live-account acceptance.
 
@@ -52,7 +53,7 @@ All additions are implemented but unverified. Compilation, packaging and signatu
 | KukuAI (Baidu Wenku) | ✓ | ✗ | ✓ | ✓ | ✓ | — |
 | MonkeyCode (Chaitin, domestic / international) | ✓ | ✗ | ✓ | Implemented; unverified (WASM; international currency unit unconfirmed) | Implemented; unverified (WASM) | — |
 | Command Code | ✓ | ✗ | ✓ | — | — | — |
-| Antigravity (Google, Gemini / Claude / GPT-OSS) | ✓ (chat / image generation / reference editing) | ✓ | ✓ | Implemented; unverified (WASM: group & per-model quotas, AI Credits) | — | — |
+| Antigravity (Google, Gemini / Claude / GPT-OSS) | Implemented; unverified (WASM via official `agy` ACP: chat / tools / thinking / image input; direct image gen/edit removed) | Implemented; unverified (official `agy` refresh; legacy credentials reused) | Implemented; unverified (`agy models`) | Implemented; unverified (`agy usage --json`: group & per-model quotas, AI Credits) | — | — |
 | OfficeAce (Huawei Cloud, OfficeClaw) | ✓ | ✓ | ✓ | ✓ | ✓ | Implemented; unverified (new-user rewards share daily settlement) |
 | OrcaTerm (Tencent Cloud) | Moved to [Agent2WebProviders](https://github.com/ProvidersPlugin/Agent2WebProviders) (Web provider) | — | — | — | — | — |
 | ModelScope (MoDa, domestic / international) | ✓ | ✗ | ✓ | ✓ | ✓ | — |

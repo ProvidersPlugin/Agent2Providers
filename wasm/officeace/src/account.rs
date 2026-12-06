@@ -68,8 +68,14 @@ pub fn normalized(mut secret: Value, name: Option<&str>) -> Result<Value> {
     let credential = Credentials::from_secret(&secret);
     credential.forwarding()?;
     secret["baseUrl"] = json!(endpoints::official_base(&credential.base_url)?);
-    if !secret.is_object() || secret.to_string().len() > 128 * 1024 {
-        return Err(Error::http(400, "OfficeAce 凭据内容过大或格式无效"));
+    if !secret.is_object() {
+        return Err(Error::http(
+            400,
+            "OfficeAce 凭据格式不正确：内容必须是 JSON 对象（以 { 开头）",
+        ));
+    }
+    if secret.to_string().len() > 128 * 1024 {
+        return Err(Error::http(400, "OfficeAce 凭据内容超过 128 KiB 上限"));
     }
     if let Some(pair) = secret.get("dpopKeyPair") {
         DpopKey::from_json(pair)?;
@@ -205,8 +211,20 @@ pub fn normalize(params: &Value) -> Result<Value> {
 
 fn imported_payload(payload: Value) -> Result<Value> {
     use base64::Engine;
-    if !payload.is_object() || payload.to_string().len() > 128 * 1024 {
-        return Err(Error::http(400, "OfficeAce 凭据 JSON 格式无效或内容过大"));
+    if payload.is_array() {
+        return Err(Error::http(
+            400,
+            "OfficeAce 凭据格式不正确：仅支持 JSON 对象（以 { 开头），不支持列表/数组（以 [ 开头）",
+        ));
+    }
+    if !payload.is_object() {
+        return Err(Error::http(
+            400,
+            "OfficeAce 凭据格式不正确：内容必须是 JSON 对象（以 { 开头）",
+        ));
+    }
+    if payload.to_string().len() > 128 * 1024 {
+        return Err(Error::http(400, "OfficeAce 凭据内容超过 128 KiB 上限"));
     }
     let mut candidates = Vec::new();
     if !text(&payload, &["baseUrl", "base_url", "api_base", "apiBase"]).is_empty() {

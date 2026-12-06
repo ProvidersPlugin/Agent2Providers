@@ -1,39 +1,26 @@
-//! Antigravity 独立WASM，2026-11-10迁移本仓原生实现；来源与授权待核验项见包内licenses。
-//! 无WASI、无线程、无全局缓存。上游无独立签到/奖励端点的判断沿用原生adapter能力盘点；
-//! 仅OAuth、project、目录、额度、内容生成协议，不把正常登录/查询谎报为签到领取。
+//! Antigravity 独立 WASM 插件（纯官方 `agy` ACP 通道）：
+//! 所有对话、思考、图片输入、工具调用、模型目录、配额查询、令牌续期与账号登录均通过主程序受控能力
+//! `antigravity.acp.v1` 调用未修改的官方 `agy` CLI 完成，彻底移除高风控的直连 CloudCode 反代与直连生图。
+//! 无缝兼容存量旧账号凭证（Google refresh token）。
 
 mod account;
 mod aliases;
 mod argon;
-mod callback;
 mod catalog_shape;
 mod catalog_variants;
 mod chat;
-mod client;
-mod contents;
-mod control;
 mod credentials;
 mod desktop_launch;
-mod endpoints;
 mod errors;
 mod i18n;
-mod image_config;
-mod image_input;
-mod image_output;
-mod images;
 mod login;
 mod model_quotas;
 mod model_rules;
 mod models;
-mod oauth;
-mod outbound;
-mod project;
 mod reasoning;
 mod refresh;
-mod schema;
-mod signatures;
-mod sse;
-mod stream;
+mod settings;
+mod tasks;
 mod tiers;
 mod usage;
 mod usage_windows;
@@ -45,19 +32,37 @@ sdk::export_provider!(handle);
 
 fn metadata() -> Value {
     use sdk::error_rules::{attach, class, rule};
-    let meta = json!({ "id": PROVIDER_ID, "label": "Antigravity", "order": 29,
-        "capabilities": { "chat": true, "stateful": false, "refresh": true,
-            "model_refresh": true, "usage": true, "checkin": false, "claims": false,
-            "web_login": true, "sse_model_rewrite": true, "sse_strip_newline_chunks": false,
-            "anonymous_default_session": false, "system_proxy_when_unset": true,
-            "refresh_uses_account": true, "supports_default_model": false, "env_credentials": false },
+    let meta = json!({
+        "id": PROVIDER_ID,
+        "label": "Antigravity",
+        "order": 29,
+        "capabilities": {
+            "chat": true,
+            "stateful": false,
+            "refresh": true,
+            "model_refresh": true,
+            "usage": true,
+            "checkin": false,
+            "claims": false,
+            "web_login": true,
+            "sse_model_rewrite": true,
+            "sse_strip_newline_chunks": false,
+            "anonymous_default_session": false,
+            "system_proxy_when_unset": true,
+            "refresh_uses_account": true,
+            "supports_default_model": false,
+            "env_credentials": false
+        },
         "login_methods": [
-            { "kind": "browser", "button": "网页登录", "hint": "在 Google 官方页面完成授权，使用主程序受控本机回调" },
-            { "kind": "token", "label": "登录凭据", "placeholder": "粘贴 Google refresh token（以 1// 开头）", "extra_fields": [] }
+            { "kind": "browser", "button": "官方 CLI 登录", "hint": "通过官方 Antigravity CLI (agy) 发起 Google 登录并粘贴回调地址或授权码" },
+            { "kind": "token", "label": "登录凭据", "placeholder": "粘贴 Google refresh token（1// 开头）或官方令牌 JSON", "extra_fields": [] }
         ],
         "account_features": { "usage": true, "identifier": ["userId"], "long_lived": true },
+        "settings_group": settings::group(),
+        "settings_schema": settings::schema(),
         "desktop_launch": desktop_launch::summary(),
-        "default_models": catalog_shape::fallback() });
+        "default_models": catalog_shape::fallback()
+    });
     attach(
         meta,
         vec![
@@ -67,6 +72,7 @@ fn metadata() -> Value {
                 &[401],
                 &[
                     "antigravity_credentials",
+                    "antigravity_scope_relogin",
                     "antigravity_eligibility",
                     "antigravity_verification_required",
                     "antigravity_service_restricted",
@@ -77,11 +83,52 @@ fn metadata() -> Value {
             class("content", &[], &["antigravity_content_blocked"]),
         ],
         vec![
-            rule("ag_verification_required", "官方账号待验证（403）", "账号需要完成官方页面验证时，冷却该账号并切换其他账号。", "auth", &[403], "antigravity_verification_required", "switch_account", "fixed", 1800, true, 7200, "account"),
-            rule("ag_account_action", "官方账号服务受限（403）", "账号在官方侧受限时，冷却该账号并切换其他账号。", "auth", &[403], "antigravity_service_restricted", "switch_account", "fixed", 1800, true, 7200, "account"),
+            rule(
+                "ag_scope_relogin",
+                "旧凭证缺少新版官方权限（401）",
+                "旧账号缺少新版官方 agy 所需的权限范围，冷却该账号并切换其他账号，重新登录一次即可恢复。",
+                "auth",
+                &[401],
+                "antigravity_scope_relogin",
+                "switch_account",
+                "fixed",
+                1800,
+                true,
+                7200,
+                "account",
+            ),
+            rule(
+                "ag_verification_required",
+                "官方账号待验证（403）",
+                "账号需要完成官方页面验证时，冷却该账号并切换其他账号。",
+                "auth",
+                &[403],
+                "antigravity_verification_required",
+                "switch_account",
+                "fixed",
+                1800,
+                true,
+                7200,
+                "account",
+            ),
+            rule(
+                "ag_account_action",
+                "官方账号服务受限（403）",
+                "账号在官方侧受限时，冷却该账号并切换其他账号。",
+                "auth",
+                &[403],
+                "antigravity_service_restricted",
+                "switch_account",
+                "fixed",
+                1800,
+                true,
+                7200,
+                "account",
+            ),
         ],
     )
 }
+
 fn status(params: &Value) -> u16 {
     params["status"]
         .as_u64()
@@ -102,6 +149,9 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 .get("report")
                 .unwrap_or(&params["payload"]),
         )),
+        "tasks.list" => Ok(tasks::list()),
+        "tasks.categories" => Ok(tasks::categories()),
+        "tasks.run" => tasks::run(&params),
         "desktop.launch.check" => desktop_launch::check(),
         "desktop.launch.prepare" => desktop_launch::prepare(),
         "account.normalize" => account::normalize(&params),
@@ -122,12 +172,10 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "login.poll" => login::poll(&params),
         "login.cancel" => login::cancel(&params),
         "conversation" => {
-            chat::forward(&params)?;
+            chat::forward(params)?;
             Ok(Value::Null)
         }
-        "images.capabilities" => Ok(json!({ "generation": true, "editing": true })),
-        "images.generate" => images::generate(&params, false),
-        "images.edit" => images::generate(&params, true),
+        "images.capabilities" => Ok(json!({ "generation": false, "editing": false })),
         "classify" => Ok(errors::classify(status(&params), &params["body"])),
         "is_error_response" => Ok(json!(
             status(&params) >= 400 || errors::failed(&params["body"])

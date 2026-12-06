@@ -7,7 +7,7 @@
     "login.forms.v1", "login.interaction.v1", "errors.v1", "checkin.rolling.v1",
     "protocol.convert.v1", "verification.account.v1", "verification.claim.v1", "desktop.launch.v1"
   ],
-  "origins": ["https://zcode.z.ai", "https://api.z.ai", "https://chat.z.ai", "https://raw.githubusercontent.com"],
+  "origins": ["https://zcode.z.ai", "https://api.z.ai", "https://chat.z.ai", "https://cdn-zcode.z.ai"],
   "desktop_launch": {
     "version": 1,
     "clients": [

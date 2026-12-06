@@ -62,7 +62,7 @@ pub fn group_name(raw: &str) -> String {
     }
 }
 fn raw_window(bucket: &Value) -> String {
-    util::text(bucket, &["window", "bucketId", "bucket_id"])
+    util::text(bucket, &["window", "bucketId", "bucket_id", "id"])
 }
 pub fn window_code(bucket: &Value) -> String {
     let raw = raw_window(bucket);
@@ -80,16 +80,22 @@ pub fn window_code(bucket: &Value) -> String {
     }
 }
 fn window_name(bucket: &Value) -> String {
-    let name = util::text(bucket, &["displayName", "display_name"]);
+    match window_code(bucket).as_str() {
+        "weekly" => return "每周".into(),
+        "5h" => return "5 小时".into(),
+        "daily" => return "每日".into(),
+        "monthly" => return "每月".into(),
+        _ => {}
+    }
+    let name = util::text(bucket, &["displayName", "display_name", "name"]);
     if !name.is_empty() {
         return name;
     }
     let raw = raw_window(bucket);
-    match window_code(bucket).as_str() {
-        "weekly" => "每周".into(),
-        "5h" => "5 小时".into(),
-        _ if raw.is_empty() => "额度".into(),
-        _ => raw,
+    if raw.is_empty() {
+        "额度".into()
+    } else {
+        raw
     }
 }
 pub fn percent_text(value: f64) -> String {
@@ -283,7 +289,29 @@ pub fn wallets_with_models(
 
     let mut parsed_groups: Vec<GroupEntries> = Vec::new();
     for group in payload["groups"].as_array().into_iter().flatten() {
-        let group_name = group_name(&util::text(group, &["displayName", "display_name"]));
+        let mut group_name =
+            group_name(&util::text(group, &["displayName", "display_name", "name"]));
+        if group_name.is_empty() {
+            let inferred = group["buckets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|b| {
+                    let bid = util::text(b, &["bucketId", "bucket_id", "id"]).to_ascii_lowercase();
+                    if bid.contains("argon") {
+                        Some("Gemini 4 Argon")
+                    } else if bid.starts_with("3p-") || bid.contains("claude") || bid.contains("gpt") {
+                        Some("Claude/GPT")
+                    } else if bid.starts_with("gemini") {
+                        Some("Gemini")
+                    } else {
+                        None
+                    }
+                });
+            if let Some(name) = inferred {
+                group_name = name.into();
+            }
+        }
         let mut has_5h = false;
         let mut exhausted_weekly_models = None;
         let mut entries = Vec::new();
@@ -303,7 +331,7 @@ pub fn wallets_with_models(
             } else {
                 format!("{group_name} · {window}")
             };
-            let raw_key = util::text(bucket, &["bucketId", "bucket_id"]);
+            let raw_key = util::text(bucket, &["bucketId", "bucket_id", "id"]);
             let reset = (fraction < 1.0)
                 .then(|| util::rfc3339(&util::text(bucket, &["resetTime", "reset_time"])))
                 .flatten();

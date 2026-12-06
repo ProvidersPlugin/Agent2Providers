@@ -5,8 +5,29 @@ use super::{account, errors, models, reasoning, upstream, version};
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
-#[derive(Default)]
-struct Output {
+trait StreamSink {
+    fn validate(&self, account: &Value) -> Result<()>;
+    fn head(&mut self, status: u16) -> Result<()>;
+    fn bytes(&mut self, bytes: &[u8]) -> Result<()>;
+}
+
+struct HostSink;
+
+impl StreamSink for HostSink {
+    fn validate(&self, account: &Value) -> Result<()> {
+        account::validate_current(account)
+    }
+
+    fn head(&mut self, status: u16) -> Result<()> {
+        sdk::stream_head(status)
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        sdk::stream_bytes(bytes)
+    }
+}
+
+struct Output<S = HostSink> {
     pending: Vec<Vec<u8>>,
     pending_bytes: usize,
     started: bool,
@@ -14,31 +35,44 @@ struct Output {
     meaningful: bool,
     finished: bool,
     account: Value,
+    sink: S,
 }
 
-impl Output {
+impl Output<HostSink> {
     fn new(account: Value) -> Self {
+        Self::with_sink(account, HostSink)
+    }
+}
+
+impl<S: StreamSink> Output<S> {
+    fn with_sink(account: Value, sink: S) -> Self {
         Self {
+            pending: Vec::new(),
+            pending_bytes: 0,
+            started: false,
+            completed: false,
+            meaningful: false,
+            finished: false,
             account,
-            ..Self::default()
+            sink,
         }
     }
 
     fn start(&mut self) -> Result<()> {
-        account::validate_current(&self.account)?;
+        self.sink.validate(&self.account)?;
         if !self.started {
-            sdk::stream_head(200)?;
+            self.sink.head(200)?;
             self.started = true;
         }
         for bytes in self.pending.drain(..) {
-            sdk::stream_bytes(&bytes)?;
+            self.sink.bytes(&bytes)?;
         }
         self.pending_bytes = 0;
         Ok(())
     }
 
     fn event(&mut self, data: &str) -> Result<()> {
-        account::validate_current(&self.account)?;
+        self.sink.validate(&self.account)?;
         if self.completed {
             return Ok(());
         }
@@ -47,7 +81,7 @@ impl Output {
                 return Err(Error::http(502, "LobsterAI 未返回有效回答或结束原因"));
             }
             self.start()?;
-            sdk::stream_bytes(b"data: [DONE]\n\n")?;
+            self.sink.bytes(b"data: [DONE]\n\n")?;
             self.completed = true;
             return Ok(());
         }
@@ -82,9 +116,12 @@ impl Output {
                     .is_some_and(|text| !text.is_empty());
             if let Some(reason) = choice["finish_reason"]
                 .as_str()
+                .map(str::trim)
                 .filter(|reason| !reason.is_empty())
             {
-                if matches!(reason, "content_filter" | "safety") {
+                if reason.eq_ignore_ascii_case("content_filter")
+                    || reason.eq_ignore_ascii_case("safety")
+                {
                     return Err(errors::upstream(403, &json!({ "code": "content_filter" })));
                 }
                 self.finished = true;
@@ -107,7 +144,7 @@ impl Output {
         }
         let bytes = format!("data: {chunk}\n\n").into_bytes();
         if self.started {
-            return sdk::stream_bytes(&bytes);
+            return self.sink.bytes(&bytes);
         }
         self.pending_bytes = self.pending_bytes.saturating_add(bytes.len());
         if self.pending_bytes > 1024 * 1024 {
@@ -118,6 +155,45 @@ impl Output {
             self.start()?;
         }
         Ok(())
+    }
+
+    fn finish_sse(&mut self, decoder: Decoder) -> Result<()> {
+        for (event, data) in decoder.finish()? {
+            if event == "error" {
+                return Err(errors::stream_error(&data));
+            }
+            self.event(&data)?;
+        }
+        if self.completed {
+            return Ok(());
+        }
+        if self.finished {
+            // 上游已返回有效 finish_reason 并正常关闭连接但省略了 [DONE]：补发结束标记，避免宿主误判流未收尾。
+            return self.event("[DONE]");
+        }
+        Err(Error::http(
+            502,
+            "LobsterAI 上游流提前中断，未收到完整结束标记",
+        ))
+    }
+
+    fn consume_sse<F>(&mut self, mut read: F) -> Result<()>
+    where
+        F: FnMut() -> Result<Option<Vec<u8>>>,
+    {
+        let mut decoder = Decoder::default();
+        while let Some(bytes) = read()? {
+            for (event, data) in decoder.push(&bytes)? {
+                if event == "error" {
+                    return Err(errors::stream_error(&data));
+                }
+                self.event(&data)?;
+                if self.completed {
+                    return Ok(());
+                }
+            }
+        }
+        self.finish_sse(decoder)
     }
 
     fn consume(&mut self, mut response: http::Response) -> Result<()> {
@@ -164,31 +240,7 @@ impl Output {
         if content_type.contains("text/html") {
             return Err(Error::http(502, "LobsterAI 返回了网页而不是模型回答"));
         }
-        let mut decoder = Decoder::default();
-        while let Some(bytes) = response.read().map_err(upstream::transport)? {
-            for (event, data) in decoder.push(&bytes)? {
-                if event == "error" {
-                    return Err(errors::stream_error(&data));
-                }
-                self.event(&data)?;
-                if self.completed {
-                    return Ok(());
-                }
-            }
-        }
-        for (event, data) in decoder.finish()? {
-            if event == "error" {
-                return Err(errors::stream_error(&data));
-            }
-            self.event(&data)?;
-        }
-        if self.completed {
-            return Ok(());
-        }
-        Err(Error::http(
-            502,
-            "LobsterAI 上游流提前中断，未收到完整结束标记",
-        ))
+        self.consume_sse(|| response.read().map_err(upstream::transport))
     }
 }
 
@@ -467,5 +519,162 @@ pub fn forward(params: Value) -> Result<()> {
             Err(error)
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Output, StreamSink};
+    use agent2api_wasm_sdk::{json, Error, Result, Value};
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct TestSink {
+        heads: Vec<u16>,
+        chunks: Vec<String>,
+    }
+
+    impl StreamSink for TestSink {
+        fn validate(&self, _account: &Value) -> Result<()> {
+            Ok(())
+        }
+
+        fn head(&mut self, status: u16) -> Result<()> {
+            self.heads.push(status);
+            Ok(())
+        }
+
+        fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
+            self.chunks.push(String::from_utf8_lossy(bytes).into_owned());
+            Ok(())
+        }
+    }
+
+    fn run_sse(reads: Vec<Result<Option<Vec<u8>>>>) -> (Output<TestSink>, Result<()>) {
+        let mut queue = VecDeque::from(reads);
+        let mut output = Output::with_sink(json!({}), TestSink::default());
+        let result = output.consume_sse(|| queue.pop_front().unwrap_or(Ok(None)));
+        (output, result)
+    }
+
+    #[test]
+    fn eof_after_finish_reason_and_trailing_usage_emits_done() {
+        let sse = concat!(
+            "data:{\"choices\":[{\"delta\":{\"content\":\"助手。\",\"role\":\"assistant\"},\"index\":0}],\"model\":\"MiniMax-M3\",\"object\":\"chat.completion.chunk\"}\n\n",
+            "data:{\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":\"stop\",\"index\":0}],\"model\":\"MiniMax-M3\",\"object\":\"chat.completion.chunk\"}\n\n",
+            "data:{\"base_resp\":{\"status_code\":0,\"status_msg\":\"\"},\"choices\":[],\"usage\":{\"completion_tokens\":41,\"completion_tokens_details\":{\"reasoning_tokens\":20},\"prompt_tokens\":202,\"total_tokens\":243}}\n\n",
+        );
+        let (output, result) = run_sse(vec![Ok(Some(sse.as_bytes().to_vec())), Ok(None)]);
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+        assert!(output.started);
+        assert!(output.finished);
+        assert!(output.completed);
+        assert_eq!(output.sink.heads, vec![200]);
+        assert_eq!(output.sink.chunks.len(), 4);
+        assert!(output.sink.chunks[2].contains("\"total_tokens\":243"));
+        assert_eq!(output.sink.chunks[3], "data: [DONE]\n\n");
+    }
+
+    #[test]
+    fn explicit_done_completes_without_duplicate() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\",\"index\":0}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (output, result) = run_sse(vec![Ok(Some(sse.as_bytes().to_vec())), Ok(None)]);
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+        assert!(output.completed);
+        let done_count = output
+            .sink
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.as_str() == "data: [DONE]\n\n")
+            .count();
+        assert_eq!(done_count, 1);
+    }
+
+    #[test]
+    fn eof_after_tool_calls_finish_reason_without_done_succeeds() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"ok\\\"}\"}}]},\"index\":0}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\",\"index\":0}]}\n\n",
+        );
+        let (output, result) = run_sse(vec![Ok(Some(sse.as_bytes().to_vec())), Ok(None)]);
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+        assert!(output.completed);
+        assert_eq!(output.sink.chunks.last().map(String::as_str), Some("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn eof_with_unterminated_trailing_usage_flushes_then_emits_done() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\",\"index\":0}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"reasoning_tokens\":2,\"total_tokens\":15}}",
+        );
+        let (output, result) = run_sse(vec![Ok(Some(sse.as_bytes().to_vec())), Ok(None)]);
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+        assert!(output.completed);
+        assert_eq!(output.sink.chunks.len(), 3);
+        assert!(output.sink.chunks[1].contains("\"completion_tokens_details\":{\"reasoning_tokens\":2}"));
+        assert_eq!(output.sink.chunks[2], "data: [DONE]\n\n");
+    }
+
+    #[test]
+    fn eof_mid_stream_without_finish_reason_or_done_fails_502() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"index\":0}]}\n\n";
+        let (output, result) = run_sse(vec![Ok(Some(sse.as_bytes().to_vec())), Ok(None)]);
+        let error = result.expect_err("mid-stream EOF must fail");
+        assert_eq!(error.status, Some(502));
+        assert!(error.message.contains("上游流提前中断"));
+        assert!(output.started);
+        assert!(!output.finished);
+        assert!(!output.completed);
+        assert!(!output.sink.chunks.iter().any(|chunk| chunk.contains("[DONE]")));
+    }
+
+    #[test]
+    fn empty_stream_without_content_or_finish_reason_fails_502() {
+        let (output, result) = run_sse(vec![Ok(None)]);
+        let error = result.expect_err("empty stream must fail");
+        assert_eq!(error.status, Some(502));
+        assert!(!output.started);
+        assert!(output.sink.heads.is_empty());
+
+        let role_only = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n";
+        let (output, result) = run_sse(vec![Ok(Some(role_only.as_bytes().to_vec())), Ok(None)]);
+        let error = result.expect_err("role-only stream without finish_reason must fail");
+        assert_eq!(error.status, Some(502));
+        assert!(!output.started);
+        assert!(output.sink.heads.is_empty());
+    }
+
+    #[test]
+    fn content_filter_and_safety_finish_reasons_are_rejected() {
+        for reason in ["content_filter", "safety"] {
+            let sse = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}},\"finish_reason\":\"{reason}\",\"index\":0}}]}}\n\n"
+            );
+            let (output, result) = run_sse(vec![Ok(Some(sse.as_bytes().to_vec())), Ok(None)]);
+            let error = result.expect_err("blocked finish_reason must fail");
+            assert_eq!(error.status, Some(403));
+            assert_eq!(error.code.as_deref(), Some("lobsterai_content"));
+            assert!(!output.finished);
+            assert!(!output.completed);
+            assert!(!output.sink.chunks.iter().any(|chunk| chunk.contains("[DONE]")));
+        }
+    }
+
+    #[test]
+    fn transport_error_after_finish_reason_is_not_masked() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\",\"index\":0}]}\n\n";
+        let (output, result) = run_sse(vec![
+            Ok(Some(sse.as_bytes().to_vec())),
+            Err(Error::http(502, "network reset")),
+        ]);
+        let error = result.expect_err("transport error must not be swallowed");
+        assert_eq!(error.status, Some(502));
+        assert_eq!(error.message, "network reset");
+        assert!(!output.completed);
+        assert!(!output.sink.chunks.iter().any(|chunk| chunk.contains("[DONE]")));
     }
 }

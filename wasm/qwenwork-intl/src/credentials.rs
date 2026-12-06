@@ -28,8 +28,20 @@ pub fn decode(value: &Value) -> Result<Value> {
         } else {
             value.clone()
         };
-        if !value.is_object() || value.to_string().len() > 256 * 1024 {
-            return Err(Error::http(400, "千问办公凭据必须是有界 JSON 对象"));
+        if value.is_array() {
+            return Err(Error::http(
+                400,
+                "千问办公凭据格式不正确：仅支持单个账号的 JSON 对象（以 { 开头），不支持列表/数组（以 [ 开头）",
+            ));
+        }
+        if !value.is_object() {
+            return Err(Error::http(
+                400,
+                "千问办公凭据格式不正确：内容必须是单个账号的 JSON 对象（以 { 开头）",
+            ));
+        }
+        if value.to_string().len() > 256 * 1024 {
+            return Err(Error::http(400, "千问办公凭据内容超过 256 KiB 上限"));
         }
         owner(&value)?;
         if value["desktop"] == true || value["importDesktop"] == true {

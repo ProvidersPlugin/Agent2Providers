@@ -139,12 +139,26 @@ pub fn upstream(status: u16, body: &Value) -> Error {
         )
     } else if matches!(c, Some(1005 | 4008)) || marker == "trae_plan_limit" {
         (429, "trae_plan_limit", "Trae 当前模型或套餐额度不足")
-    } else if status == 429 || matches!(c, Some(4011 | 9074)) || marker == "trae_rate_limited" {
+    } else if c == Some(9074) {
         (
             429,
             "trae_rate_limited",
-            "Trae 暂时拒绝本次请求，请稍后手动重试",
+            "Trae 当前参与人数过多或临时拒绝本次请求（9074），请稍后重试",
         )
+    } else if c == Some(4011) {
+        (
+            429,
+            "trae_rate_limited",
+            "Trae 触发上游频率限制（4011），请稍后重试",
+        )
+    } else if status == 429 {
+        (
+            429,
+            "trae_rate_limited",
+            "Trae 接口请求过于频繁（HTTP 429），请稍后重试",
+        )
+    } else if marker == "trae_rate_limited" {
+        (429, "trae_rate_limited", "Trae 触发限流，请稍后重试")
     } else if matches!(c, Some(4001 | 4023)) || marker == "trae_model_unavailable" {
         (
             404,
@@ -255,5 +269,60 @@ mod tests {
             fallback.message,
             "Trae 当前账号目录不支持本次请求所需的模型能力"
         );
+    }
+
+    #[test]
+    fn distinguishes_9074_4011_and_http_429_messages_and_classification() {
+        let e9074 = upstream(200, &json!({ "code": 9074, "message": "busy" }));
+        assert_eq!(e9074.status, Some(429));
+        assert_eq!(e9074.code.as_deref(), Some("trae_rate_limited"));
+        assert_eq!(e9074.upstream_code, Some(9074));
+        assert!(e9074.message.contains("9074"));
+
+        let e4011 = upstream(200, &json!({ "code": 4011 }));
+        assert_eq!(e4011.status, Some(429));
+        assert_eq!(e4011.code.as_deref(), Some("trae_rate_limited"));
+        assert_eq!(e4011.upstream_code, Some(4011));
+        assert!(e4011.message.contains("4011"));
+
+        let e429 = upstream(429, &Value::Null);
+        assert_eq!(e429.status, Some(429));
+        assert_eq!(e429.code.as_deref(), Some("trae_rate_limited"));
+        assert_eq!(e429.upstream_code, None);
+        assert!(e429.message.contains("429"));
+
+        // 三类提示文案互不相同，且都不含「已签到/已领取」。
+        assert_ne!(e9074.message, e4011.message);
+        assert_ne!(e9074.message, e429.message);
+        assert_ne!(e4011.message, e429.message);
+        for msg in [&e9074.message, &e4011.message, &e429.message] {
+            assert!(!msg.contains("已签到") && !msg.contains("已领取"));
+        }
+
+        // HTTP 429 同时携带业务码 9074/4011 时优先展示明确业务码文案。
+        assert_eq!(
+            upstream(429, &json!({ "code": 9074 })).message,
+            e9074.message
+        );
+        assert_eq!(
+            upstream(429, &json!({ "code": 4011 })).message,
+            e4011.message
+        );
+
+        // classify 均维持 quota_limited 且保留 upstream_code。
+        let c9074 = classify(200, &json!({ "code": 9074 }));
+        assert_eq!(c9074["kind"], json!("quota_limited"));
+        assert_eq!(c9074["upstream_code"], json!(9074));
+        assert_eq!(c9074["message"], json!(e9074.message));
+
+        let c4011 = classify(200, &json!({ "code": 4011 }));
+        assert_eq!(c4011["kind"], json!("quota_limited"));
+        assert_eq!(c4011["upstream_code"], json!(4011));
+        assert_eq!(c4011["message"], json!(e4011.message));
+
+        let c429 = classify(429, &json!({}));
+        assert_eq!(c429["kind"], json!("quota_limited"));
+        assert_eq!(c429["upstream_code"], Value::Null);
+        assert_eq!(c429["message"], json!(e429.message));
     }
 }

@@ -76,9 +76,17 @@ fn direct_at(value: &Value, depth: usize) -> Result<Value> {
         }
         return Ok(json!({ "accessToken": token(text)? }));
     }
-    if !value.is_object() || value.to_string().len() > 256 * 1024 || value.get("accounts").is_some()
-    {
-        return Err(Error::http(400, "请导入单个科搭账号，不要导入整个账号池"));
+    if value.is_array() || value.get("accounts").is_some() {
+        return Err(Error::http(400, "请导入单个科搭账号，不要导入整个账号池或数组列表"));
+    }
+    if !value.is_object() {
+        return Err(Error::http(
+            400,
+            "科搭凭据格式不正确：内容必须是单个账号的 JSON 对象（以 { 开头）",
+        ));
+    }
+    if value.to_string().len() > 256 * 1024 {
+        return Err(Error::http(400, "科搭凭据内容超过 256 KiB 上限"));
     }
     if let Some(text) = value.get("credentialJson").and_then(Value::as_str) {
         return direct_at(&json!(text), depth + 1);

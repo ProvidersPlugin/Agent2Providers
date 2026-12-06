@@ -240,6 +240,12 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
+### 2026-12（3.6.2-beta.2 之后）：新增官方 Antigravity 受控 ACP 宿主能力（`antigravity.acp.v1`）
+
+- **变更内容**：主程序新增仅对官方 `antigravity` 提供商开放的受控宿主能力 `antigravity.acp.v1`（依赖 `accounts.cas.v1`、`chat.stream.v1`、`catalog.v1`、`login.forms.v1`），`agent2api-wasm-sdk` 同步新增 `antigravity_acp` 辅助模块。官方 `wasm/antigravity` 插件改由未修改的官方 `agy` CLI（ACP 流式对话、内置零依赖本地 MCP 工具桥、`agy models`、`agy usage --json`、官方续期与 `agy acp --login` 登录，按账号目录隔离 `--gemini_dir`）驱动，清空 `origins` 并移除直连 CloudCode 反代与直连生图/改图，保留存量账号凭据无缝复用（如旧 6-scope 令牌遇到上游强制 `aicode` 权限则返回 `antigravity_scope_relogin` 提示重登）。`pack.json` / `wasm.json` 结构、ABI（`1`）与所有通用能力不变。
+- **生效版本**：主程序 `3.6.2-beta.2` 之后的发布版本及基于新版 SDK 构建的 `agent2api-wasm-antigravity`（正式发版时补上确切版本号）。
+- **兼容性与迁移**：既有第三方插件与仓库内其他插件 **100% 向后兼容**，无需调整（第三方插件不可声明该专属能力）；升级新版 Antigravity 插件前需先更新主程序，存量 Antigravity 账号无需删除重建。
+
 ### 2026-12（3.6.2-beta.2 之后）：社区目录与自定义插件源全面支持三类插件
 
 - **变更内容**：`#agent2api-plugin` 自动收录、社区目录（主清单切换为 `community-plugins.json`，`schemaVersion: 2`）以及自定义插件源清单支持全部三类插件（提供商 `agent`/`web`、定时任务 `scheduled_task`、本机采集 `local_collector`）；旧版客户端使用的 `community-wasm.json`（`schemaVersion: 1`）保留，仅返回提供商插件。

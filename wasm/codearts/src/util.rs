@@ -41,8 +41,15 @@ pub fn object(text: &str) -> Result<Value> {
     }
     let value: Value = serde_json::from_str(text.trim().trim_start_matches('\u{feff}').trim())
         .map_err(|_| errors::invalid("请导入或粘贴完整的单账号凭据 JSON，不接受文件路径或单独的令牌"))?;
+    if value.is_array() {
+        return Err(errors::invalid(
+            "CodeArts 凭据格式不正确：仅支持单个账号的 JSON 对象（以 { 开头），不支持列表/数组（以 [ 开头）",
+        ));
+    }
     if !value.is_object() {
-        return Err(errors::invalid("CodeArts 凭据必须是单个 JSON 对象"));
+        return Err(errors::invalid(
+            "CodeArts 凭据格式不正确：内容必须是单个账号的 JSON 对象（以 { 开头）",
+        ));
     }
     Ok(value)
 }

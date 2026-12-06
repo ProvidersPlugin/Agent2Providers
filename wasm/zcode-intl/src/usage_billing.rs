@@ -23,12 +23,20 @@ const ENDS: [&str; 6] = [
 ];
 
 pub fn fetch(record: &Value) -> Result<Value> {
+    read(record).map(|data| normalize(&data))
+}
+
+pub fn read(record: &Value) -> Result<Value> {
+    let version = config::app_version()?;
+    read_version(record, &version)
+}
+
+pub fn read_version(record: &Value, version: &str) -> Result<Value> {
     let jwt = account::jwt(&record["secret"]);
     let mid = account::mid(&record["secret"]);
-    let version = config::app_version()?;
     let reply = network::request(
         "GET",
-        &config::billing_url("balance", &version),
+        &config::billing_url("balance", version),
         config::billing_headers(&jwt, &mid),
         None,
     )?;
@@ -49,7 +57,7 @@ pub fn fetch(record: &Value) -> Result<Value> {
     {
         return Err(Error::http(502, "ZCode 余额响应缺少有效套餐数据"));
     }
-    Ok(normalize(&data))
+    Ok(data)
 }
 
 fn seconds(value: &Value) -> Option<f64> {

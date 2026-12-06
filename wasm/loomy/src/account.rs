@@ -199,8 +199,11 @@ pub fn normalized(session: &str, uid: &str, phone: &str, name: Option<&str>) -> 
 }
 
 fn parsed(raw: &str) -> Result<Value> {
-    if raw.trim().is_empty() || raw.len() > 256 * 1024 {
-        return Err(Error::http(400, "Loomy 凭据文本为空或超过大小限制"));
+    if raw.trim().is_empty() {
+        return Err(Error::http(400, "Loomy 凭据内容为空"));
+    }
+    if raw.len() > 256 * 1024 {
+        return Err(Error::http(400, "Loomy 凭据内容超过 256 KiB 上限"));
     }
     if raw.trim_start().starts_with('{') {
         serde_json::from_str(raw).map_err(|_| Error::http(400, "Loomy 凭据 JSON 格式不正确"))

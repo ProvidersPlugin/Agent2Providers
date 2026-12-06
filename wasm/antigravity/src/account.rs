@@ -1,8 +1,9 @@
-//! 手工导入只收 Google refresh token。旧原生没有 Desktop/文件链，不虚构本机 helper。
-//! 归一化会在用户实际导入时刷新校验；开发过程中不发登录请求。
+//! 账号归一化、稳定身份与公开视图：
+//! 完全兼容旧版保存的 Google refresh token 凭证，也支持直接粘贴官方 `antigravity-oauth-token` JSON。
+//! 导入时通过官方 `agy` 在临时隔离目录校验并换发新鲜访问令牌，不直接发 Google OAuth 请求。
 
-use super::{credentials, oauth, project, util};
-use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+use super::{credentials, settings, util};
+use agent2api_wasm_sdk::{self as sdk, antigravity_acp, json, Error, Result, Value};
 
 pub fn identity(secret: &Value) -> String {
     let secret = credentials::fields(secret);
@@ -21,15 +22,21 @@ pub fn view(secret: &Value) -> Value {
     let secret = credentials::fields(secret);
     let refresh = util::text(secret, &["refreshToken", "refresh_token"]);
     let access = util::text(secret, &["accessToken", "access_token"]);
-    let mut view = json!({ "name": util::safe_text(&util::text(secret, &["name"]), 100),
+    let mut view = json!({
+        "name": util::safe_text(&util::text(secret, &["name"]), 100),
         "userId": util::safe_text(&util::text(secret, &["userId", "email"]), 480),
         "email": util::safe_text(&util::text(secret, &["email"]), 480),
         "projectId": util::safe_text(&util::text(secret, &["projectId", "project_id"]), 1024),
         "source": util::safe_text(&util::text(secret, &["source"]), 64),
-        "tokenTail": util::tail(&refresh), "hasRefreshToken": !refresh.is_empty(),
-        "hasAccessToken": !access.is_empty(), "refreshTokenLongLived": true,
+        "tokenTail": util::tail(&refresh),
+        "hasRefreshToken": !refresh.is_empty(),
+        "hasAccessToken": !access.is_empty(),
+        "refreshTokenLongLived": true,
         "desktopLaunchAvailable": !refresh.is_empty() && secret["desktopReadOnly"] != true,
-        "available": !refresh.is_empty(), "canRefresh": !refresh.is_empty(), "desktop": false });
+        "available": !refresh.is_empty(),
+        "canRefresh": !refresh.is_empty(),
+        "desktop": false
+    });
     if let Some(at) = credentials::expiry(secret) {
         view["expiresAt"] = json!(at);
     }
@@ -59,7 +66,12 @@ pub fn normalized(mut secret: Value, source: &str, name: Option<&str>) -> Result
     if identity.is_empty() || identity.len() > 512 || identity.chars().any(char::is_control) {
         return Err(Error::http(400, "Antigravity 账号身份字段无效"));
     }
-    Ok(json!({ "identity": identity, "public": view(&secret), "secret": secret, "desktop": false }))
+    Ok(json!({
+        "identity": identity,
+        "public": view(&secret),
+        "secret": secret,
+        "desktop": false
+    }))
 }
 
 fn trim_wrappers(text: &str) -> String {
@@ -68,6 +80,14 @@ fn trim_wrappers(text: &str) -> String {
         .trim()
         .to_string()
 }
+
+fn looks_like_native_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with('{')
+        || trimmed.starts_with("go-keyring-base64:")
+        || trimmed.starts_with("go-keyring-encoded:")
+}
+
 fn normalize_token(raw: &str) -> String {
     let mut cleaned = trim_wrappers(raw);
     for label in ["refresh_token", "refreshtoken", "refresh token", "token"] {
@@ -106,7 +126,7 @@ pub fn normalize(params: &Value) -> Result<Value> {
     {
         return Err(Error::http(
             400,
-            "Antigravity 不支持桌面或文件导入，请网页登录或粘贴续期凭据",
+            "Antigravity 请使用官方登录或粘贴续期凭据 / 官方令牌 JSON",
         ));
     }
     let payload = source["payload"]
@@ -117,33 +137,31 @@ pub fn normalize(params: &Value) -> Result<Value> {
         .as_str()
         .map(str::to_string)
         .unwrap_or_else(|| util::text(payload, &["refreshToken", "refresh_token", "token"]));
-    if raw.is_empty() || raw.chars().count() > 8192 {
+    if raw.is_empty() || raw.chars().count() > 65_536 {
         return Err(Error::http(
             400,
-            "请粘贴有效长度的 Google refresh token，而非本机路径或整份文件",
+            "请粘贴有效的 Google refresh token 或官方 antigravity-oauth-token JSON",
         ));
     }
-    let refresh = util::header(&normalize_token(&raw), 16_384)?;
-    if refresh.is_empty() {
-        return Err(Error::http(400, "请粘贴 Google refresh token"));
-    }
-    let patch = oauth::refresh(&refresh)?;
-    let mut secret = json!({ "refreshToken": refresh });
-    secret = credentials::merge(&secret, &patch)?;
-    let token = credentials::token(&secret)?;
-    let project = util::header(&util::text(payload, &["projectId", "project_id"]), 1024)?;
-    let project = if project.is_empty() {
-        project::discover(&token, || Ok(())).unwrap_or_default()
+
+    let agy_path = settings::agy_path();
+    let verified = if looks_like_native_token(&raw) {
+        antigravity_acp::verify_import(None, Some(&raw), agy_path.as_deref())?
     } else {
-        project
+        let refresh = util::header(&normalize_token(&raw), 16_384)?;
+        if refresh.is_empty() {
+            return Err(Error::http(400, "请粘贴 Google refresh token"));
+        }
+        antigravity_acp::verify_import(Some(&refresh), None, agy_path.as_deref())?
     };
-    if !project.is_empty() {
-        secret["projectId"] = json!(project);
+
+    let mut secret = verified["token"].clone();
+    if !secret.is_object() {
+        return Err(Error::http(502, "官方 agy 校验导入凭据未返回有效结果"));
     }
-    // 保留原生手工入口：邮箱由用户填写，网页入口才会 best-effort 调 userinfo。
-    let email = util::header(&util::text(payload, &["email"]), 480)?;
-    if !email.is_empty() {
-        secret["email"] = json!(email);
+    let email_input = util::header(&util::text(payload, &["email"]), 480)?;
+    if !email_input.is_empty() && util::text(&secret, &["email"]).is_empty() {
+        secret["email"] = json!(email_input);
     }
     normalized(
         secret,
@@ -157,12 +175,14 @@ pub fn current() -> Result<Value> {
     credentials::parse(&record["secret"])?;
     Ok(record)
 }
+
 pub fn unchanged(secret: &Value) -> Result<()> {
     if sdk::account()?["secret"] != *secret {
         return Err(util::conflict());
     }
     Ok(())
 }
+
 pub fn update(mut record: Value, patch: &Value) -> Result<Value> {
     let next = credentials::merge(&record["secret"], patch)?;
     let parsed = credentials::parse(&next)?;

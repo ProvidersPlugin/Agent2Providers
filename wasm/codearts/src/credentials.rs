@@ -121,10 +121,18 @@ pub fn payload(value: &Value) -> Result<Value> {
     } else {
         value.clone()
     };
-    if !value.is_object() || value.to_string().len() > 128 * 1024 {
+    if value.is_array() {
         return Err(errors::invalid(
-            "CodeArts 需要一份不超过 128 KiB 的单账号凭据 JSON",
+            "CodeArts 凭据格式不正确：仅支持单个账号的 JSON 对象（以 { 开头），不支持列表/数组（以 [ 开头）",
         ));
+    }
+    if !value.is_object() {
+        return Err(errors::invalid(
+            "CodeArts 凭据格式不正确：内容必须是单个账号的 JSON 对象（以 { 开头）",
+        ));
+    }
+    if value.to_string().len() > 128 * 1024 {
+        return Err(errors::invalid("CodeArts 凭据内容超过 128 KiB 上限"));
     }
     own_provider(&value)?;
     // 严格保留原生的两个嵌套入口；不识别文件路径、客户端来源或任意 secret 包装。

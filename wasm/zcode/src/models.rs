@@ -6,7 +6,7 @@ use agent2api_wasm_sdk::{
     state::{self, Scope},
     Error, Result, Value,
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 
 const CDN: &str = "https://cdn-zcode.z.ai";
 const TTL: i64 = 600_000;
@@ -25,7 +25,8 @@ fn bound(record: &Value) -> Result<Value> {
     )
 }
 
-const MODELS: [(&str, &str, i64); 11] = [
+const MODELS: [(&str, &str, i64); 12] = [
+    ("glm-5.4", "GLM-5.4", 128_000),
     ("glm-5.3", "GLM-5.3", 128_000),
     ("glm-5.3-flash", "GLM-5.3 Flash", 128_000),
     ("glm-5.2", "GLM-5.2", 128_000),
@@ -48,6 +49,15 @@ pub fn list() -> Vec<Value> {
                 model["supportsReasoning"] = json!(false);
             }
             match *id {
+                "glm-5.4" => {
+                    model["supportsImages"] = json!(true);
+                    model["supportsVideo"] = json!(true);
+                    model["maxInputTokens"] = json!(500_000);
+                    model["maxOutputTokens"] = json!(128_000);
+                    model["supportsReasoning"] = json!(true);
+                    model["reasoningLevels"] = json!(["low", "high", "max"]);
+                    model["reasoningDefaultLevel"] = json!("max");
+                }
                 "glm-5.3" | "glm-5.3-flash" => {
                     model["supportsVideo"] = json!(*id == "glm-5.3-flash");
                     model["reasoningLevels"] = json!(["low", "high", "max"]);
@@ -194,7 +204,7 @@ fn apply(model: &mut Value, source: &Value) {
     }
 }
 
-fn configured(document: &Value, provider: &str) -> Result<Vec<Value>> {
+fn configured(document: &Value, provider: &str) -> Result<(Vec<Value>, Vec<(Regex, Value)>)> {
     let config = &document["config"];
     if !config.is_object() {
         return Err(Error::http(502, "ZCode 模型配置缺少 config"));
@@ -255,9 +265,9 @@ fn configured(document: &Value, provider: &str) -> Result<Vec<Value>> {
             .dfa_size_limit(256 * 1024)
             .build()
             .map_err(|_| Error::http(502, "ZCode 官方模型匹配规则无法安全解析"))?;
-        parsed.push((matcher, &rule["config"]));
+        parsed.push((matcher, rule["config"].clone()));
     }
-    Ok(ids
+    let models = ids
         .into_iter()
         .map(|name| {
             let mut model = list()
@@ -285,7 +295,8 @@ fn configured(document: &Value, provider: &str) -> Result<Vec<Value>> {
             }
             model
         })
-        .collect())
+        .collect();
+    Ok((models, parsed))
 }
 
 pub fn refresh(params: &Value) -> Result<Value> {
@@ -313,9 +324,9 @@ pub fn refresh(params: &Value) -> Result<Value> {
         return Ok(cached);
     }
     let document = released(&config::app_version()?)?;
-    let mut models = if account::plan(&record["secret"]) == account::START {
+    let (mut models, global_rules) = if account::plan(&record["secret"]) == account::START {
         match configured(&document, "account:bigmodel-start-plan") {
-            Ok(list) if !list.is_empty() => list,
+            Ok((list, rules)) if !list.is_empty() => (list, rules),
             _ => configured(&document, "account:zai-start-plan")?,
         }
     } else {
@@ -348,16 +359,25 @@ pub fn refresh(params: &Value) -> Result<Value> {
                         .as_str()
                         .is_some_and(|id| id.eq_ignore_ascii_case(name))
                 }) {
-                    let mut extra = list()
-                        .into_iter()
-                        .find(|model| {
-                            model["id"]
-                                .as_str()
-                                .is_some_and(|id| id.eq_ignore_ascii_case(name))
-                        })
-                        .unwrap_or_else(|| json!({ "supportsToolCall": true }));
+                    let base = list().into_iter().find(|model| {
+                        model["id"]
+                            .as_str()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(name))
+                    });
+                    let display = base
+                        .as_ref()
+                        .and_then(|model| model["name"].as_str())
+                        .filter(|_| name.chars().all(|ch| !ch.is_ascii_uppercase()))
+                        .unwrap_or(name)
+                        .to_string();
+                    let mut extra = base.unwrap_or_else(|| json!({ "supportsToolCall": true }));
                     extra["id"] = json!(name.to_ascii_lowercase());
-                    extra["name"] = json!(name);
+                    extra["name"] = json!(display);
+                    for (matcher, config) in &global_rules {
+                        if matcher.is_match(name) {
+                            apply(&mut extra, config);
+                        }
+                    }
                     models.push(extra);
                 }
             }

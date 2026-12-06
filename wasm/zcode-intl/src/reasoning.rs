@@ -1,4 +1,4 @@
-//! 仅移植原生已确认的 GLM-5.2/5.3 档位；5.3 套餐池单独留足思考与正文预算。
+//! 仅适配官方已确认的 GLM-5.2/5.3/5.4 档位；5.3/5.4 套餐池单独留足思考与正文预算。
 use agent2api_wasm_sdk::{json, Value};
 
 fn family(model: &str, needle: &str) -> bool {
@@ -16,6 +16,10 @@ fn family(model: &str, needle: &str) -> bool {
         from = end;
     }
     false
+}
+
+fn is_three_tier(model: &str) -> bool {
+    family(model, "glm-5.4") || family(model, "glm-5.3")
 }
 
 fn level_53(value: &str) -> Option<&'static str> {
@@ -52,7 +56,7 @@ pub fn chat(body: &mut Value, model: &str) {
         return;
     }
     let effort = body["reasoning_effort"].as_str().unwrap_or("");
-    let level = if family(model, "glm-5.3") {
+    let level = if is_three_tier(model) {
         level_53(effort).or_else(|| maximum(body).filter(|value| *value < 1024).map(|_| "low"))
     } else if family(model, "glm-5.2") {
         level_52(effort)
@@ -75,7 +79,7 @@ pub fn anthropic(payload: &mut Value, original: &Value, model: &str, selected: O
         }
         return;
     }
-    if !family(model, "glm-5.3") {
+    if !is_three_tier(model) {
         return;
     }
     let explicit = level_53(original["reasoning_effort"].as_str().unwrap_or(""));
@@ -133,7 +137,7 @@ pub fn patch(params: &Value) -> Value {
     {
         return skip("此档位没有可安全注入的目标值");
     }
-    let target = if family(model, "glm-5.3") {
+    let target = if is_three_tier(model) {
         level_53(level)
     } else if family(model, "glm-5.2") {
         level_52(level)
@@ -142,6 +146,6 @@ pub fn patch(params: &Value) -> Value {
     };
     match target {
         Some(level) => json!({ "action": "set", "field": "reasoning_effort", "value": level }),
-        None => skip("只有 GLM-5.2 / 5.3 家族具有已确认的思考档位"),
+        None => skip("只有 GLM-5.2 / 5.3 / 5.4 家族具有已确认的思考档位"),
     }
 }

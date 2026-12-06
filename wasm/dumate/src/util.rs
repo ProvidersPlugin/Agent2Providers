@@ -81,11 +81,3 @@ pub fn safe_text(text: &str, protected: &[String], limit: usize) -> String {
         .take(limit)
         .collect()
 }
-
-pub fn display(number: f64) -> String {
-    if number.fract().abs() < 0.00001 {
-        format!("{number:.0}")
-    } else {
-        format!("{number:.2}")
-    }
-}

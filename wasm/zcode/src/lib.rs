@@ -16,6 +16,7 @@ mod claim_types;
 mod config;
 mod desktop_launch;
 mod errors;
+mod import_credentials;
 mod login;
 mod login_key;
 mod models;

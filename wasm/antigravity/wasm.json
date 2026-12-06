@@ -75,6 +75,20 @@
         "resources": [
           {"id":"oauth","label":"Antigravity 登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity","username":"antigravity"}}
         ]
+      },
+      {
+        "id": "cli-linux", "label": "Antigravity CLI (agy)", "platform": "linux",
+        "switch_only": true,
+        "executables": ["agy"],
+        "locations": [
+          {"root":"home","path":".local/bin/agy"},
+          {"root":"home","path":".gemini/bin/agy"},
+          {"root":"home","path":".local/share/magpie-agy-cli/agy"}
+        ],
+        "identity": {"kind":"elf_executable"},
+        "resources": [
+          {"id":"oauth","label":"Antigravity CLI 登录凭证","storage":{"kind":"json_file","location":{"root":"home","path":".gemini/antigravity-cli/antigravity-oauth-token"},"create":true,"fields":["token","auth_method","id_token","id_token_email"]}}
+        ]
       }
     ]
   },

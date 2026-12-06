@@ -12,13 +12,14 @@ pub fn summary() -> Value {
     json!({ "version": 1, "clients": [
         { "id": "classic", "label": "Antigravity", "platform": "windows" },
         { "id": "ide", "label": "Antigravity IDE", "platform": "windows" },
-        { "id": "cli", "label": "Antigravity CLI (agy)", "platform": "windows" }
+        { "id": "cli", "label": "Antigravity CLI (agy)", "platform": "windows" },
+        { "id": "cli-linux", "label": "Antigravity CLI (agy)", "platform": "linux" }
     ] })
 }
 
 pub fn check() -> Result<Value> {
     let context = launch::context()?;
-    if !matches!(context["client"].as_str(), Some("classic" | "ide" | "cli")) {
+    if !matches!(context["client"].as_str(), Some("classic" | "ide" | "cli" | "cli-linux")) {
         return Err(Error::unsupported());
     }
     let record = sdk::account()?;
@@ -40,7 +41,7 @@ pub fn check() -> Result<Value> {
 pub fn prepare() -> Result<Value> {
     let context = launch::context()?;
     let client = context["client"].as_str().ok_or_else(Error::unsupported)?;
-    if !matches!(client, "classic" | "ide" | "cli") || context["preparing"] != true {
+    if !matches!(client, "classic" | "ide" | "cli" | "cli-linux") || context["preparing"] != true {
         return Err(Error::unsupported());
     }
     let before = account::current()?;
@@ -64,13 +65,35 @@ pub fn prepare() -> Result<Value> {
     let token = credentials::token(&secret)?;
     let refresh = util::text(&secret, &["refreshToken"]);
     let id_token = util::header(&util::text(&secret, &["idToken", "id_token"]), 16_384)?;
-    let changes = if matches!(client, "classic" | "cli") {
+    let changes = if client == "cli-linux" {
+        let expiry = chrono::DateTime::from_timestamp_millis(expires)
+            .ok_or_else(|| Error::new("账号凭证有效期无效"))?
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let payload = json!({
+            "token": {
+                "access_token": token,
+                "token_type": "Bearer",
+                "refresh_token": refresh,
+                "expiry": expiry,
+            },
+            "auth_method": "consumer",
+            "id_token": if id_token.is_empty() { Value::Null } else { json!(id_token) },
+            "id_token_email": if email.is_empty() { Value::Null } else { json!(email) },
+        });
+        vec![Change {
+            resource: "oauth".into(),
+            value: payload,
+        }]
+    } else if matches!(client, "classic" | "cli") {
         let expiry = chrono::DateTime::from_timestamp_millis(expires)
             .ok_or_else(|| Error::new("账号凭证有效期无效"))?
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
         let mut payload = json!({ "token": {
             "access_token": token, "token_type": "Bearer", "refresh_token": refresh, "expiry": expiry,
         }, "auth_method": "consumer" });
+        if !email.is_empty() {
+            payload["id_token_email"] = json!(email);
+        }
         if !id_token.is_empty() {
             payload["id_token"] = json!(id_token);
             if serde_json::to_vec(&payload).is_ok_and(|bytes| bytes.len() > 2560) {

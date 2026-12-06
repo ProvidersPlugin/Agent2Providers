@@ -298,12 +298,12 @@ pub fn methods(locale: &str) -> Value {
         ],
     };
     let fields = match locale {
-        "en" => ["User ID", "Device UUID", "Plan channel", "Coding Plan", "Start Plan", "Use an API Key for Coding Plan or a JWT for Start Plan.", "Select or paste a ZCode credential file to import the account."],
-        "ja" => ["ユーザー ID", "デバイス UUID", "プラン経路", "Coding Plan", "Start Plan", "Coding Plan は API Key、Start Plan は JWT を入力してください。", "ZCode の認証ファイルを選択または貼り付けてアカウントを取り込めます。"],
-        "ko" => ["사용자 ID", "기기 UUID", "요금제 경로", "Coding Plan", "Start Plan", "Coding Plan은 API Key, Start Plan은 JWT를 입력하세요.", "ZCode 인증 파일을 선택하거나 붙여넣어 계정을 가져올 수 있습니다."],
-        "pt-BR" => ["ID do usuário", "UUID do dispositivo", "Canal do plano", "Coding Plan", "Start Plan", "Use uma API Key para Coding Plan ou um JWT para Start Plan.", "Selecione ou cole um arquivo de credenciais do ZCode para importar a conta."],
-        "zh-Hant" => ["使用者 ID", "裝置 UUID", "套餐通道", "編碼套餐", "套餐池", "編碼套餐請填寫 API Key，套餐池請填寫 JWT。", "選擇或貼上 ZCode 憑據檔案即可匯入帳號。"],
-        _ => ["用户 ID", "设备 UUID", "套餐通道", "编码套餐", "套餐池", "编码套餐请填写 API Key，套餐池请填写 JWT。", "选择或粘贴 ZCode 凭据文件即可导入账号。"],
+        "en" => ["User ID", "Device UUID", "Plan channel", "Coding Plan", "Start Plan", "Coding Plan only requires an API Key (no Start Plan JWT needed); Start Plan uses a JWT.", "Select or drag ZCode credentials.json / config.json, zcode-switch account JSON, or .zsb bundle files (supports batch import)."],
+        "ja" => ["ユーザー ID", "デバイス UUID", "プラン経路", "Coding Plan", "Start Plan", "Coding Plan は API Key のみで利用できます（Start Plan JWT は不要）。Start Plan は JWT を入力してください。", "ZCode の credentials.json / config.json や zcode-switch の JSON / .zsb ファイルを選択またはドロップして一括取り込みできます。"],
+        "ko" => ["사용자 ID", "기기 UUID", "요금제 경로", "Coding Plan", "Start Plan", "Coding Plan은 API Key만 있으면 됩니다(Start Plan JWT 불필요). Start Plan은 JWT를 입력하세요.", "ZCode credentials.json / config.json 또는 zcode-switch JSON / .zsb 파일을 선택하거나 끌어다 놓아 일괄 가져올 수 있습니다."],
+        "pt-BR" => ["ID do usuário", "UUID do dispositivo", "Canal do plano", "Coding Plan", "Start Plan", "O Coding Plan precisa apenas da API Key (sem JWT); o Start Plan usa o JWT.", "Selecione ou arraste arquivos credentials.json / config.json do ZCode ou JSON / .zsb do zcode-switch (importação em lote)."],
+        "zh-Hant" => ["使用者 ID", "裝置 UUID", "套餐通道", "編碼套餐", "套餐池", "編碼套餐僅填寫 API Key 即可（無需套餐 JWT）；使用套餐池時填寫 Start Plan JWT。", "支援 ZCode 原生憑證、zcode-switch 帳號 JSON 或 .zsb 匯出包，可多選檔案批量匯入。"],
+        _ => ["用户 ID", "设备 UUID", "套餐通道", "编码套餐", "套餐池", "编码套餐仅填写 API Key 即可（无需套餐 JWT）；使用套餐池时填写 Start Plan JWT。", "支持 ZCode 原生凭据、zcode-switch 账号 JSON 或 .zsb 导出包，可多选文件批量导入。"],
     };
     json!({ "methods": [
         { "methodIndex": 0, "type": "oauth", "label": labels[0], "prompts": [], "browserMode": "choice", "manualCallback": false, "instructions": labels[1] },
@@ -315,7 +315,9 @@ pub fn methods(locale: &str) -> Value {
             { "key": "zcodePlan", "type": "select", "label": fields[2], "optional": true, "default": "coding-plan",
                 "options": [{ "value": "coding-plan", "label": fields[3] }, { "value": "start-plan", "label": fields[4] }] }
         ] },
-        { "methodIndex": 2, "type": "api", "label": labels[3], "instructions": fields[6], "prompts": [
+        { "methodIndex": 2, "type": "api", "label": labels[3], "instructions": fields[6],
+          "file": { "field": "credentialJson", "accept": ".json,.zsb,.txt", "maxBytes": 262144, "binary": false },
+          "prompts": [
             { "key": "credentialJson", "type": "text", "label": labels[4], "secret": true }
         ] }
     ] })

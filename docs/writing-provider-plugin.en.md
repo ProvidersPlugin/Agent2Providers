@@ -211,6 +211,12 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 
 ## 8. Protocol Change Log
 
+### After `3.6.2-beta.3` — Linux `switch_only` Support & Remote Server Switching in `desktop.launch.v1`
+
+- **What changed**: Extended `wasm.json` `desktop_launch.clients[]` validation to accept `"platform": "linux"` (restricted to `"switch_only": true`, `"identity": { "kind": "elf_executable" }` or `"json_product"`, `home`/`installation` roots, and `json_file`/`sqlite` storage), and updated `desktop.launch.check` / `prepare` context `platform` to pass the selected client's declared platform instead of hardcoding `"windows"`. The official `wasm/antigravity` plugin adds a `cli-linux` client entry for Linux `agy` CLI credential switching.
+- **Effective from**: First Agent2API host release after `3.6.2-beta.3`, paired with updated `agent2api-wasm-antigravity`.
+- **Compatibility & migration**: 100% backward-compatible for existing plugins without Linux `desktop_launch` clients. Installing a plugin declaring `"platform": "linux"` on an older host is rejected at manifest validation — upgrade the Agent2API host before updating the plugin.
+
 ### After `3.6.2-beta.2` — Official Antigravity ACP Host Capability (`antigravity.acp.v1`)
 
 - **What changed**: Added the provider-restricted host capability `antigravity.acp.v1` (exclusive to the official `antigravity` provider; requires `accounts.cas.v1`, `chat.stream.v1`, `catalog.v1`, `login.forms.v1`) and the matching `agent2api_wasm_sdk::antigravity_acp` module. The official `wasm/antigravity` plugin now delegates chat streaming, client tool calls (via the host's built-in loopback MCP bridge), model listing (`agy models`), usage queries (`agy usage --json`), official token refresh, and official login (`agy acp --login`) to the verified unmodified `agy` CLI with per-account isolated `--gemini_dir` directories, clearing `origins` and removing direct CloudCode reverse proxy and direct image generation/editing while seamlessly reusing stored OAuth credentials (returning `antigravity_scope_relogin` if upstream enforces the `aicode` scope on legacy 6-scope tokens). `pack.json` / `wasm.json` schemas, ABI (`1`), and all generic capabilities are unchanged.

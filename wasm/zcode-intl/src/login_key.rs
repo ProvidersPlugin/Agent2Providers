@@ -200,3 +200,113 @@ pub fn advance(state: &mut Value) -> Result<Option<Value>> {
     }
     Ok(None)
 }
+
+/// 用国际版 OAuth 访问令牌（或已有业务令牌）换取默认项目的编码套餐密钥（`zcode-api-key`）。
+/// `allow_create` 为 false 时仅查询已有密钥，不新建，适合导入时顺带补齐编码密钥。
+pub fn resolve_coding_key(oauth: &str, allow_create: bool) -> Result<(String, String)> {
+    let oauth = account::strip_bearer(oauth);
+    credential(&oauth)?;
+    let biz = match request(
+        "POST",
+        "/api/auth/z/login",
+        None,
+        Some(&json!({ "token": oauth })),
+    ) {
+        Ok(data) => {
+            let mut token = text(&data, &["access_token", "accessToken"]);
+            if token.is_empty() {
+                token = text(&data["data"], &["access_token", "accessToken"]);
+            }
+            credential(&token)?;
+            token
+        }
+        Err(error) if error.code.as_deref() == Some("forbidden") => return Err(error),
+        // 已导入过业务令牌时直接尝试调用业务接口。
+        Err(_) => oauth,
+    };
+    let authorization = format!("Bearer {biz}");
+    let data = request(
+        "GET",
+        "/api/biz/customer/getCustomerInfo",
+        Some(&authorization),
+        None,
+    )?;
+    let orgs = data["organizations"]
+        .as_array()
+        .or_else(|| data["orgs"].as_array())
+        .ok_or_else(|| Error::http(502, "ZCode 国际版账号没有可用机构"))?;
+    let org = orgs
+        .iter()
+        .find(|item| text(item, &["organizationName", "name"]).contains("默认机构"))
+        .or_else(|| orgs.first())
+        .ok_or_else(|| Error::http(502, "ZCode 国际版账号没有可用机构"))?;
+    let projects = org["projects"]
+        .as_array()
+        .ok_or_else(|| Error::http(502, "ZCode 国际版默认机构没有可用项目"))?;
+    let project = projects
+        .iter()
+        .find(|item| text(item, &["projectName", "name"]).contains("默认项目"))
+        .or_else(|| projects.first())
+        .ok_or_else(|| Error::http(502, "ZCode 国际版默认机构没有可用项目"))?;
+    let org_id = text(org, &["organizationId", "id", "orgId"]);
+    let project_id = text(project, &["projectId", "id"]);
+    if [&org_id, &project_id].iter().any(|id| {
+        id.is_empty()
+            || id.len() > 256
+            || matches!(id.as_str(), "." | "..")
+            || id.chars().any(char::is_control)
+    }) {
+        return Err(Error::http(502, "ZCode 国际版默认机构或项目标识缺失或无效"));
+    }
+    let path = format!(
+        "/api/biz/v1/organization/{}/projects/{}/api_keys",
+        network::query(&org_id),
+        network::query(&project_id)
+    );
+    let data = request("GET", &path, Some(&authorization), None)?;
+    let items = data
+        .as_array()
+        .or_else(|| data["list"].as_array())
+        .or_else(|| data["apiKeys"].as_array())
+        .ok_or_else(|| Error::http(502, "ZCode 国际版密钥列表格式无效，未创建重复密钥"))?;
+    let existing = items
+        .iter()
+        .find(|item| item["name"] == NAME && !text(item, &["apiKey"]).is_empty())
+        .map(|item| text(item, &["apiKey"]));
+    let key = match existing {
+        Some(key) => key,
+        None if allow_create => {
+            let created = request(
+                "POST",
+                &path,
+                Some(&authorization),
+                Some(&json!({ "name": NAME })),
+            )?;
+            let key = text(&created, &["apiKey"]);
+            credential(&key)?;
+            key
+        }
+        None => return Ok((String::new(), biz)),
+    };
+    credential(&key)?;
+    if matches!(key.as_str(), "." | "..") {
+        return Err(Error::http(502, "ZCode 国际版密钥标识无效"));
+    }
+    let copied = request(
+        "GET",
+        &format!("{path}/copy/{}", network::query(&key)),
+        Some(&authorization),
+        None,
+    )?;
+    let secret = text(&copied, &["secretKey", "secret_key"]);
+    if secret.is_empty() {
+        return Err(Error::http(
+            502,
+            "ZCode 国际版未返回密钥 secret，不能保存半条推理凭据；请在 Z.AI 控制台确认编码套餐已开通后重试",
+        ));
+    }
+    credential(&secret)?;
+    let access = format!("{key}.{secret}");
+    credential(&access)?;
+    Ok((access, biz))
+}

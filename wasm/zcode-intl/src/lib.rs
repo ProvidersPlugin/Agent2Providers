@@ -16,6 +16,7 @@ mod config;
 mod desktop_launch;
 mod errors;
 mod i18n;
+mod import_credentials;
 mod login;
 mod login_key;
 mod models;

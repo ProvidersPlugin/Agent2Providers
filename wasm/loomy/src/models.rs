@@ -11,13 +11,24 @@ fn empty() -> Value {
     json!({ "models": [], "meta": { "remote": false, "refreshed_at": 0 } })
 }
 
-pub fn cached() -> Result<Value> {
+fn cached_raw() -> Result<Value> {
     let value = sdk::catalog::cached()?;
     Ok(if value["models"].is_array() && value["meta"].is_object() {
         value
     } else {
         empty()
     })
+}
+
+fn strip_video_models(mut value: Value) -> Value {
+    if let Some(models) = value["models"].as_array_mut() {
+        models.retain(|row| !is_video_generation(row));
+    }
+    value
+}
+
+pub fn cached() -> Result<Value> {
+    Ok(strip_video_models(cached_raw()?))
 }
 
 pub fn list(params: &Value) -> Result<Value> {
@@ -37,32 +48,56 @@ fn outcome(mut list: Value, refreshed: bool, message: Option<String>) -> Value {
     list
 }
 
-pub fn fetch(session: &str) -> Result<Value> {
-    let payload = client::token_request("GET", "/api/v1/models", session, None, "模型目录查询")?;
-    let code = errors::business_code(&payload);
-    if !code.is_empty() {
-        errors::ensure_success(&payload, "模型目录查询", session)?;
-    }
+struct ParsedCatalog {
+    models: Vec<Value>,
+    video_ids: Vec<String>,
+}
+
+fn parse_rows(payload: &Value) -> Result<ParsedCatalog> {
     let rows = payload
         .get("data")
         .and_then(Value::as_array)
         .or_else(|| payload.as_array())
         .ok_or_else(|| Error::http(502, "Loomy 模型目录格式无效（保留现有清单）"))?;
     let mut models = Vec::with_capacity(rows.len());
+    let mut video_ids = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     for row in rows {
-        let item =
-            map_entry(row).ok_or_else(|| Error::http(502, "Loomy 模型条目无效（保留现有清单）"))?;
-        let id = item["id"].as_str().unwrap_or("");
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::http(502, "Loomy 模型条目无效（保留现有清单）"))?;
         if id.len() > 512
             || id.chars().any(char::is_control)
             || !ids.insert(id.to_ascii_lowercase())
         {
             return Err(Error::http(502, "Loomy 模型标识无效或重复（保留现有清单）"));
         }
+        // 主程序暂未提供视频生成协议，视频模型不混入对话/图片目录，避免被误识别为 chat。
+        if is_video_generation(row) {
+            video_ids.push(id.to_string());
+            continue;
+        }
+        let item =
+            map_entry(row).ok_or_else(|| Error::http(502, "Loomy 模型条目无效（保留现有清单）"))?;
         models.push(item);
     }
-    Ok(sdk::catalog::refreshed(models))
+    Ok(ParsedCatalog { models, video_ids })
+}
+
+fn fetch_catalog(session: &str) -> Result<ParsedCatalog> {
+    let payload = client::token_request("GET", "/api/v1/models", session, None, "模型目录查询")?;
+    let code = errors::business_code(&payload);
+    if !code.is_empty() {
+        errors::ensure_success(&payload, "模型目录查询", session)?;
+    }
+    parse_rows(&payload)
+}
+
+pub fn fetch(session: &str) -> Result<Value> {
+    Ok(sdk::catalog::refreshed(fetch_catalog(session)?.models))
 }
 
 pub fn refresh(params: &Value) -> Result<Value> {
@@ -70,9 +105,14 @@ pub fn refresh(params: &Value) -> Result<Value> {
         return Ok(outcome(empty(), false, None));
     }
     let record = account::current()?;
-    let previous = cached()?;
+    let raw_previous = cached_raw()?;
+    let had_stale_video = raw_previous["models"]
+        .as_array()
+        .is_some_and(|models| models.iter().any(is_video_generation));
+    let previous = strip_video_models(raw_previous);
     let age = sdk::now().saturating_sub(previous["meta"]["refreshed_at"].as_i64().unwrap_or(0));
     if params["force"] != true
+        && !had_stale_video
         && previous["models"].is_array()
         && previous["meta"]["remote"] == true
         && (0..TTL_MS).contains(&age)
@@ -88,24 +128,42 @@ pub fn refresh(params: &Value) -> Result<Value> {
     }
 }
 
+fn video_unsupported_error(model: &str) -> Error {
+    Error::http(
+        400,
+        format!("Loomy 视频生成模型 '{model}' 暂不支持，当前仅支持对话与图片生成/编辑模型"),
+    )
+    .with_code("video_generation_unsupported")
+}
+
 pub fn entry(model: &str, session: &str) -> Result<Option<Value>> {
-    let lookup = |list: &Value| {
-        list["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
+    let target = model.trim();
+    if is_video_model_id(target) {
+        return Err(video_unsupported_error(target));
+    }
+    let lookup = |models: &[Value]| {
+        models
+            .iter()
             .find(|entry| {
                 entry["id"]
                     .as_str()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(model.trim()))
+                    .is_some_and(|id| id.eq_ignore_ascii_case(target))
             })
             .cloned()
     };
-    if let Some(value) = lookup(&cached()?) {
+    if let Some(value) = cached()?["models"].as_array().and_then(|rows| lookup(rows)) {
         return Ok(Some(value));
     }
     // 通用宿主一般已取得账号目录；缺项时在本次调用内拉取实际协议，不猜模型名。
-    Ok(lookup(&fetch(session)?))
+    let parsed = fetch_catalog(session)?;
+    if parsed
+        .video_ids
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(target))
+    {
+        return Err(video_unsupported_error(target));
+    }
+    Ok(lookup(&parsed.models))
 }
 
 pub fn protocol(model: &str, session: &str) -> Result<String> {
@@ -164,6 +222,72 @@ fn split_rate(name: &str) -> (String, Option<String>) {
     )
 }
 
+fn has_output_modality(row: &Value, modality: &str) -> bool {
+    [
+        row.get("output_modalities"),
+        row.pointer("/capabilities/output_modalities"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_array)
+    .any(|items| {
+        items.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|text| text.trim().eq_ignore_ascii_case(modality))
+        })
+    })
+}
+
+fn is_video_model_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower == "seedance"
+        || lower.starts_with("seedance-")
+        || lower.starts_with("seedance_")
+        || lower.starts_with("seedance.")
+        || lower.contains("-seedance")
+        || lower.contains("_seedance")
+        || lower.contains("/seedance")
+}
+
+fn is_video_generation(row: &Value) -> bool {
+    let is_video_tag = |key: &str| {
+        row.get(key).and_then(Value::as_str).is_some_and(|text| {
+            matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "video"
+                    | "video_generation"
+                    | "video-generation"
+                    | "text2video"
+                    | "image2video"
+                    | "t2v"
+                    | "i2v"
+            )
+        })
+    };
+    let video_protocol = row.get("protocol").and_then(Value::as_str).is_some_and(|text| {
+        let lower = text.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "video" | "video_generation" | "video-generation")
+            || lower.starts_with("video/")
+            || lower.starts_with("video_")
+    });
+    is_video_tag("type")
+        || is_video_tag("kind")
+        || is_video_tag("model_type")
+        || is_video_tag("category")
+        || has_output_modality(row, "video")
+        || row
+            .pointer("/capabilities/video_generation")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || row.get("video_generation").and_then(Value::as_bool) == Some(true)
+        || row
+            .get("supports_video_generation")
+            .and_then(Value::as_bool)
+            == Some(true)
+        || video_protocol
+        || row.get("id").and_then(Value::as_str).is_some_and(is_video_model_id)
+}
+
 fn map_entry(row: &Value) -> Option<Value> {
     let id = row["id"].as_str()?.trim();
     if id.is_empty() {
@@ -191,12 +315,11 @@ fn map_entry(row: &Value) -> Option<Value> {
                 })
             })
     };
-    let image = row["type"] == "image"
-        || row
-            .get("output_modalities")
-            .or_else(|| row.pointer("/capabilities/output_modalities"))
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(|item| item == "image"));
+    let image = row
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("image"))
+        || has_output_modality(row, "image");
     let mut item = json!({ "id": id, "name": name,
         "protocol": normalize_protocol(row["protocol"].as_str()),
         "supportsToolCall": !image && (flag("function_calling") || caps.is_none()),
@@ -266,4 +389,95 @@ fn map_entry(row: &Value) -> Option<Value> {
         }
     }
     Some(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_video_generation_models_but_keeps_chat_video_input_and_images() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": "seedance-2-5",
+                    "name": "Seedance 2.5 (x8.0)",
+                    "capabilities": { "input_modalities": ["text", "image", "video"] }
+                },
+                {
+                    "id": "seedance-2-0",
+                    "type": "video",
+                    "capabilities": { "input_modalities": ["text", "image", "video"], "output_modalities": ["video"] }
+                },
+                {
+                    "id": "seedance-2-0-fast",
+                    "output_modalities": ["video", "audio"]
+                },
+                {
+                    "id": "future-video-model",
+                    "type": "video_generation"
+                },
+                {
+                    "id": "doubao-seedream-5-lite",
+                    "name": "Seedream 5 Lite",
+                    "type": "image"
+                },
+                {
+                    "id": "doubao-seed-2-0",
+                    "name": "Doubao Seed 2.0",
+                    "capabilities": { "function_calling": true, "input_modalities": ["text", "image", "video"] }
+                },
+                {
+                    "id": "GLM-5.3-Flash",
+                    "name": "GLM 5.3 Flash (x0.8)",
+                    "capabilities": { "vision": true, "input_modalities": ["text", "image", "video"] }
+                }
+            ]
+        });
+
+        let parsed = parse_rows(&payload).unwrap();
+        let ids: Vec<&str> = parsed
+            .models
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["doubao-seedream-5-lite", "doubao-seed-2-0", "GLM-5.3-Flash"]);
+        assert_eq!(
+            parsed.video_ids,
+            vec!["seedance-2-5", "seedance-2-0", "seedance-2-0-fast", "future-video-model"]
+        );
+        assert_eq!(parsed.models[0]["kind"], "image");
+        assert_eq!(parsed.models[1]["supportsVideo"], true);
+        assert_eq!(parsed.models[2]["supportsVideo"], true);
+        assert!(parsed.models[2].get("kind").is_none());
+    }
+
+    #[test]
+    fn strip_video_models_removes_stale_cached_seedance_entries() {
+        let stale = json!({
+            "models": [
+                { "id": "seedance-2-5", "supportsImages": true, "supportsVideo": true },
+                { "id": "spark-x", "supportsReasoning": true },
+                { "id": "doubao-seedream-5-lite", "kind": "image" }
+            ],
+            "meta": { "remote": true, "refreshed_at": 12345 }
+        });
+        let cleaned = strip_video_models(stale);
+        let ids: Vec<&str> = cleaned["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["spark-x", "doubao-seedream-5-lite"]);
+    }
+
+    #[test]
+    fn duplicate_or_invalid_rows_still_fail() {
+        let duplicate = json!({ "data": [{ "id": "seedance-2-5" }, { "id": "SEEDANCE-2-5" }] });
+        assert!(parse_rows(&duplicate).is_err());
+
+        let invalid = json!({ "data": [{ "id": "" }] });
+        assert!(parse_rows(&invalid).is_err());
+    }
 }

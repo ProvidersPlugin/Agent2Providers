@@ -272,62 +272,101 @@ pub fn normalize(params: &Value) -> Result<Value> {
         return Err(Error::http(400, "ZCode 国际版凭据登录方式无效"));
     }
     let payload = decode(&payload)?;
-    let access = access(&payload);
-    let jwt = jwt(&payload);
+    let remark = text(params, &["name"]);
+    let mut extracted = super::import_credentials::extract(&payload, &remark)?;
+    if extracted.access.is_empty() && !extracted.oauth_access.is_empty() {
+        if extracted.jwt.is_empty() {
+            let (resolved, biz) =
+                super::login_key::resolve_coding_key(&extracted.oauth_access, true)?;
+            if !resolved.is_empty() {
+                extracted.access = resolved;
+            }
+            if !biz.is_empty() {
+                extracted.oauth_access = biz;
+            }
+        } else {
+            match super::login_key::resolve_coding_key(&extracted.oauth_access, false) {
+                Ok((resolved, biz)) => {
+                    if !resolved.is_empty() {
+                        extracted.access = resolved;
+                    }
+                    if !biz.is_empty() {
+                        extracted.oauth_access = biz;
+                    }
+                }
+                Err(error) if error.code.as_deref() == Some("forbidden") => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    let access = extracted.access;
+    let jwt = extracted.jwt;
     if access.is_empty() && jwt.is_empty() {
-        return Err(Error::http(400, "请至少提供 accessToken 或套餐 jwt"));
+        if extracted.saw_encrypted {
+            return Err(Error::http(
+                400,
+                "凭据中的令牌为 ZCode 本机加密格式（enc:v1），当前环境无法直接明文解析；请在同一台电脑上使用「从 zcode-switch 导入」或先在原电脑导出解密后再导入",
+            ));
+        }
+        return Err(Error::http(
+            400,
+            "请至少提供编码套餐 API Key（accessToken）或套餐池 JWT（两者二选一即可）",
+        ));
     }
     for token in [&access, &jwt] {
         validate_token(token)?;
     }
-    let mid = mid(&payload);
-    let mid = if mid.is_empty() {
-        network::uuid()?
-    } else {
-        mid
-    };
-    if !network::uuid_shape(&mid) {
-        return Err(Error::http(400, "ZCode 设备标识必须是 UUID"));
+    if requested_method == Some(1) && extracted.explicit_plan == START && jwt.is_empty() {
+        return Err(Error::http(
+            400,
+            "套餐池通道需要填写 Start Plan JWT；若仅使用编码套餐，请将套餐通道切换为编码套餐",
+        ));
     }
-    let mut uid = user(&payload);
+    let mid = if !extracted.explicit_mid.is_empty() {
+        if !network::uuid_shape(&extracted.explicit_mid) {
+            return Err(Error::http(400, "ZCode 设备标识必须是 UUID"));
+        }
+        extracted.explicit_mid
+    } else if !extracted.virtual_mid.is_empty() && network::uuid_shape(&extracted.virtual_mid) {
+        extracted.virtual_mid
+    } else {
+        network::uuid()?
+    };
+    let mut uid = extracted.user_id;
     if uid.is_empty() && !jwt.is_empty() {
         uid = super::desktop_launch::jwt_user_id(&jwt);
     }
-    let mut secret = json!({ "accessToken": access, "jwt": jwt, "deviceMid": mid,
-        "userId": uid, "idPrefix": ID_PREFIX, "zcodePlan": plan(&payload) });
-    let oauth_access = strip_bearer(&text(
-        &payload,
-        &["oauthAccessToken", "oauth_access_token", "bizToken", "biz_token"],
-    ));
-    if !oauth_access.is_empty() {
-        validate_token(&oauth_access)?;
-        secret["oauthAccessToken"] = json!(oauth_access);
+    if uid.is_empty() && !extracted.oauth_access.is_empty() {
+        uid = super::desktop_launch::jwt_user_id(&extracted.oauth_access);
     }
-    let oauth_refresh = strip_bearer(&text(
-        &payload,
-        &[
-            "oauthRefreshToken",
-            "oauth_refresh_token",
-            "refreshToken",
-            "refresh_token",
-        ],
-    ));
-    if !oauth_refresh.is_empty() {
-        validate_token(&oauth_refresh)?;
-        secret["oauthRefreshToken"] = json!(oauth_refresh);
-    }
-    let name = text(params, &["name"]);
-    let name = if name.is_empty() {
-        text(&payload, &["name"])
+    let chosen_plan = if !access.is_empty() && jwt.is_empty() {
+        CODING
+    } else if access.is_empty() && !jwt.is_empty() {
+        START
+    } else if extracted.explicit_plan == START {
+        START
+    } else if extracted.explicit_plan == CODING {
+        CODING
+    } else if extracted.config_prefers_start {
+        START
     } else {
-        name
+        CODING
     };
-    if !name.is_empty() {
-        secret["name"] = json!(name);
+    let mut secret = json!({ "accessToken": access, "jwt": jwt, "deviceMid": mid,
+        "userId": uid, "idPrefix": ID_PREFIX, "zcodePlan": chosen_plan });
+    if !extracted.oauth_access.is_empty() {
+        validate_token(&extracted.oauth_access)?;
+        secret["oauthAccessToken"] = json!(extracted.oauth_access);
     }
-    let email = text(&payload, &["email"]);
-    if !email.is_empty() {
-        secret["email"] = json!(email);
+    if !extracted.oauth_refresh.is_empty() {
+        validate_token(&extracted.oauth_refresh)?;
+        secret["oauthRefreshToken"] = json!(extracted.oauth_refresh);
+    }
+    if !extracted.name.is_empty() {
+        secret["name"] = json!(extracted.name);
+    }
+    if !extracted.email.is_empty() {
+        secret["email"] = json!(extracted.email);
     }
     normalized(secret)
 }

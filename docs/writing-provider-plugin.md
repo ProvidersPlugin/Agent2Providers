@@ -240,6 +240,12 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
+### 2026-12（3.6.2-beta.3 之后）：`desktop.launch.v1` 支持 Linux 命令行切号与远程服务器切号
+
+- **变更内容**：主程序 `desktop_launch.clients[]` 扩展支持 `"platform": "linux"`（仅限 `"switch_only": true`、`"identity": { "kind": "elf_executable" }` 或 `"json_product"`、`home`/`installation` 路径基准与 `json_file`/`sqlite` 存储），并将 `desktop.launch.check` / `prepare` 上下文的 `platform` 按所选客户端平台透传。官方 `wasm/antigravity` 新增 `cli-linux` 客户端声明以支持 Linux 远程服务器上的 `agy` 命令行切号。
+- **生效版本**：主程序 `3.6.2-beta.3` 之后的发布版本及更新后的 `agent2api-wasm-antigravity`。
+- **兼容性与迁移**：未新增 Linux 客户端声明的既有插件 **100% 向后兼容**；包含 `"platform": "linux"` 的新版插件在旧版主程序上会被清单校验拦截，升级插件前需先升级主程序。
+
 ### 2026-12（3.6.2-beta.2 之后）：新增官方 Antigravity 受控 ACP 宿主能力（`antigravity.acp.v1`）
 
 - **变更内容**：主程序新增仅对官方 `antigravity` 提供商开放的受控宿主能力 `antigravity.acp.v1`（依赖 `accounts.cas.v1`、`chat.stream.v1`、`catalog.v1`、`login.forms.v1`），`agent2api-wasm-sdk` 同步新增 `antigravity_acp` 辅助模块。官方 `wasm/antigravity` 插件改由未修改的官方 `agy` CLI（ACP 流式对话、内置零依赖本地 MCP 工具桥、`agy models`、`agy usage --json`、官方续期与 `agy acp --login` 登录，按账号目录隔离 `--gemini_dir`）驱动，清空 `origins` 并移除直连 CloudCode 反代与直连生图/改图，保留存量账号凭据无缝复用（如旧 6-scope 令牌遇到上游强制 `aicode` 权限则返回 `antigravity_scope_relogin` 提示重登）。`pack.json` / `wasm.json` 结构、ABI（`1`）与所有通用能力不变。

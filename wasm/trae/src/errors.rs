@@ -2,6 +2,8 @@
 //! 401/1001/20101失效；4011/9074软拒绝。只检查错误信封，绝不扫描回答正文。
 //! 对外固定脱敏文案+数字业务码，不回上游完整响应或携带凭据的URL。
 
+use std::borrow::Cow;
+
 use super::util;
 use agent2api_wasm_sdk::{json, Error, Value};
 
@@ -74,6 +76,109 @@ fn input_too_large(text: &str) -> bool {
     .any(|marker| text.contains(marker))
 }
 
+fn is_safe_code_token(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 40
+        || value == "0"
+        || value.starts_with("trae_")
+        || value == "local_precondition"
+    {
+        return false;
+    }
+    if !bytes.iter().any(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-'))
+    {
+        return false;
+    }
+    if bytes.len() >= 24 && bytes.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-') {
+        return false;
+    }
+    true
+}
+
+fn text_code(body: &Value) -> Option<&str> {
+    [
+        body.pointer("/ResponseMetadata/Error/Code"),
+        body.pointer("/error/code"),
+        body.get("code"),
+        body.get("Code"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|value| is_safe_code_token(value))
+}
+
+fn is_preserved_fallback(message: &str) -> bool {
+    if message == "Trae 上游未接受本次请求" {
+        return true;
+    }
+    let Some(inner) = message
+        .strip_prefix("Trae 上游未接受本次请求（")
+        .and_then(|rest| rest.strip_suffix('）'))
+    else {
+        return false;
+    };
+    let mut saw_http = false;
+    let mut saw_biz = false;
+    let mut count = 0usize;
+    for part in inner.split('，') {
+        count += 1;
+        if count > 2 {
+            return false;
+        }
+        if let Some(http) = part.strip_prefix("HTTP ") {
+            if saw_http
+                || saw_biz
+                || http.len() != 3
+                || !http.bytes().all(|b| b.is_ascii_digit())
+                || !matches!(http.parse::<u16>(), Ok(100..=599))
+            {
+                return false;
+            }
+            saw_http = true;
+        } else if let Some(biz) = part.strip_prefix("业务码 ") {
+            if saw_biz {
+                return false;
+            }
+            let numeric = biz
+                .parse::<i64>()
+                .ok()
+                .is_some_and(|n| n != 0 && n.to_string() == biz);
+            if !numeric && !is_safe_code_token(biz) {
+                return false;
+            }
+            saw_biz = true;
+        } else {
+            return false;
+        }
+    }
+    saw_http || saw_biz
+}
+
+fn fallback_message(status: u16, upstream_code: Option<i64>, body: &Value) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if (100..=599).contains(&status) {
+        parts.push(format!("HTTP {status}"));
+    }
+    if let Some(biz) = upstream_code.filter(|code| *code != 0) {
+        parts.push(format!("业务码 {biz}"));
+    } else if let Some(biz) = text_code(body) {
+        parts.push(format!("业务码 {biz}"));
+    }
+    if parts.is_empty() {
+        "Trae 上游未接受本次请求".to_string()
+    } else {
+        format!("Trae 上游未接受本次请求（{}）", parts.join("，"))
+    }
+}
+
 pub fn upstream(status: u16, body: &Value) -> Error {
     let c = code(body);
     let text = message(body);
@@ -92,11 +197,13 @@ pub fn upstream(status: u16, body: &Value) -> Error {
     .filter_map(Value::as_str)
     .find(|v| v.starts_with("trae_") || *v == "local_precondition")
     .unwrap_or("");
-    let (status, marker, message) = if marker == "local_precondition" {
+    let (status, marker, message): (u16, &'static str, Cow<'static, str>) = if marker
+        == "local_precondition"
+    {
         (
             status.clamp(400, 599),
             "local_precondition",
-            "Trae 当前操作缺少必要条件",
+            Cow::Borrowed("Trae 当前操作缺少必要条件"),
         )
     } else if marker == "trae_route_capability" {
         let detail = match raw_message(body) {
@@ -108,18 +215,18 @@ pub fn upstream(status: u16, body: &Value) -> Error {
             }
             _ => "Trae 当前账号目录不支持本次请求所需的模型能力",
         };
-        (400, "trae_route_capability", detail)
+        (400, "trae_route_capability", Cow::Borrowed(detail))
     } else if status == 413 || marker == "trae_input_too_large" || input_too_large(&text) {
         (
             413,
             "trae_input_too_large",
-            "Trae 请求超出模型上下文或输入长度限制",
+            Cow::Borrowed("Trae 请求超出模型上下文或输入长度限制"),
         )
     } else if matches!(c, Some(20401 | 20405)) || marker == "trae_device_rejected" {
         (
             403,
             "trae_device_rejected",
-            "Trae 设备绑定被拒绝或设备数已达上限，请在官方客户端确认",
+            Cow::Borrowed("Trae 设备绑定被拒绝或设备数已达上限，请在官方客户端确认"),
         )
     } else if status == 401
         || matches!(c, Some(1001 | 401 | 20101))
@@ -135,41 +242,49 @@ pub fn upstream(status: u16, body: &Value) -> Error {
         (
             401,
             "trae_session_expired",
-            "Trae 登录凭据已被拒绝，需要续期或重新登录",
+            Cow::Borrowed("Trae 登录凭据已被拒绝，需要续期或重新登录"),
         )
     } else if matches!(c, Some(1005 | 4008)) || marker == "trae_plan_limit" {
-        (429, "trae_plan_limit", "Trae 当前模型或套餐额度不足")
+        (
+            429,
+            "trae_plan_limit",
+            Cow::Borrowed("Trae 当前模型或套餐额度不足"),
+        )
     } else if c == Some(9074) {
         (
             429,
             "trae_rate_limited",
-            "Trae 当前参与人数过多或临时拒绝本次请求（9074），请稍后重试",
+            Cow::Borrowed("Trae 当前参与人数过多或临时拒绝本次请求（9074），请稍后重试"),
         )
     } else if c == Some(4011) {
         (
             429,
             "trae_rate_limited",
-            "Trae 触发上游频率限制（4011），请稍后重试",
+            Cow::Borrowed("Trae 触发上游频率限制（4011），请稍后重试"),
         )
     } else if status == 429 {
         (
             429,
             "trae_rate_limited",
-            "Trae 接口请求过于频繁（HTTP 429），请稍后重试",
+            Cow::Borrowed("Trae 接口请求过于频繁（HTTP 429），请稍后重试"),
         )
     } else if marker == "trae_rate_limited" {
-        (429, "trae_rate_limited", "Trae 触发限流，请稍后重试")
+        (
+            429,
+            "trae_rate_limited",
+            Cow::Borrowed("Trae 触发限流，请稍后重试"),
+        )
     } else if matches!(c, Some(4001 | 4023)) || marker == "trae_model_unavailable" {
         (
             404,
             "trae_model_unavailable",
-            "Trae 当前目录通道不支持这个模型",
+            Cow::Borrowed("Trae 当前目录通道不支持这个模型"),
         )
     } else if c == Some(10101) {
         (
             400,
             "trae_client_mismatch",
-            "Trae 续期凭据与登录应用归属不匹配",
+            Cow::Borrowed("Trae 续期凭据与登录应用归属不匹配"),
         )
     } else if marker == "trae_content_blocked"
         || matches!(
@@ -177,13 +292,19 @@ pub fn upstream(status: u16, body: &Value) -> Error {
             Some("content_filter" | "content_policy_violation")
         )
     {
-        (403, "trae_content_blocked", "Trae 内容策略拒绝本次请求")
-    } else {
         (
-            if status >= 400 { status.min(599) } else { 502 },
-            "trae_upstream",
-            "Trae 上游未接受本次请求",
+            403,
+            "trae_content_blocked",
+            Cow::Borrowed("Trae 内容策略拒绝本次请求"),
         )
+    } else {
+        let resolved_status = if status >= 400 { status.min(599) } else { 502 };
+        let detail = if marker == "trae_upstream" && is_preserved_fallback(raw_message(body)) {
+            raw_message(body).to_string()
+        } else {
+            fallback_message(status, c, body)
+        };
+        (resolved_status, "trae_upstream", Cow::Owned(detail))
     };
     let mut error = Error::http(status, message).with_code(marker);
     error.upstream_code = c;
@@ -324,5 +445,75 @@ mod tests {
         assert_eq!(c429["kind"], json!("quota_limited"));
         assert_eq!(c429["upstream_code"], Value::Null);
         assert_eq!(c429["message"], json!(e429.message));
+    }
+
+    #[test]
+    fn fallback_includes_sanitized_http_status_and_business_code() {
+        let http_502 = upstream(502, &Value::Null);
+        assert_eq!(http_502.status, Some(502));
+        assert_eq!(http_502.code.as_deref(), Some("trae_upstream"));
+        assert_eq!(http_502.message, "Trae 上游未接受本次请求（HTTP 502）");
+
+        let http_503 = upstream(503, &json!({ "message": "secret bearer tok" }));
+        assert_eq!(http_503.status, Some(503));
+        assert_eq!(http_503.message, "Trae 上游未接受本次请求（HTTP 503）");
+
+        let sse_code = upstream(
+            200,
+            &json!({ "code": 4028, "message": "Bearer sk-secret-should-not-leak" }),
+        );
+        assert_eq!(sse_code.status, Some(502));
+        assert_eq!(sse_code.upstream_code, Some(4028));
+        assert_eq!(
+            sse_code.message,
+            "Trae 上游未接受本次请求（HTTP 200，业务码 4028）"
+        );
+
+        // 宿主二次 classify 传入已折算的 502 与原脱敏文案时，保留真实 HTTP 200 而不覆盖成 HTTP 502。
+        let reclassified = classify(
+            502,
+            &json!({
+                "providerCode": "trae_upstream",
+                "code": 4028,
+                "upstreamCode": 4028,
+                "message": sse_code.message
+            }),
+        );
+        assert_eq!(reclassified["kind"], json!("fatal"));
+        assert_eq!(reclassified["status"], json!(502));
+        assert_eq!(reclassified["upstream_code"], json!(4028));
+        assert_eq!(
+            reclassified["message"],
+            json!("Trae 上游未接受本次请求（HTTP 200，业务码 4028）")
+        );
+
+        // 伪造 trae_upstream 携带任意原始文案时绝不回显。
+        let spoofed = upstream(
+            502,
+            &json!({
+                "providerCode": "trae_upstream",
+                "message": "Bearer secret-token-123"
+            }),
+        );
+        assert_eq!(spoofed.message, "Trae 上游未接受本次请求（HTTP 502）");
+
+        // code=0 不作为业务码展示；OpenAPI 安全短码可展示，凭据/长串被过滤。
+        let zero_code = upstream(200, &json!({ "code": 0, "success": false }));
+        assert_eq!(zero_code.message, "Trae 上游未接受本次请求（HTTP 200）");
+
+        let meta_code = upstream(
+            500,
+            &json!({ "ResponseMetadata": { "Error": { "Code": "ServiceUnavailable" } } }),
+        );
+        assert_eq!(
+            meta_code.message,
+            "Trae 上游未接受本次请求（HTTP 500，业务码 ServiceUnavailable）"
+        );
+
+        let unsafe_code = upstream(
+            500,
+            &json!({ "code": "eyJhbGciOiJIUzI1NiJ9.payload.sig" }),
+        );
+        assert_eq!(unsafe_code.message, "Trae 上游未接受本次请求（HTTP 500）");
     }
 }

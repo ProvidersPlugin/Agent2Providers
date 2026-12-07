@@ -10,6 +10,11 @@ const MODELS: &[(&str, &str)] = &[
     ("gemini-3-pro-image", "Gemini 3 Pro Image"),
     ("gemini-3-pro-image-preview", "Gemini 3 Pro Image Preview"),
 ];
+
+/// 单次轮询超时。上游 `get_tool_task_result` 是长轮询：任务未完成时阻塞到出图
+/// 完成才返回，提交响应里上游自己声明 `"timeout":300`。原值 12_000ms 远小于出图
+/// 耗时（实测约 30 秒），会把成功的任务掐断并误判成「结果未确认」。
+const POLL_TIMEOUT_MS: u64 = 300_000;
 pub fn is_model(id: &str) -> bool {
     MODELS.iter().any(|(model, _)| *model == id)
 }
@@ -213,15 +218,37 @@ pub fn generate(params: &Value) -> Result<Value> {
         .ok_or_else(|| uncertain(None))?
         .to_string();
     let deadline = util::now()?.saturating_add(300_000);
+    // 只读轮询失败（超时/瞬时网络错误）时重试，而不是立刻判「结果未确认」。
+    // 重试的是 get_tool_task_result，不会重新提交生图，所以不会重复扣费；
+    // 上游是长轮询，偶发超时属于正常现象，不应放弃一个可能已成功的任务。
+    let mut transient_failures = 0u32;
+    const MAX_TRANSIENT_FAILURES: u32 = 5;
     while util::now()? < deadline {
         current.unchanged()?;
-        let reply = tool(
+        let reply = match tool(
             &current,
             "get_tool_task_result",
             json!({ "task_id": id }),
-            12_000,
-        )
-        .map_err(|_| uncertain(Some(&id)))?;
+            POLL_TIMEOUT_MS,
+        ) {
+            Ok(reply) => reply,
+            Err(error) => {
+                // 账号级错误（令牌失效、被限流）立即中止，不必空转。
+                if error
+                    .status
+                    .is_some_and(|status| (400..500).contains(&status))
+                {
+                    return Err(uncertain(Some(&id)));
+                }
+                transient_failures += 1;
+                if transient_failures > MAX_TRANSIENT_FAILURES {
+                    return Err(uncertain(Some(&id)));
+                }
+                sdk::sleep(2000)?;
+                continue;
+            }
+        };
+        transient_failures = 0;
         let result = &reply["result"];
         match result["status"]
             .as_str()

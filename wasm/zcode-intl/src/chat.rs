@@ -26,7 +26,7 @@ impl Output {
             pending_bytes: 0,
         }
     }
-    fn push(&mut self, bytes: &[u8], model: &str) -> Result<()> {
+    fn push(&mut self, bytes: &[u8], model: &str, version: &str) -> Result<()> {
         for data in self.decoder.push(bytes)? {
             if self.done {
                 break;
@@ -51,7 +51,7 @@ impl Output {
                 if errors::code(&value) == Some(3007) {
                     captcha::challenge()?;
                 }
-                return Err(errors::failure(status, &value));
+                return Err(errors::failure_with_version(status, &value, Some(version)));
             }
             if value.get("choices").is_none() && value["usage"].is_object() {
                 value["choices"] = json!([]);
@@ -241,10 +241,11 @@ pub fn forward(mut params: Value) -> Result<()> {
         if errors::code(&value) == Some(3007) {
             captcha::challenge()?;
         }
-        if errors::version_refused(status, &value) {
-            return Err(errors::version_refused_error(Some(&version)));
-        }
-        return Err(errors::failure(status, &value));
+        return Err(errors::failure_with_version(
+            status,
+            &value,
+            Some(&version),
+        ));
     }
     if content_type.contains("text/html") {
         return Err(Error::http(502, "ZCode 返回网页而非流式模型结果"));
@@ -279,19 +280,23 @@ pub fn forward(mut params: Value) -> Result<()> {
                         if errors::code(&event) == Some(3007) {
                             captcha::challenge()?;
                         }
-                        return Err(errors::failure(status, &event));
+                        return Err(errors::failure_with_version(
+                            status,
+                            &event,
+                            Some(&version),
+                        ));
                     }
                     if event["type"] == "message_stop" {
                         upstream_complete = true;
                     }
                     let converted = converter.push(format!("data: {data}\n\n").as_bytes())?;
-                    output.push(&converted, &model)?;
+                    output.push(&converted, &model, &version)?;
                     if output.done {
                         break;
                     }
                 }
             } else {
-                output.push(&bytes, &model)?;
+                output.push(&bytes, &model, &version)?;
             }
             if output.done {
                 return Ok(());
@@ -302,7 +307,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 let event: Value = serde_json::from_str(&data)
                     .map_err(|_| Error::http(502, "ZCode 套餐池尾帧不是有效 JSON"))?;
                 if errors::has_error(&event) {
-                    return Err(errors::failure(502, &event));
+                    return Err(errors::failure_with_version(502, &event, Some(&version)));
                 }
                 if event["type"] == "message_stop" {
                     upstream_complete = true;
@@ -310,6 +315,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 output.push(
                     &converter.push(format!("data: {data}\n\n").as_bytes())?,
                     &model,
+                    &version,
                 )?;
             }
             if !upstream_complete {
@@ -318,9 +324,9 @@ pub fn forward(mut params: Value) -> Result<()> {
                         .with_code("runtime_stream_interrupted"),
                 );
             }
-            output.push(&converter.finish()?, &model)?;
+            output.push(&converter.finish()?, &model, &version)?;
         } else {
-            output.push(b"\n\n", &model)?;
+            output.push(b"\n\n", &model, &version)?;
         }
         account::unchanged(&record)?;
         if !output.done {

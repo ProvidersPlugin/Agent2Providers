@@ -26,7 +26,7 @@ impl Output {
             pending_bytes: 0,
         }
     }
-    fn push(&mut self, bytes: &[u8], model: &str) -> Result<()> {
+    fn push(&mut self, bytes: &[u8], model: &str, version: &str) -> Result<()> {
         for data in self.decoder.push(bytes)? {
             if self.done {
                 break;
@@ -54,7 +54,7 @@ impl Output {
                 if errors::code(&value) == Some(3007) {
                     captcha::challenge()?;
                 }
-                return Err(errors::failure(status, &value));
+                return Err(errors::failure_with_version(status, &value, Some(version)));
             }
             let choices = value["choices"]
                 .as_array()
@@ -213,6 +213,9 @@ pub fn forward(mut params: Value) -> Result<()> {
         if errors::version_refused(status, &value) {
             return Err(errors::version_refused_error(Some(&version)));
         }
+        if errors::risk(status, &value) {
+            return Err(errors::failure_with_version(status, &value, Some(&version)));
+        }
         return Err(quota::failure(
             status,
             &value,
@@ -254,6 +257,13 @@ pub fn forward(mut params: Value) -> Result<()> {
                         if errors::code(&event) == Some(3007) {
                             captcha::challenge()?;
                         }
+                        if errors::risk(status, &event) {
+                            return Err(errors::failure_with_version(
+                                status,
+                                &event,
+                                Some(&version),
+                            ));
+                        }
                         return Err(quota::failure(
                             status,
                             &event,
@@ -266,13 +276,13 @@ pub fn forward(mut params: Value) -> Result<()> {
                         upstream_complete = true;
                     }
                     let converted = converter.push(format!("data: {data}\n\n").as_bytes())?;
-                    output.push(&converted, &model)?;
+                    output.push(&converted, &model, &version)?;
                     if output.done {
                         break;
                     }
                 }
             } else {
-                output.push(&bytes, &model)?;
+                output.push(&bytes, &model, &version)?;
             }
             if output.done {
                 return Ok(());
@@ -286,7 +296,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                         .with_code("runtime_stream_interrupted"),
                 );
             }
-            output.push(&converter.finish()?, &model)?;
+            output.push(&converter.finish()?, &model, &version)?;
         }
         if !output.done {
             return Err(Error::http(502, "ZCode 上游流提前中断，未收到完整结束标记")

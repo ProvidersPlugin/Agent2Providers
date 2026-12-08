@@ -15,6 +15,10 @@ const MODELS: &[(&str, &str)] = &[
 /// 完成才返回，提交响应里上游自己声明 `"timeout":300`。原值 12_000ms 远小于出图
 /// 耗时（实测约 30 秒），会把成功的任务掐断并误判成「结果未确认」。
 const POLL_TIMEOUT_MS: u64 = 300_000;
+/// 宿主 `http.timeout.v1` 下限为 1000ms，收紧单次轮询超时时不低于该值。
+const MIN_POLL_TIMEOUT_MS: u64 = 1_000;
+const POLL_RETRY_DELAY_MS: u64 = 2_000;
+const UNCERTAIN_REASON_LIMIT: usize = 160;
 pub fn is_model(id: &str) -> bool {
     MODELS.iter().any(|(model, _)| *model == id)
 }
@@ -22,17 +26,63 @@ pub fn models() -> Vec<Value> {
     MODELS.iter().map(|(id, name)| json!({ "id": id, "name": name, "kind": "image", "type": "image",
         "output_modalities": ["image"], "supportsImages": true, "catalogSource": "image_gen_reference" })).collect()
 }
-fn uncertain(id: Option<&str>) -> Error {
-    Error::http(
-        502,
-        match id {
-            Some(id) => format!(
-                "科搭生图任务 {id} 的结果未确认，请到官方客户端查看；不会重新提交以免重复扣费"
-            ),
-            None => "科搭生图提交结果未确认，请到官方客户端核对；不会自动重新生成".into(),
-        },
-    )
-    .with_code("codar_image_uncertain")
+fn poll_timeout_ms(now: i64, deadline: i64) -> Option<u64> {
+    let remaining = deadline.checked_sub(now)?;
+    if remaining <= 0 {
+        return None;
+    }
+    let remaining = u64::try_from(remaining).ok()?;
+    Some(remaining.min(POLL_TIMEOUT_MS).max(MIN_POLL_TIMEOUT_MS))
+}
+fn can_wait_for_retry(now: i64, deadline: i64) -> bool {
+    deadline.saturating_sub(now) > POLL_RETRY_DELAY_MS as i64
+}
+fn protected_tokens(current: &account::Snapshot) -> Vec<String> {
+    current.access().map(|token| vec![token]).unwrap_or_default()
+}
+fn summarize_error(stage: &str, error: &Error, protected: &[String]) -> String {
+    let mut detail = String::from(stage);
+    let mut tags = Vec::new();
+    if let Some(status) = error.status {
+        tags.push(format!("HTTP {status}"));
+    }
+    if let Some(code) = error
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        tags.push(code.to_string());
+    }
+    if !tags.is_empty() {
+        detail.push('（');
+        detail.push_str(&tags.join("/"));
+        detail.push('）');
+    }
+    let message = util::safe_text(&error.message, protected, UNCERTAIN_REASON_LIMIT);
+    let message = message.trim();
+    if !message.is_empty() {
+        detail.push('：');
+        detail.push_str(message);
+    }
+    util::safe_text(&detail, protected, UNCERTAIN_REASON_LIMIT)
+}
+fn uncertain(id: Option<&str>, reason: Option<&str>, protected: &[String]) -> Error {
+    let base = match id {
+        Some(id) => format!(
+            "科搭生图任务 {id} 的结果未确认，请到官方客户端查看；不会重新提交以免重复扣费"
+        ),
+        None => "科搭生图提交结果未确认，请到官方客户端核对；不会自动重新生成".into(),
+    };
+    let clean = reason
+        .map(|text| util::safe_text(text, protected, UNCERTAIN_REASON_LIMIT))
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let message = match clean {
+        Some(reason) => format!("{base}（原因：{reason}）"),
+        None => base,
+    };
+    Error::http(502, message).with_code("codar_image_uncertain")
 }
 
 fn payload(body: &Value) -> Result<Value> {
@@ -195,6 +245,7 @@ pub fn generate(params: &Value) -> Result<Value> {
     token::ensure(false)?;
     let current = account::current()?;
     current.verify()?;
+    let protected = protected_tokens(&current);
     let reply = tool(&current, "image_gen", body, 20_000).map_err(|error| {
         if error
             .status
@@ -202,7 +253,8 @@ pub fn generate(params: &Value) -> Result<Value> {
         {
             error
         } else {
-            uncertain(None)
+            let reason = summarize_error("提交请求失败", &error, &protected);
+            uncertain(None, Some(&reason), &protected)
         }
     })?;
     let id = reply["task_id"]
@@ -215,21 +267,25 @@ pub fn generate(params: &Value) -> Result<Value> {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
         })
-        .ok_or_else(|| uncertain(None))?
+        .ok_or_else(|| uncertain(None, Some("提交响应缺少有效任务标识"), &protected))?
         .to_string();
-    let deadline = util::now()?.saturating_add(300_000);
+    let deadline = util::now()?.saturating_add(POLL_TIMEOUT_MS as i64);
     // 只读轮询失败（超时/瞬时网络错误）时重试，而不是立刻判「结果未确认」。
     // 重试的是 get_tool_task_result，不会重新提交生图，所以不会重复扣费；
     // 上游是长轮询，偶发超时属于正常现象，不应放弃一个可能已成功的任务。
     let mut transient_failures = 0u32;
+    let mut last_status: Option<String> = None;
     const MAX_TRANSIENT_FAILURES: u32 = 5;
-    while util::now()? < deadline {
+    loop {
+        let Some(timeout) = poll_timeout_ms(util::now()?, deadline) else {
+            break;
+        };
         current.unchanged()?;
         let reply = match tool(
             &current,
             "get_tool_task_result",
             json!({ "task_id": id }),
-            POLL_TIMEOUT_MS,
+            timeout,
         ) {
             Ok(reply) => reply,
             Err(error) => {
@@ -238,13 +294,23 @@ pub fn generate(params: &Value) -> Result<Value> {
                     .status
                     .is_some_and(|status| (400..500).contains(&status))
                 {
-                    return Err(uncertain(Some(&id)));
+                    let reason = summarize_error("轮询收到客户端或账号错误", &error, &protected);
+                    return Err(uncertain(Some(&id), Some(&reason), &protected));
                 }
                 transient_failures += 1;
                 if transient_failures > MAX_TRANSIENT_FAILURES {
-                    return Err(uncertain(Some(&id)));
+                    let reason = summarize_error(
+                        &format!("轮询连续失败 {transient_failures} 次"),
+                        &error,
+                        &protected,
+                    );
+                    return Err(uncertain(Some(&id), Some(&reason), &protected));
                 }
-                sdk::sleep(2000)?;
+                if !can_wait_for_retry(util::now()?, deadline) {
+                    let reason = summarize_error("轮询失败且已达总等待时限", &error, &protected);
+                    return Err(uncertain(Some(&id), Some(&reason), &protected));
+                }
+                sdk::sleep(POLL_RETRY_DELAY_MS)?;
                 continue;
             }
         };
@@ -257,18 +323,30 @@ pub fn generate(params: &Value) -> Result<Value> {
             .as_str()
         {
             "succeeded" => {
-                let url =
-                    util::checked_url(result["url"].as_str().ok_or_else(|| uncertain(Some(&id)))?)?;
+                let raw_url = result["url"].as_str().ok_or_else(|| {
+                    uncertain(Some(&id), Some("上游返回 succeeded 但缺少图片链接"), &protected)
+                })?;
+                let url = util::checked_url(raw_url).map_err(|error| {
+                    let reason = summarize_error("出图链接校验失败", &error, &protected);
+                    uncertain(Some(&id), Some(&reason), &protected)
+                })?;
                 let image = Resource::fetch_public(url.as_str())
                     .and_then(Resource::image_result)
-                    .map_err(|_| uncertain(Some(&id)))?;
+                    .map_err(|error| {
+                        let reason = summarize_error("下载生成图片失败", &error, &protected);
+                        uncertain(Some(&id), Some(&reason), &protected)
+                    })?;
                 current.unchanged()?;
                 return Ok(
                     json!({ "created": util::now()? / 1000, "data": [image], "taskId": id }),
                 );
             }
-            "queued" | "pending" | "processing" | "running" | "submitted" | "in_progress" => {
-                sdk::sleep(2000)?
+            status @ ("queued" | "pending" | "processing" | "running" | "submitted" | "in_progress") => {
+                last_status = Some(status.to_string());
+                if !can_wait_for_retry(util::now()?, deadline) {
+                    break;
+                }
+                sdk::sleep(POLL_RETRY_DELAY_MS)?;
             }
             "failed" | "error" | "canceled" | "cancelled" | "expired" | "timeout" | "timed_out" => {
                 return Err(Error::http(
@@ -277,15 +355,102 @@ pub fn generate(params: &Value) -> Result<Value> {
                         "科搭生图失败：{}",
                         util::safe_text(
                             &util::text(result, &["error", "message"]),
-                            &[current.access()?],
+                            &protected,
                             300
                         )
                     ),
                 )
                 .with_code("codar_image_failed"));
             }
-            _ => return Err(uncertain(Some(&id))),
+            other => {
+                let raw_status = result["status"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or(if other.is_empty() { "<空>" } else { other });
+                let reason = format!("上游返回未知任务状态：{raw_status}");
+                return Err(uncertain(Some(&id), Some(&reason), &protected));
+            }
         }
     }
-    Err(uncertain(Some(&id)))
+    let reason = match last_status.as_deref() {
+        Some(status) => format!("超过总等待时限（最后状态：{status}）"),
+        None => "超过总等待时限".into(),
+    };
+    Err(uncertain(Some(&id), Some(&reason), &protected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        can_wait_for_retry, poll_timeout_ms, summarize_error, uncertain, MIN_POLL_TIMEOUT_MS,
+        POLL_RETRY_DELAY_MS, POLL_TIMEOUT_MS, UNCERTAIN_REASON_LIMIT,
+    };
+    use agent2api_wasm_sdk::Error;
+
+    #[test]
+    fn poll_timeout_clamps_to_remaining_deadline_and_stops_at_expiry() {
+        let deadline = 500_000_i64;
+        assert_eq!(poll_timeout_ms(100_000, deadline), Some(POLL_TIMEOUT_MS));
+        assert_eq!(poll_timeout_ms(200_000, deadline), Some(POLL_TIMEOUT_MS));
+        assert_eq!(poll_timeout_ms(450_000, deadline), Some(50_000));
+        assert_eq!(poll_timeout_ms(499_500, deadline), Some(MIN_POLL_TIMEOUT_MS));
+        assert_eq!(poll_timeout_ms(500_000, deadline), None);
+        assert_eq!(poll_timeout_ms(500_001, deadline), None);
+    }
+
+    #[test]
+    fn retry_sleep_is_skipped_when_remaining_time_cannot_cover_delay() {
+        let deadline = 500_000_i64;
+        assert!(can_wait_for_retry(
+            deadline - POLL_RETRY_DELAY_MS as i64 - 1,
+            deadline
+        ));
+        assert!(!can_wait_for_retry(
+            deadline - POLL_RETRY_DELAY_MS as i64,
+            deadline
+        ));
+        assert!(!can_wait_for_retry(deadline - 500, deadline));
+        assert!(!can_wait_for_retry(deadline, deadline));
+        assert!(!can_wait_for_retry(deadline + 1_000, deadline));
+    }
+
+    #[test]
+    fn uncertain_preserves_502_code_and_redacts_brief_reason() {
+        let secret = "secret-codar-token-abcdef".to_string();
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoidGVzdCJ9.sig123456";
+        let err = Error::http(429, format!("限流，令牌 {secret} 与 {jwt}"))
+            .with_code("codar_quota_limited");
+        let reason = summarize_error("轮询收到客户端或账号错误", &err, std::slice::from_ref(&secret));
+        let wrapped = uncertain(Some("task_123"), Some(&reason), std::slice::from_ref(&secret));
+        assert_eq!(wrapped.status, Some(502));
+        assert_eq!(wrapped.code.as_deref(), Some("codar_image_uncertain"));
+        assert!(wrapped.message.contains("task_123"));
+        assert!(wrapped.message.contains("HTTP 429/codar_quota_limited"));
+        assert!(!wrapped.message.contains(&secret));
+        assert!(!wrapped.message.contains("eyJhbGci"));
+        assert!(wrapped.message.contains("[已隐藏]"));
+        assert!(wrapped.message.contains("[令牌已隐藏]"));
+    }
+
+    #[test]
+    fn uncertain_truncates_long_reason_and_handles_missing_reason() {
+        let long_reason = "x".repeat(400);
+        let wrapped = uncertain(None, Some(&long_reason), &[]);
+        assert_eq!(wrapped.status, Some(502));
+        assert_eq!(wrapped.code.as_deref(), Some("codar_image_uncertain"));
+        let start = wrapped.message.find("（原因：").unwrap_or(0);
+        let tail = &wrapped.message[start..];
+        let reason_len = tail
+            .trim_start_matches("（原因：")
+            .trim_end_matches('）')
+            .chars()
+            .count();
+        assert_eq!(reason_len, UNCERTAIN_REASON_LIMIT);
+
+        let plain = uncertain(Some("t1"), None, &[]);
+        assert_eq!(plain.status, Some(502));
+        assert_eq!(plain.code.as_deref(), Some("codar_image_uncertain"));
+        assert!(!plain.message.contains("（原因："));
+    }
 }

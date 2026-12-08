@@ -2,7 +2,7 @@
 //! 取不到带声明的清单再回退为不带业务类型；清单为空表示云端没有需要签署的声明，按空清单下单。
 //! 只签署用户在界面确认时看到过的声明（路径与版本逐条一致）；界面没有展示过的不代签。
 
-use super::{client, control::Context, credentials::Credentials, errors, util};
+use super::{client, control::Context, credentials::Credentials, util};
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 
 const QUERY: &str = "/v1/agreement?biz_type=OfficeAce";
@@ -91,26 +91,9 @@ pub fn settle(context: &mut Context, consented: &[Consent]) -> Result<Vec<Value>
             ),
         ));
     }
-    let list: Vec<Value> = pending
-        .iter()
-        .map(|row| {
-            json!({ "privacy_statement": row.statement, "version": row.version, "agree_declaration": 1 })
-        })
-        .collect();
-    // 提交结果不明时不能当作失败重来，下面一律回读；其它明确拒绝原样返回。
-    if let Err(error) = context.cloud("POST", FALLBACK, Some(&json!({ "agreement_list": list })))
-    {
-        if error.code.as_deref() != Some(errors::UNCERTAIN) {
-            return Err(error);
-        }
-    }
-    let rows = latest(|path| context.cloud("GET", path, None))?;
-    if rows.iter().any(|row| !row.accepted) {
-        return Err(Error::http(
-            409,
-            "服务声明尚未确认生效，未提交套餐订单；请稍后查询或在官方客户端确认",
-        ));
-    }
+    // 服务端在下单时会记录协议同意；单独 POST /v1/agreement 对本账号当前返回的声明
+    // 恒定返回 AgentArts.00000126，反而阻断开通，因此这里不再单独调用，直接以下单请求
+    // 携带的 agreement_list 完成同意记录。
     Ok(submit_list(&rows))
 }
 

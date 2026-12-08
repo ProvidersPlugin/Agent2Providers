@@ -95,34 +95,52 @@ impl ToolCall {
             .get_or_insert_with(|| complete_arguments(&self.arguments))
     }
 
+    fn expects_value_position(&self) -> bool {
+        !self.balance.in_string
+            && matches!(
+                self.arguments.trim_end().as_bytes().last(),
+                Some(b':' | b',' | b'[')
+            )
+    }
+
+    fn expects_delta(&self) -> bool {
+        self.balance.in_string || self.expects_value_position()
+    }
+
+    fn append(&mut self, piece: &str) -> Result<()> {
+        if self.arguments.len().saturating_add(piece.len()) > MAX_TOOL_BUFFER {
+            return Err(Error::http(502, "Trae 工具参数超过受控缓冲大小"));
+        }
+        self.arguments.push_str(piece);
+        self.balance.feed(piece);
+        self.complete = None;
+        Ok(())
+    }
+
     fn merge_arguments(&mut self, incoming: &str) -> Result<()> {
-        if incoming.is_empty() || self.arguments == incoming || self.arguments.starts_with(incoming)
-        {
+        if incoming.is_empty() {
             return Ok(());
         }
-        if incoming.starts_with(self.arguments.as_str()) {
-            let suffix = &incoming[self.arguments.len()..];
-            if self.arguments.len().saturating_add(suffix.len()) > MAX_TOOL_BUFFER {
-                return Err(Error::http(502, "Trae 工具参数超过受控缓冲大小"));
-            }
-            self.arguments.push_str(suffix);
-            self.balance.feed(suffix);
-            self.complete = None;
-        } else if resent_arguments(&self.arguments, incoming) {
-            self.arguments.clear();
-            self.arguments.push_str(incoming);
-            self.balance = JsonBalance::default();
-            self.balance.feed(incoming);
-            self.complete = None;
-        } else {
-            if self.arguments.len().saturating_add(incoming.len()) > MAX_TOOL_BUFFER {
-                return Err(Error::http(502, "Trae 工具参数超过受控缓冲大小"));
-            }
-            self.arguments.push_str(incoming);
-            self.balance.feed(incoming);
-            self.complete = None;
+        if self.arguments.is_empty() {
+            return self.append(incoming);
         }
-        Ok(())
+        // 仅忽略已完整 JSON 对象的重复快照，不因短前缀（如 `{`、`{"`）静默吞掉增量片段。
+        if self.arguments == incoming && self.is_complete() {
+            return Ok(());
+        }
+        if incoming.len() > self.arguments.len()
+            && incoming.starts_with(self.arguments.as_str())
+            && !self.expects_value_position()
+        {
+            let suffix = &incoming[self.arguments.len()..];
+            return self.append(suffix);
+        }
+        if !self.expects_delta() && resent_arguments(&self.arguments, incoming) {
+            self.arguments.clear();
+            self.balance = JsonBalance::default();
+            return self.append(incoming);
+        }
+        self.append(incoming)
     }
 }
 
@@ -343,7 +361,8 @@ fn merge_usage(previous: Option<Value>, incoming: Value) -> Value {
 }
 
 fn complete_arguments(value: &str) -> bool {
-    !value.is_empty() && serde_json::from_str::<serde::de::IgnoredAny>(value).is_ok()
+    value.trim_start().starts_with('{')
+        && serde_json::from_str::<Value>(value).is_ok_and(|parsed| parsed.is_object())
 }
 
 fn first_argument_key(value: &str) -> Option<&str> {
@@ -374,7 +393,7 @@ fn resent_arguments(current: &str, incoming: &str) -> bool {
     };
     // 新增片段本身也可能是合法 JSON；整包重发必须是同一首字段的完整对象。
     first_argument_key(incoming) == Some(key)
-        && serde_json::from_str::<Value>(incoming).is_ok_and(|value| value.is_object())
+        && complete_arguments(incoming)
         && !complete_arguments(&(current.to_owned() + incoming))
 }
 
@@ -739,6 +758,63 @@ impl Output {
         match self.failure.clone() {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn merge(pieces: &[&str]) -> ToolCall {
+        let mut call = ToolCall::default();
+        for piece in pieces {
+            call.merge_arguments(piece).expect("merge should succeed");
+        }
+        call
+    }
+
+    #[test]
+    fn merges_pure_deltas_and_preserves_nested_and_snapshot_cases() {
+        for (pieces, expected) in [
+            (
+                &[
+                    r#"{"command":"gh repo list | head -5", "description": "#,
+                    r#""核实三个仓库的归属与默认分支""#,
+                    "}",
+                ][..],
+                r#"{"command":"gh repo list | head -5", "description": "核实三个仓库的归属与默认分支"}"#,
+            ),
+            (&[r#"{"questions":["#, "{", r#""q":"hi"}]}"#][..], r#"{"questions":[{"q":"hi"}]}"#),
+            (&[r#"{"command":"awk '"#, "{", r#"print $1}'"}"#][..], r#"{"command":"awk '{print $1}'"}"#),
+            (&[r#"{"data": "#, r#"{"data": 1}"#, "}"][..], r#"{"data": {"data": 1}}"#),
+            (&[r#"{"data":"#, r#"{"data":1}"#, "}"][..], r#"{"data":{"data":1}}"#),
+            (&[r#"{"data":"#, r#"{"data":1,"#, r#""b":2}}"#][..], r#"{"data":{"data":1,"b":2}}"#),
+            (&[r#"{"items":["#, r#"{"items":1}"#, "]}"][..], r#"{"items":[{"items":1}]}"#),
+            (&[r#"{"a":1}"#, r#"{"a":1}"#][..], r#"{"a":1}"#),
+            (&[r#"{"cmd":"ls"#, r#"{"cmd":"ls -la"}"#][..], r#"{"cmd":"ls -la"}"#),
+            (&[r#"{"a": 1}"#, r#"{"a":1,"b":2}"#][..], r#"{"a":1,"b":2}"#),
+        ] {
+            let call = merge(pieces);
+            assert_eq!(call.arguments, expected);
+            assert!(complete_arguments(&call.arguments));
+        }
+        assert_eq!(merge(&["{", "{"]).arguments, "{{");
+        assert_eq!(merge(&["{\"", "{\""]).arguments, "{\"{\"");
+    }
+
+    #[test]
+    fn rejects_non_object_arguments_in_complete_check_and_flush() {
+        for scalar in [r#""str""#, "123", "true", "null", "[1,2]"] {
+            assert!(!complete_arguments(scalar));
+            assert!(!merge(&[scalar]).is_complete());
+            let mut out = Output {
+                id: "t".into(), model: "m".into(), created: 0, started: false, terminal: false,
+                failure: None, usage: None, reasoning: String::new(), reasoning_chars: 0,
+                last_reasoning: String::new(), last_keepalive: None, tools_seen: false, ended: false,
+                tool_calls: vec![ToolCall { name: "Bash".into(), arguments: scalar.into(), ..ToolCall::default() }],
+            };
+            assert_eq!(out.flush_tools().expect_err("non-object must fail").status, Some(502));
         }
     }
 }

@@ -84,10 +84,18 @@ fn entry(value: &Value) -> Option<Value> {
                         .contains(&tag.to_ascii_lowercase().as_str())
                 })
         });
+    let raccoon_thinking = value
+        .pointer("/params/raccoon_thinking")
+        .and_then(reasoning::parse_catalog_thinking);
     let thinking = value
         .get("supports_reasoning")
         .or_else(|| value.get("supportThinking"))
         .and_then(Value::as_bool)
+        .or_else(|| {
+            raccoon_thinking
+                .as_ref()
+                .and_then(|item| item["supported"].as_bool())
+        })
         .unwrap_or_else(|| reasoning::supported(&name));
     let number = |keys: &[&str]| {
         keys.iter().find_map(|key| {
@@ -112,6 +120,9 @@ fn entry(value: &Value) -> Option<Value> {
         "billingStatus": value["billing_status"], "credits": rate.map(|rate| {
             let text = format!("{rate:.2}"); format!("x{} credits", text.trim_end_matches('0').trim_end_matches('.'))
         }).unwrap_or_default() });
+    if let Some(meta) = raccoon_thinking {
+        model["raccoonThinking"] = meta;
+    }
     for (source, target) in [
         ("ability_level", "abilityLevel"),
         ("billing_category", "billingCategory"),

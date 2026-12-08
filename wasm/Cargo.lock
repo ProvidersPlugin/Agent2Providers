@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-raccoon"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "agent2api-wasm-sdk",
  "base64",

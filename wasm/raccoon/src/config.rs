@@ -1,13 +1,15 @@
-//! 客户端声明沿用1.1.5常量；OS族来自受限runtime.platform，不探测环境/注册表/文件。
+//! 客户端声明沿用 1.2.9 常量；OS 族来自受限 runtime.platform，不探测环境/注册表/文件。
 //! 原外部头文件改为宿主保存的窄设置，只可改客户端身份，不允许覆盖账号认证或组织。
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+
+pub const DEFAULT_CLIENT_VERSION: &str = "v1.2.9";
 
 pub fn schema() -> Value {
     json!({ "version": 1, "title": "小浣熊客户端兼容设置", "runtime_overrides": false,
         "description": "平台和默认架构由主程序提供。可填写真实客户端版本，必要时覆盖架构；不读取本机外部头文件，也不允许覆盖认证信息。",
         "fields": [
-            { "key": "clientVersion", "label": "桌面客户端版本", "type": "string", "default": "v1.1.5",
+            { "key": "clientVersion", "label": "桌面客户端版本", "type": "string", "default": DEFAULT_CLIENT_VERSION,
                 "trim": true, "empty_is_default": true, "max_length": 32, "pattern": "^v[0-9][0-9A-Za-z._-]*$" },
             { "key": "clientArch", "label": "客户端架构", "type": "select", "default": "auto", "options": [
                 { "value": "auto", "label": "自动" }, { "value": "unknown", "label": "未提供" }, { "value": "x64", "label": "x64" },
@@ -36,7 +38,7 @@ fn platform() -> Result<&'static str> {
     }
 }
 fn version() -> Result<String> {
-    let value = setting("clientVersion", "v1.1.5")?;
+    let value = setting("clientVersion", DEFAULT_CLIENT_VERSION)?;
     if value.len() > 32
         || !value.starts_with('v')
         || !value

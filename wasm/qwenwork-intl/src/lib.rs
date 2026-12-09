@@ -14,6 +14,7 @@ mod endpoints;
 mod errors;
 mod login;
 mod login_methods;
+mod maas;
 mod machine;
 mod messages;
 mod models;

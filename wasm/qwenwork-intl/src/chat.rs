@@ -1,7 +1,7 @@
 //! 千问办公国际 COSY 对话按原生基线迁移，国际兼容性未实测；只走固定 gateway，不在本机执行工具。
 //! 首帧前有限排队/同账号续期；出流后错误正式返回，不换设备、账号或伪造成功。
 use super::{
-    account, client, cosy, endpoints, errors, models,
+    account, client, cosy, endpoints, errors, maas, models,
     output::{self, Event, Output},
     protocol, refresh,
 };
@@ -28,6 +28,9 @@ pub fn forward(params: &Value) -> Result<()> {
     let model_name = body["model"].as_str().unwrap_or("");
     let mut snapshot = refresh::ensure(false)?;
     let mut model = models::resolve(model_name, &snapshot)?;
+    if model["config"]["channel"] == "maas" {
+        return maas::forward(body, model_name, &model, &mut snapshot);
+    }
     let mut renewed = false;
     loop {
         account::unchanged(&snapshot)?;

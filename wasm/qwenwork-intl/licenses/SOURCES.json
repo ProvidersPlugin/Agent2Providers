@@ -1,7 +1,7 @@
 {
   "formatVersion": 1,
   "provider": "qwenwork-intl",
-  "modifiedAt": "2026-11-14",
+  "modifiedAt": "2026-12-09",
   "sources": [
     {
       "source": "Agent2Providers/crates/providers/src/providers/qoder",
@@ -49,6 +49,20 @@
       "purpose": "Preserve the existing project's Qoder/QwenWork protocol attribution chain",
       "licenses": ["magpie-community-MIT.txt", "CLIProxyAPI-MIT.txt"],
       "limitation": "The original CLIProxyAPI import revision was not recorded by the existing source."
+    },
+    {
+      "repository": "https://github.com/MYCF711/magpie-qwenwork-affiliate",
+      "paths": ["docs/protocol.md", "src/intl-maas.mjs"],
+      "purpose": "Reviewed QwenWork International desktop chat-modes catalog endpoint (/api/desktop/chat-modes), two-step MaaS session minting (/api/desktop-sessions -> dynamic base_url + short-lived JWT), required desktop identity headers, and 10-minute renewal slack.",
+      "license": "Review only; no source code copied",
+      "limitations": "Implemented independently in Rust WASM using host-controlled single-label subdomain allowlisting (https://*.qwenwork.ai) and protocol.convert.v1; live international account end-to-end verification remains pending."
+    },
+    {
+      "repository": "https://github.com/liki-0814/daylight-workbench",
+      "paths": ["proxy/qwenwork/models.js", "proxy/qwenwork/credentials.js", "proxy/qwenwork/provider.js"],
+      "purpose": "Reviewed chat-modes-v2 execution route/format fields (openai/chat-completions, anthropic/messages, openai/responses), /v1/access-tokens/exchange renewal endpoint, and strict MaaS base_url validation.",
+      "license": "Review only; no source code copied",
+      "limitations": "China-side fallback origin maas.xiaoluozi.cn is deliberately excluded from the international package; only *.qwenwork.ai single-label subdomains are accepted."
     }
   ],
   "assets": [

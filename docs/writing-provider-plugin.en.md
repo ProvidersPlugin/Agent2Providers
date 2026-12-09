@@ -13,7 +13,7 @@ For the full capability matrix and host protocol reference, see the main reposit
 Agent2API runs provider plugins as **single-provider standalone WASM packages**:
 
 - **No-WASI sandbox**: Must target `wasm32-unknown-unknown` with zero `wasi_snapshot_preview1` / `wasi:*` imports. Plugins cannot directly access local files, environment variables, or raw sockets.
-- **Explicit least-privilege declarations**: All HTTP calls, credential storage, streaming, and login flows go through host capabilities declared in `wasm.json` (`requires` and exact `https://host[:port]` `origins` without wildcards).
+- **Explicit least-privilege declarations**: All HTTP calls, credential storage, streaming, and login flows go through host capabilities declared in `wasm.json` (`requires`, exact `https://host[:port]` `origins`, or constrained single-label subdomain wildcards `https://*.<registrable-domain>`).
 - **One provider per package**: Accounts and model catalogs are strictly isolated per provider. Custom `ui/` directories are forbidden; Agent2API renders declared login forms natively on desktop, web, and mobile.
 - **Package limits**: ZIP ≤ **24 MiB**, `.wasm` binary ≤ **16 MiB**, `memory_mib` between **8** and **256** (default `128`; the host floors ordinary calls at `128` and chat calls at `256`, then scales with the inbound message up to 1 GiB). A single message between host and plugin is capped at **128 MiB** and the per-call resource pool at **128 MiB**; plugins built with an older SDK that does not report the limit keep running at 16 MiB (see [Section 8](#8-protocol-change-log)).
 
@@ -120,7 +120,8 @@ my-provider-plugin/
 ```
 
 - `abi` must be `1`. Keep `verified: false` until verified against real accounts.
-- `origins` accepts exact `https://` origins only (no wildcards, paths, query strings, or credentials).
+- `origins` accepts exact `https://host[:port]` origins as well as constrained single-label subdomain wildcards (`https://*.<registrable-domain>`, default port 443 only; matches one DNS label only, never bare domains or multi-level subdomains; rejects reserved/local TLDs, common public suffixes, and shared multi-tenant cloud/hosting domains; no paths, query strings, or credentials; redirects remain disabled and direct connections block private/loopback IPs).
+- `requires`: declare only what the plugin uses. Open capabilities include HTTP/streaming (`http.v1`, `http.timeout.v1`, `http.account-origin.v1`, `websocket.v1`, `chat.stream.v1`), accounts & catalogs (`accounts.cas.v1`, `accounts.identity.v1`, `catalog.v1`, `catalog.accounts.v1`), login & CAPTCHA (`login.forms.v1`, `login.interaction.v1`, `login.callback.v1`, `login.device.v1`, `login.sms.v1`, `login.managed.v1`, `login.loopback.v1`, `login.captcha.aliyun.v1`, `login.captcha.geetest.v1`, `login.captcha.alicom4.v1`, `login.sms.alicom4.v1`), check-in & token-pool verification (`verification.claim.v1`, `verification.account.v1`), resources & images (`resources.v1`, `resources.inbound-images.v1`, `resources.fetch-public.v1`, `images.v1`), tasks & desktop switching (`tasks.v1`, `desktop.launch.v1`), and runtime/utility APIs (`locks.v1`, `clock.v1`, `random.v1`, `state.v1`, `sessions.v1`, `settings.v1`, `settings.schema.v1`, `runtime.*`, `request.context.v1`, `errors.v1`).
 
 ---
 
@@ -210,6 +211,18 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 ---
 
 ## 8. Protocol Change Log
+
+### After `3.6.6` — Broad Third-Party Capability Opening (CAPTCHA, Universal QR, Inbound Images, Verification Pool & Custom Loopback OAuth)
+
+- **What changed**: Removed official-only allowlist gates on multiple host capabilities so any third-party WASM provider can declare and use them: inbound chat image resource channel (`resources.inbound-images.v1`), universal QR login (`login.interaction.v1` `qr` supporting offline `text`, validated inline `imageDataUrl`, and `origins`-allowlisted HTTPS `url`), login & SMS Aliyun V2/V3 and custom-`captchaId` Alicom4 CAPTCHA (`login.captcha.aliyun.v1`, `login.captcha.alicom4.v1`, `login.sms.alicom4.v1`), per-account/model-request CAPTCHA token pool (`verification.account.v1`, native UI across desktop/web/mobile + `/api/verification/captcha`), and sandboxed custom loopback OAuth callbacks (`wasm.json` `managed_login.custom_loopback_profiles`, plus mobile managed login UI). Updated `agent2api-wasm-sdk` with `login::AliyunCaptcha`, `login::Alicom4`, `login::Captcha`, `login::Qr`, and `login::sms::Challenge::Aliyun`. Also formally documented already-open capabilities (`verification.claim.v1`, `login.sms.v1`, `login.device.v1`, `login.captcha.geetest.v1`, `login.callback.v1`, `tasks.v1`, `http.account-origin.v1`, `desktop.launch.v1`, `runtime.*`, `request.context.v1`).
+- **Effective from**: First Agent2API host release after `3.6.6`, paired with updated `agent2api-wasm-sdk`.
+- **Compatibility & migration**: 100% backward-compatible for existing plugins (`protocol: 1`, `abi: 1` unchanged). Plugins declaring newly opened capabilities or `managed_login.custom_loopback_profiles` are rejected by older hosts (`<= 3.6.6`) at manifest validation — upgrade the Agent2API host before installing them.
+
+### After `3.6.6` — Constrained Single-Label Subdomain Wildcards in `wasm.json` `origins`
+
+- **What changed**: Extended `wasm.json` `origins` to accept constrained single-label subdomain wildcards (`https://*.<registrable-domain>`) alongside exact `https://host[:port]` origins for providers whose gateway dynamically assigns sibling subdomains at runtime (such as QwenWork's MaaS session `base_url`). Enforces default port 443 only, single-label matching only (never bare or multi-level subdomains), rejects reserved/local TLDs, common 2-level public suffixes (`com.cn`, `co.uk`, etc.), and shared multi-tenant hosting/cloud domains (`github.io`, `workers.dev`, `amazonaws.com`, `aliyuncs.com`, etc.), forbids overlap with `account_origin`, keeps redirects disabled, and blocks loopback/private/reserved IPs on direct connections (preserving explicit/system proxy remote DNS and TUN FakeIP). Community discovery (`#agent2api-plugin`) and custom catalog normalization support the same syntax. The official `wasm/qwenwork-intl` plugin now uses `https://*.qwenwork.ai` to integrate the desktop `chat-modes` catalog and MaaS session channel.
+- **Effective from**: First Agent2API host release after `3.6.6`, paired with updated `agent2api-wasm-qwenwork-intl`.
+- **Compatibility & migration**: 100% backward-compatible for existing plugins using exact `origins`. Installing a plugin declaring `https://*.<domain>` on an older host (`<= 3.6.6`) is rejected at manifest validation — upgrade the Agent2API host before updating the plugin.
 
 ### After `3.6.2-beta.3` — Linux `switch_only` Support & Remote Server Switching in `desktop.launch.v1`
 

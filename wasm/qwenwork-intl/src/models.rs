@@ -1,6 +1,6 @@
 //! 展示目录由 catalog.accounts.v1 按国际账号保存聚合，签名/路由素材仍在原账号 state。
 //! qwork 展示与当前账号 enable 权益分开，合法名称在插件内解析，不借另一账号的目录。
-use super::{account, catalog, client, cosy, endpoints, refresh, util};
+use super::{account, catalog, client, cosy, endpoints, maas, refresh, util};
 use agent2api_wasm_sdk::{
     self as sdk, json,
     state::{self, Scope},
@@ -46,13 +46,37 @@ fn cached(
     }
     Ok(before.value["models"].as_array().cloned())
 }
-fn fetch(snapshot: &account::Snapshot) -> Result<Vec<Value>> {
+fn fetch_qwork(snapshot: &account::Snapshot) -> Result<Vec<Value>> {
     account::unchanged(snapshot)?;
     let headers = cosy::headers(None, endpoints::MODELS, &snapshot.credentials)?;
     let reply = client::request("GET", endpoints::MODELS, headers, None, "模型目录查询")?;
     let payload = client::accepted(reply, "模型目录查询")?;
     account::unchanged(snapshot)?;
     catalog::parse(&payload)
+}
+fn fetch_maas(snapshot: &account::Snapshot) -> Result<Vec<Value>> {
+    let payload = maas::fetch_chat_modes(snapshot)?;
+    catalog::parse_chat_modes(&payload)
+}
+fn fetch(snapshot: &account::Snapshot) -> Result<Vec<Value>> {
+    let qwork = fetch_qwork(snapshot);
+    if let Err(ref error) = qwork {
+        if util::terminal(error) || error.status == Some(401) {
+            return Err(error.clone());
+        }
+    }
+    let chat_modes = fetch_maas(snapshot);
+    if let Err(ref error) = chat_modes {
+        if util::terminal(error) || error.status == Some(401) && qwork.is_err() {
+            return Err(error.clone());
+        }
+    }
+    match (qwork, chat_modes) {
+        (Ok(qwork_models), Ok(maas_models)) => Ok(catalog::merge(qwork_models, maas_models)),
+        (Ok(qwork_models), Err(_)) => Ok(qwork_models),
+        (Err(_), Ok(maas_models)) => Ok(maas_models),
+        (Err(error), Err(_)) => Err(error),
+    }
 }
 fn store(before: &state::Snapshot, snapshot: &account::Snapshot, models: &[Value]) -> Result<i64> {
     account::unchanged(snapshot)?;
@@ -158,9 +182,12 @@ pub fn resolve(name: &str, snapshot: &account::Snapshot) -> Result<Value> {
         .or_else(|| {
             // 成功空目录及完整远程目录不能被静态旧条目重新填回。
             (!models.is_empty()
-                && models
-                    .iter()
-                    .all(|model| model["capabilityEvidence"] != "remote_catalog"))
+                && models.iter().all(|model| {
+                    !matches!(
+                        model["capabilityEvidence"].as_str(),
+                        Some("remote_catalog" | "remote_chat_modes")
+                    )
+                }))
             .then(|| catalog::find(&catalog::fallback(), name))
             .flatten()
         })

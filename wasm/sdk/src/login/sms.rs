@@ -41,6 +41,14 @@ pub struct Request {
 pub enum Challenge {
     Geetest { gt: String, challenge: String, success: bool, new_captcha: bool },
     Alicom4 { #[serde(rename = "captchaId")] captcha_id: String },
+    Aliyun {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+        prefix: String,
+        #[serde(rename = "sceneId")]
+        scene_id: String,
+        region: String,
+    },
     External { url: String },
 }
 

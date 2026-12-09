@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "agent2api-wasm-accio"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "agent2api-wasm-sdk",
  "base64",

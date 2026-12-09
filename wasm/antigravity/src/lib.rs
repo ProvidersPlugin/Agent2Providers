@@ -54,7 +54,7 @@ fn metadata() -> Value {
             "env_credentials": false
         },
         "login_methods": [
-            { "kind": "browser", "button": "官方 CLI 登录", "hint": "通过官方 Antigravity CLI (agy) 发起 Google 登录并粘贴回调地址或授权码" },
+            { "kind": "browser", "button": "官方 CLI 登录", "hint": "通过官方 Antigravity CLI (agy) 发起 Google 登录并粘贴页面显示的授权码" },
             { "kind": "token", "label": "登录凭据", "placeholder": "粘贴 Google refresh token（1// 开头）或官方令牌 JSON", "extra_fields": [] }
         ],
         "account_features": { "usage": true, "identifier": ["userId"], "long_lived": true },

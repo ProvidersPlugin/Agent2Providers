@@ -4,12 +4,12 @@ use agent2api_wasm_sdk::{json, Value};
 
 pub fn instructions(locale: &str) -> &'static str {
     match locale {
-        "en" => "Sign in on the official Google page opened by Antigravity CLI (agy), then paste the full final antigravity.google/oauth-callback URL (recommended) or authorization code.",
-        "zh-Hant" => "在官方 Antigravity CLI (agy) 發起的 Google 頁面完成登入，然後貼上最終停留的 antigravity.google/oauth-callback 完整網址（推薦）或授權碼。",
-        "ja" => "公式 Antigravity CLI (agy) が発行した Google ページでログインし、最終的な antigravity.google/oauth-callback の完全な URL（推奨）または認証コードを貼り付けてください。",
-        "ko" => "공식 Antigravity CLI(agy)가 연 Google 페이지에서 로그인한 뒤 최종 antigravity.google/oauth-callback 전체 URL(권장) 또는 인증 코드를 붙여넣으세요.",
-        "pt-BR" => "Faça login na página oficial do Google gerada pela CLI Antigravity (agy) e cole a URL completa de antigravity.google/oauth-callback (recomendado) ou o código de autorização.",
-        _ => "在官方 Antigravity CLI (agy) 发起的 Google 页面完成登录，然后粘贴最终停留的 antigravity.google/oauth-callback 完整地址（推荐）或页面显示的授权码。",
+        "en" => "Sign in on the official Google page opened by Antigravity CLI (agy), then click Copy to clipboard to copy and paste the authorization code (full callback URL is also accepted).",
+        "zh-Hant" => "在官方 Antigravity CLI (agy) 發起的 Google 頁面完成登入，點擊頁面上的 Copy to clipboard 複製授權碼並貼上提交（也相容完整回呼網址）。",
+        "ja" => "公式 Antigravity CLI (agy) が開いた Google ページでログインし、ページの「Copy to clipboard」から認証コードをコピーして貼り付けてください（完全なコールバック URL にも対応）。",
+        "ko" => "공식 Antigravity CLI(agy)가 연 Google 페이지에서 로그인한 뒤 페이지의 Copy to clipboard를 눌러 인증 코드를 복사해 붙여넣으세요(전체 콜백 URL도 지원).",
+        "pt-BR" => "Faça login na página oficial do Google aberta pela CLI Antigravity (agy), clique em Copy to clipboard para copiar o código de autorização e cole abaixo (URL completa de callback também é aceita).",
+        _ => "在官方 Antigravity CLI (agy) 发起的 Google 页面完成登录，点击页面上的 Copy to clipboard 复制授权码并粘贴提交（也兼容完整回调地址）。",
     }
 }
 
@@ -80,7 +80,7 @@ pub fn methods(locale: &str) -> Value {
                 "instructions": instructions(locale),
                 "prompts": [name],
                 "manualCallback": true,
-                "callbackInput": "url",
+                "callbackInput": "code",
                 "validatesCallback": true,
                 "browserMode": "external"
             },

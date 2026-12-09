@@ -29,6 +29,7 @@ mod refresh_state;
 mod session;
 mod stream;
 mod util;
+mod verification;
 
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 agent2api_wasm_sdk::export_provider!(handle);
@@ -46,7 +47,7 @@ fn metadata() -> Value {
             { "kind": "desktop", "button": "导入本机登录态", "hint": "读取所连接网关电脑的官方登录文件；本机续期与安全写回需另行授权，IAM 凭据仍须重新登录" }
         ],
         "account_features": { "usage": true, "credit_detail": true, "identifier": ["userId", "uid"], "expiry": ["expiresAt", "tokenExpiresAt"] },
-        "checkin": { "description": "桌面端每日积分：setting_info触发，账单核对到账", "daily": true, "modes": ["checkin"], "onboarding": true },
+        "checkin": { "description": "每日积分领取：支持新版人机验证领取，并在账单核对到账", "daily": true, "modes": ["checkin"], "onboarding": true },
         "usage_query": { "concurrency": 1, "min_interval_ms": 1000 },
         "default_models": fallback::models(), "settings_schema": config::schema(), "settings_group": { "label": "小浣熊" } });
     attach(
@@ -71,6 +72,12 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "admin.action" if params["action"] == "quota.sources" => {
             Ok(balance::sources(&params["payload"]["report"]))
         }
+        "admin.action" if params["action"] == "claim.verification.poll" => {
+            verification::poll(&params["payload"])
+        }
+        "admin.action" if params["action"] == "claim.verification.complete" => {
+            verification::complete(&params["payload"])
+        }
         "account.normalize" => account::normalize(&params),
         "account.view" => Ok(account::view(&params["secret"])),
         "account.identity" => Ok(json!(account::identity(&params["secret"]))),
@@ -84,7 +91,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "models.list" => models::list(&params),
         "models.refresh" => models::refresh(&params),
         "usage.query" => balance::query(),
-        "checkin.claim" => checkin::claim(),
+        "checkin.claim" => checkin::claim(params["manual"].as_bool().unwrap_or(false)),
         "claim.status" => onboarding::status(),
         "claim" => onboarding::claim(),
         "conversation" => {

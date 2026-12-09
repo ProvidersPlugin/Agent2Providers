@@ -95,7 +95,7 @@ pub fn start(params: &Value) -> Result<Value> {
         "login_ui": {
             "browserMode": "external",
             "manualCallback": true,
-            "callbackInput": "url",
+            "callbackInput": "code",
             "captureCallback": false,
             "cookieCapture": null,
             "loopbackTargets": []
@@ -130,7 +130,7 @@ pub fn callback(params: &Value) -> Result<Value> {
         return Ok(json!({
             "state": "pending",
             "retryable": true,
-            "hint": reply["hint"].as_str().unwrap_or("请粘贴登录完成后的完整回调地址或授权码")
+            "hint": reply["hint"].as_str().unwrap_or("请粘贴页面显示的授权码或完整回调地址")
         }));
     }
     let token = reply["token"].clone();
@@ -150,7 +150,7 @@ pub fn poll(params: &Value) -> Result<Value> {
     flow(params)?;
     let state = load()?;
     Ok(if active(&state).is_ok() {
-        json!({ "state": "pending", "hint": "请在浏览器完成 Google 登录后粘贴回调地址或授权码" })
+        json!({ "state": "pending", "hint": "请在浏览器完成 Google 登录后复制并粘贴页面显示的授权码" })
     } else {
         json!({ "state": "failed", "message": "Antigravity 登录流程已结束或过期" })
     })

@@ -31,6 +31,7 @@ WASM migration additions:
 - WorkBuddy China checks official connectivity before its single chat submission and selects the official backup origin or validated address candidates when needed. It preserves the original proxy and TLS verification and does not replay a submitted chat.
 - Raccoon parses standard streaming responses directly without a redundant protocol-conversion round trip. Tools, reasoning, usage, error detection, real completion markers and bounded streaming are retained. The matching host grants capped compute budgets from actual input and new upstream content, with separate fuel, stack, memory and timeout diagnostics. Implemented but unverified.
 - Raccoon reads per-model thinking capabilities (`params.raccoon_thinking`) from the upstream model catalog and maps model-mapping or request reasoning levels to the top-level `raccoon_thinking_level` (`off` / `level_1`..`level_5`), stripping provider-native thinking fields ignored by the gateway and clamping `off` to `level_1` on models that cannot disable thinking; verified against live accounts across DeepSeek, GLM, and Qwen4 models.
+- Raccoon daily check-in now adapts to the new `daily_point_claim` flow (`/api/web/points/v2/daily-claim/prepare` + interactive Aliyun Captcha V2 via `verification.claim.v1` host lease + `/api/web/points/v2/daily-claim`) while retaining legacy `setting_info` + bills fallback for unmigrated/org accounts; headless runs without an active panel report `captcha` without blocking. Implemented, awaiting live-account verification.
 - Antigravity WASM (`wasm/antigravity`) has moved off direct CloudCode HTTP reverse proxying (`origins: []`) to the controlled `antigravity.acp.v1` host bridge over the official unmodified `agy` CLI (signature- and version-checked, isolated per-account `--gemini_dir`, built-in zero-dependency loopback MCP tool bridge for client tool calls, `agy models`, `agy usage --json`, official token refresh, and `agy acp --login`). Direct image generation and reference-image editing are removed; existing stored Antigravity OAuth accounts are seamlessly reused without re-importing (legacy 6-scope tokens surface `antigravity_scope_relogin` if Google enforces the new `aicode` scope). Implemented, awaiting live-account verification.
 
 All additions are implemented but unverified. Compilation, packaging and signatures do not establish live-account acceptance.
@@ -39,7 +40,7 @@ All additions are implemented but unverified. Compilation, packaging and signatu
 | --- | :--: | :--: | :--: | :--: | :--: | :--: |
 | WorkBuddy (China) | ✓ (chat / image generation / reference editing) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | WorkBuddy (Global) | ✓ | ✓ | ✓ | ✓ | ✗ | — |
-| Raccoon | ✓ (chat / generation / reference editing) | ✓ (legacy credentials; IAM requires sign-in) | ✓ | ✓ | ✓ | ✓ (first-login rewards) |
+| Raccoon | ✓ (chat / generation / reference editing) | ✓ (legacy credentials; IAM requires sign-in) | ✓ | ✓ | Implemented; unverified (new `daily-claim` with interactive Aliyun Captcha V2 + legacy bills fallback) | ✓ (first-login rewards) |
 | CatPaw | ✓ | ✗ | ✓ | ✓ | ✗ | — |
 | AutoClaw (domestic / international) | ✓ | ✓ | ✓ | ✓ | ✓ | Implemented; unverified (Login active / Weekly Perks, client & newbie tasks, code redemption) |
 | Qoder | ✓ | ✓ | ✓ | ✓ | ✓ | Implemented; unverified (Sonus and other limited-time credit rewards) |

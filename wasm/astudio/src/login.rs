@@ -4,7 +4,7 @@
 use super::{auth, captcha, client, endpoints, login_state as state};
 use agent2api_wasm_sdk::{
     self as sdk, json,
-    login::{Field, Interaction},
+    login::{Captcha, Field, Interaction},
     Error, Result, Value,
 };
 
@@ -29,7 +29,8 @@ fn interaction(value: &Value) -> Result<Interaction> {
             prompt("accountName", text[2], false),
             prompt("accountPwd", text[3], true),
         ],
-        captcha: Some(captcha::interaction(&value["config"])?),
+        captcha: Some(Captcha::Geetest(captcha::interaction(&value["config"])?)),
+        qr: None,
     })
 }
 

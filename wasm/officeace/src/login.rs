@@ -153,6 +153,7 @@ fn confirmation(value: &Value) -> Value {
             ],
         }],
         captcha: None,
+        qr: None,
     }))
 }
 

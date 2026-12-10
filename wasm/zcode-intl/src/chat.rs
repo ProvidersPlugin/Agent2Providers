@@ -102,9 +102,9 @@ impl Output {
 }
 
 pub fn forward(mut params: Value) -> Result<()> {
+    account::ensure()?;
     let record = account::with_device()?;
     let secret = &record["secret"];
-    account::ensure()?;
     let client_headers = params
         .as_object_mut()
         .and_then(|object| object.remove("headers"))

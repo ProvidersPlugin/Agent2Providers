@@ -75,7 +75,15 @@ pub fn put_transient(key: &str, before: &state::Snapshot, value: Value, ttl: i64
 }
 
 pub fn model_verification_binding(record: &Value) -> String {
-    network::hash(&json!(["zcode", record["id"], record["identity"], record["secret"]]).to_string())
+    network::hash(
+        &json!([
+            "zcode",
+            record["id"],
+            record["identity"],
+            account::stable_secret_for_binding(&record["secret"])
+        ])
+        .to_string(),
+    )
 }
 
 pub fn mapped_url(original: &str, record: &Value) -> Result<String> {

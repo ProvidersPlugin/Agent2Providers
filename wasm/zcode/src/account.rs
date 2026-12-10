@@ -4,6 +4,8 @@ use base64::Engine;
 
 pub const CODING: &str = "coding-plan";
 pub const START: &str = "start-plan";
+pub const PAT_MODE: &str = "project-access-token";
+pub const PAT_RENEW_LEAD_MS: i64 = 120_000;
 
 pub fn decode(value: &Value) -> Result<Value> {
     let value = if let Some(text) = value.as_str() {
@@ -99,6 +101,78 @@ pub fn identity(secret: &Value) -> String {
     }
 }
 
+pub fn is_pat(secret: &Value) -> bool {
+    text(secret, &["codingKeyMode"]) == PAT_MODE
+}
+
+pub fn pat_location(secret: &Value) -> Option<(String, String, String, String)> {
+    if !is_pat(secret) {
+        return None;
+    }
+    let org_id = text(secret, &["codingKeyOrgId"]);
+    let project_id = text(secret, &["codingKeyProjectId"]);
+    let key_id = text(secret, &["codingKeyId"]);
+    let oauth = strip_bearer(&text(
+        secret,
+        &["oauthAccessToken", "oauth_access_token", "bizToken", "biz_token"],
+    ));
+    if org_id.is_empty() || project_id.is_empty() || key_id.is_empty() || oauth.is_empty() {
+        return None;
+    }
+    Some((org_id, project_id, key_id, oauth))
+}
+
+pub fn can_refresh_pat(secret: &Value) -> bool {
+    plan(secret) == CODING && pat_location(secret).is_some()
+}
+
+pub fn pat_expires_at(secret: &Value) -> Option<i64> {
+    if let Some(raw) = network::integer(&secret["codingPatExpiresAt"]).filter(|value| *value > 0) {
+        let ms = if raw > 100_000_000_000 {
+            raw
+        } else {
+            raw.saturating_mul(1000)
+        };
+        return Some(ms);
+    }
+    let token = access(secret);
+    if token.is_empty() {
+        None
+    } else {
+        expiry(&token)
+    }
+}
+
+pub fn pat_expiring(secret: &Value, min_lead_ms: i64) -> bool {
+    if pat_location(secret).is_none() {
+        return false;
+    }
+    if access(secret).is_empty() {
+        return true;
+    }
+    let lead = PAT_RENEW_LEAD_MS.max(min_lead_ms.max(0));
+    match pat_expires_at(secret) {
+        Some(exp) => exp.saturating_sub(lead) <= sdk::now(),
+        None => true,
+    }
+}
+
+pub fn expiring_within(secret: &Value, min_lead_ms: i64) -> bool {
+    can_refresh_pat(secret) && pat_expiring(secret, min_lead_ms)
+}
+
+pub fn stable_secret_for_binding(secret: &Value) -> Value {
+    if !is_pat(secret) {
+        return secret.clone();
+    }
+    let mut stable = secret.clone();
+    if let Some(map) = stable.as_object_mut() {
+        map.remove("accessToken");
+        map.remove("codingPatExpiresAt");
+    }
+    stable
+}
+
 pub fn token_expired(token: &str) -> bool {
     expiry(token).is_some_and(|at| at <= sdk::now())
 }
@@ -166,11 +240,17 @@ pub fn view(secret: &Value) -> Result<Value> {
         .into_iter()
         .rev()
         .collect();
+    let refreshable = can_refresh_pat(secret);
     let mut view = json!({ "name": name, "userId": uid, "edition": "国内版", "zcodePlan": plan(secret),
         "plan": plan(secret), "planLabel": label(plan(secret)), "tokenTail": tail,
         "desktopLaunchAvailable": super::desktop_launch::is_available(secret),
-        "hasSession": !token.is_empty(), "canRefresh": false, "canClaim": !jwt.is_empty() });
-    if let Some(expires) = expiry(token) {
+        "hasSession": !token.is_empty() || refreshable, "canRefresh": refreshable, "canClaim": !jwt.is_empty() });
+    let expires = if plan(secret) == CODING && refreshable {
+        pat_expires_at(secret)
+    } else {
+        expiry(token)
+    };
+    if let Some(expires) = expires {
         view["expiresAt"] = json!(expires);
     }
     Ok(view)
@@ -220,15 +300,30 @@ pub fn normalize(params: &Value) -> Result<Value> {
     let payload = decode(&payload)?;
     let remark = text(params, &["name"]);
     let mut extracted = super::import_credentials::extract(&payload, &remark)?;
+    let mut resolved_pat: Option<super::login_key::PatLocation> = None;
     if extracted.access.is_empty() && !extracted.oauth_access.is_empty() {
         if extracted.jwt.is_empty() {
-            let resolved = super::login_key::resolve_coding_key(&extracted.oauth_access, true)?;
-            if !resolved.is_empty() {
-                extracted.access = resolved;
+            let resolved = super::login_key::resolve_coding_key(
+                &extracted.oauth_access,
+                extracted.pat_location.as_ref(),
+                true,
+            )?;
+            if !resolved.access_token.is_empty() {
+                extracted.access = resolved.access_token;
             }
+            resolved_pat = resolved.pat;
         } else {
-            match super::login_key::resolve_coding_key(&extracted.oauth_access, false) {
-                Ok(resolved) if !resolved.is_empty() => extracted.access = resolved,
+            match super::login_key::resolve_coding_key(
+                &extracted.oauth_access,
+                extracted.pat_location.as_ref(),
+                false,
+            ) {
+                Ok(resolved) => {
+                    if !resolved.access_token.is_empty() {
+                        extracted.access = resolved.access_token;
+                    }
+                    resolved_pat = resolved.pat;
+                }
                 Err(error) if error.code.as_deref() == Some("forbidden") => return Err(error),
                 _ => {}
             }
@@ -291,6 +386,23 @@ pub fn normalize(params: &Value) -> Result<Value> {
     };
     let mut secret = json!({ "accessToken": access, "jwt": jwt, "deviceMid": mid,
         "userId": uid, "idPrefix": "zcode-user-", "zcodePlan": chosen_plan });
+    if let Some(pat) = resolved_pat {
+        secret["codingKeyMode"] = json!(PAT_MODE);
+        secret["codingKeyOrgId"] = json!(pat.org_id);
+        secret["codingKeyProjectId"] = json!(pat.project_id);
+        secret["codingKeyId"] = json!(pat.api_key_id);
+        secret["codingPatExpiresAt"] = json!(pat.expires_at_ms);
+    } else if extracted.pat_mode {
+        if let Some((org_id, project_id, key_id)) = extracted.pat_location {
+            secret["codingKeyMode"] = json!(PAT_MODE);
+            secret["codingKeyOrgId"] = json!(org_id);
+            secret["codingKeyProjectId"] = json!(project_id);
+            secret["codingKeyId"] = json!(key_id);
+            if let Some(exp) = extracted.pat_expires_at {
+                secret["codingPatExpiresAt"] = json!(exp);
+            }
+        }
+    }
     if !extracted.oauth_access.is_empty()
         && extracted.oauth_access.len() <= 32 * 1024
         && !extracted.oauth_access.contains(['\r', '\n', '\0'])
@@ -312,9 +424,98 @@ pub fn normalize(params: &Value) -> Result<Value> {
     normalized(secret)
 }
 
+fn refresh_pat_inner(force: bool, require_coding_plan: bool) -> Result<String> {
+    let before = record()?;
+    let before_secret = &before["secret"];
+    if require_coding_plan && plan(before_secret) != CODING {
+        return Err(Error::http(
+            400,
+            "ZCode 套餐池（Start Plan）登录态不支持自动续期，请重新登录该账号",
+        )
+        .with_code("unsupported"));
+    }
+    if pat_location(before_secret).is_none() {
+        return Err(Error::http(
+            400,
+            "该 ZCode 账号使用静态 API Key，无需自动续期；如已失效请重新登录",
+        )
+        .with_code("unsupported"));
+    }
+    let _lock = AccountLock::acquire()?;
+    let current = sdk::account()?;
+    let mut secret = decode(&current["secret"])?;
+    if !force
+        && current["secret"] != before["secret"]
+        && !pat_expiring(&secret, PAT_RENEW_LEAD_MS)
+        && !access(&secret).is_empty()
+    {
+        return Ok(access(&secret));
+    }
+    if !current["secret"].is_object() {
+        return Err(Error::http(
+            400,
+            "旧 ZCode 字符串凭据无法写入项目访问令牌，请重新登录",
+        ));
+    }
+    let Some((org_id, project_id, key_id, oauth)) = pat_location(&secret) else {
+        return Err(Error::http(400, "ZCode 项目访问令牌位置信息缺失，请重新登录"));
+    };
+    let (token, expires_at_ms) =
+        super::login_key::mint_project_token(&org_id, &project_id, &key_id, &oauth)?;
+    secret["accessToken"] = json!(token);
+    secret["codingPatExpiresAt"] = json!(expires_at_ms);
+    let mut public = view(&secret)?;
+    if let Some(name) = current["public"]["name"].as_str() {
+        public["name"] = json!(name);
+    }
+    let result = sdk::host(
+        "account.update",
+        json!({ "expect": current["secret"], "secret": secret, "public": public }),
+    )?;
+    if result["updated"] != true {
+        let latest = record()?;
+        let latest_token = access(&latest["secret"]);
+        if !latest_token.is_empty() {
+            return Ok(latest_token);
+        }
+        return Err(Error::http(409, "ZCode 账号已变化，请重试"));
+    }
+    Ok(token)
+}
+
+pub fn refresh_pat() -> Result<String> {
+    refresh_pat_inner(true, true)
+}
+
+pub fn refresh_pat_for_coding(force: bool) -> Result<String> {
+    refresh_pat_inner(force, false)
+}
+
 pub fn ensure() -> Result<String> {
     let record = record()?;
     let secret = &record["secret"];
+    if plan(secret) == CODING && can_refresh_pat(secret) {
+        if pat_expiring(secret, PAT_RENEW_LEAD_MS) {
+            match refresh_pat_inner(false, true) {
+                Ok(token) => return Ok(token),
+                Err(error) => {
+                    let hard_fail = matches!(
+                        error.code.as_deref(),
+                        Some("forbidden" | "refresh_token_expired" | "zcode_pat_disabled")
+                    );
+                    let current = access(secret);
+                    if !hard_fail
+                        && !current.is_empty()
+                        && pat_expires_at(secret).is_some_and(|exp| exp > sdk::now())
+                    {
+                        return Ok(current);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        return Ok(access(secret));
+    }
     let token = if plan(secret) == START {
         jwt(secret)
     } else {

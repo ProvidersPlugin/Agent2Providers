@@ -47,7 +47,7 @@ All additions are implemented but unverified. Compilation, packaging and signatu
 | QwenWork (China / International) | ✓ | ✓ | ✓ | ✓ | ✗ | — |
 | Cline (Free / Pass) | ✓ | ✓ | ✓ | ✓ | — | — |
 | Accio (international / domestic) | ✓ | ✓ | ✓ | ✓ | — | — |
-| ZCode (domestic / international) | ✓ | ✗ | ✗ | ✓ | — | ✓ |
+| ZCode (domestic / international) | ✓ | Implemented; unverified (ZCode 4.0 short-lived project access token auto-renewal; static keys / Start Plan JWT require re-sign-in) | ✗ | ✓ | — | ✓ |
 | CodeArts | ✓ | ✓ | ✓ | ✓ | Implemented; unverified (WASM daily benefits) | ✓ |
 | Trae | ✓ | ✓ | ✓ | ✓ | ✓ | Not provided by this plugin |
 | Loomy (iFlytek) | ✓ (chat / image generation / reference editing) | ✗ | ✓ | ✓ | ✓ | — |

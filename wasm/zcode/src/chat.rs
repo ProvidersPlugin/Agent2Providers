@@ -104,6 +104,7 @@ impl Output {
 }
 
 pub fn forward(mut params: Value) -> Result<()> {
+    account::ensure()?;
     let record = account::record()?;
     let secret = &record["secret"];
     let client_headers = params

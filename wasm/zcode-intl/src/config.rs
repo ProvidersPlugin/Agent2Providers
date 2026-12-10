@@ -82,7 +82,7 @@ pub fn model_verification_binding(record: &Value) -> String {
             network::PROVIDER,
             record["id"],
             record["identity"],
-            record["secret"]
+            account::stable_secret_for_binding(&record["secret"])
         ])
         .to_string(),
     )

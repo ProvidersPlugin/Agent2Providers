@@ -201,7 +201,11 @@ pub fn poll(_params: &Value) -> Result<Value> {
         }
         Ok(None) => {
             working["busyUntil"] = json!(0);
-            working["nextAt"] = json!(sdk::now() + working["pollMs"].as_i64().unwrap_or(3000));
+            working["nextAt"] = json!(if working["phase"] == "pending" {
+                sdk::now() + working["pollMs"].as_i64().unwrap_or(3000)
+            } else {
+                sdk::now()
+            });
             let next = working.clone();
             if !state::compare_exchange(Scope::Login, KEY, 1, current.revision, working, TTL)? {
                 return Ok(failed("ZCode 国际版登录已取消"));

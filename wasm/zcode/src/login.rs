@@ -160,7 +160,11 @@ pub fn poll(_params: &Value) -> Result<Value> {
         }
         Ok(None) => {
             working["busyUntil"] = json!(0);
-            working["nextAt"] = json!(sdk::now() + working["pollMs"].as_i64().unwrap_or(3000));
+            working["nextAt"] = json!(if working["phase"] == "pending" {
+                sdk::now() + working["pollMs"].as_i64().unwrap_or(3000)
+            } else {
+                sdk::now()
+            });
             let locale = working["locale"].as_str().unwrap_or("zh-CN").to_string();
             if !state::compare_exchange(Scope::Login, KEY, 1, current.revision, working, TTL)? {
                 return Ok(failed("ZCode 登录已取消"));

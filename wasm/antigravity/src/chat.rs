@@ -30,6 +30,16 @@ pub fn forward(mut params: Value) -> Result<()> {
         )
         .with_code("local_precondition"));
     }
+    if catalog_shape::is_orchestrator(&requested) {
+        return Err(Error::http(
+            400,
+            format!(
+                "Antigravity 官方 CLI 桥接模式不提供 Orchestrator 系列模型（{requested} 依赖内置文件和终端工具，桥接下无法生效）；请改用对应的基础模型 {}",
+                catalog_shape::orchestrator_planner(&requested)
+            ),
+        )
+        .with_code("invalid_prompt"));
+    }
 
     let effort = model_rules::read_client_level(&body);
     let record = account::current()?;

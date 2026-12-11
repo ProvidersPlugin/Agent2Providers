@@ -102,7 +102,7 @@ pub fn variant(params: &Value, context: &managed::Context) -> Result<&'static st
         fields.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "methodIndex" | "inputs" | "mode" | "locale" | "proxy"
+                "methodIndex" | "inputs" | "mode" | "locale" | "proxy" | "proxy_override"
             )
         })
     }) || payload["methodIndex"].as_u64() != Some(context.method_index)

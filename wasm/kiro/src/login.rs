@@ -125,7 +125,7 @@ fn inputs(params: &Value, context: &managed::Context) -> Result<Value> {
         fields.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "methodIndex" | "inputs" | "locale" | "mode" | "proxy"
+                "methodIndex" | "inputs" | "locale" | "mode" | "proxy" | "proxy_override"
             )
         })
     }) || payload["methodIndex"].as_u64() != Some(context.method_index)

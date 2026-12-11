@@ -70,6 +70,7 @@ pub fn generate(params: &Value) -> Result<Value> {
         Vec::new(),
         &json!({}),
         true,
+        None,
     )?;
     let mut decoder = Decoder::default();
     chat::consume(

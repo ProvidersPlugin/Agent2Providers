@@ -9,7 +9,7 @@
     "verification.account.v1", "verification.claim.v1",
     "images.v1", "resources.v1", "resources.fetch-public.v1"
   ],
-  "origins": ["https://xiaohuanxiong.com"],
+  "origins": ["https://www.xiaohuanxiong.com"],
   "helpers": ["desktop.credentials.raccoon.v1", "desktop.refresh.raccoon.v1"],
   "memory_mib": 128,
   "concurrency": 8

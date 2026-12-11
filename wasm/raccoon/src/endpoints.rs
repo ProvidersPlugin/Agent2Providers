@@ -1,5 +1,5 @@
 //! 生产来源来自当前原生1.1.5实现，不启用env、自定义域或隐式凭据旁路。
-pub const ORIGIN: &str = "https://xiaohuanxiong.com";
+pub const ORIGIN: &str = "https://www.xiaohuanxiong.com";
 pub const AUTH: &str = "/api/web/auth/v1";
 pub const IAM: &str = "/api/iam/v1";
 pub const LLM: &str = "/api/web/llm/v2";

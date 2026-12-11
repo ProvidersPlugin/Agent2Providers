@@ -292,6 +292,8 @@ fn preflight_locked(
         }
     }
 
+    super::iam::ensure_work_agreement(&current.credential.token)?;
+
     let path = if current.credential.org.is_empty() {
         "/api/web/office/v3/setting_info"
     } else {

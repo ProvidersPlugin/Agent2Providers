@@ -25,7 +25,7 @@ pub fn headers(token: &str, org: &str, mut extra: Value) -> Result<Value> {
     Ok(extra)
 }
 pub fn url(path: &str) -> Result<String> {
-    if !path.starts_with("/api/web/")
+    if !(path.starts_with("/api/web/") || path.starts_with("/api/iam/v1/"))
         || path.contains('#')
         || path.contains('\\')
         || path.chars().any(char::is_control)

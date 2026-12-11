@@ -21,6 +21,7 @@ mod prompt;
 mod quota;
 mod quota_windows;
 mod restriction;
+mod session;
 mod stream;
 mod util;
 

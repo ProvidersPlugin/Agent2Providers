@@ -1,0 +1,13 @@
+{
+  "id": "agent2api-wasm-trae-intl",
+  "name": "TRAE 国际版",
+  "description": "接入 TRAE 国际版（trae.ai，支持 SG / US 区域），提供流式对话与模型目录查询，支持浏览器 PKCE 授权或手动导入并自动续期，可查美元套餐用量。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "providers": [
+    { "id": "trae-intl", "label": "TRAE 国际版", "order": 27, "default_enabled": true }
+  ],
+  "entry": { "wasm32-unknown-unknown": "trae-intl.wasm" },
+  "icons": "assets",
+  "homepage": "https://github.com/ProvidersPlugin/Agent2Providers"
+}

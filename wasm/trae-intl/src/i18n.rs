@@ -1,0 +1,137 @@
+//! TRAE 国际版 5 语登录方式与引导文案。
+
+use agent2api_wasm_sdk::{json, Value};
+
+pub const WEB: &str = "在浏览器打开 TRAE 国际版（trae.ai）完成授权后，将跳转后的回调地址粘贴到下方即可完成登录。";
+
+fn texts(locale: &str) -> [&'static str; 9] {
+    match locale {
+        "en" => [
+            "Browser PKCE sign-in",
+            "Open the official TRAE Global (trae.ai) page in your browser to authorize, then paste the redirected callback URL below.",
+            "Paste credentials",
+            "Import credentials JSON",
+            "Enter an Access Token to add the account; include Refresh Token and device keys to enable automatic renewal.",
+            "Credentials JSON",
+            "TRAE app (Global)",
+            "Select or paste a TRAE Global credential file to import the account.",
+            "Region (optional, auto-detected)",
+        ],
+        "zh-Hant" => [
+            "瀏覽器 PKCE 登入",
+            "在瀏覽器開啟 TRAE 國際版（trae.ai）完成授權後，將跳轉後的回呼網址貼到下方即可完成登入。",
+            "貼上憑證",
+            "匯入憑證 JSON",
+            "填寫 Access Token 即可新增帳號；一併填寫 Refresh Token 與裝置金鑰時支援自動續期。",
+            "憑證 JSON",
+            "TRAE 應用（國際版）",
+            "選擇或貼上 TRAE 國際版憑證檔案即可匯入帳號。",
+            "區域（可選，預設自動識別）",
+        ],
+        "ja" => [
+            "ブラウザ PKCE ログイン",
+            "ブラウザで TRAE グローバル版（trae.ai）の認証を完了し、リダイレクト先のコールバック URL を下に貼り付けてください。",
+            "認証情報を貼り付け",
+            "認証 JSON を取り込む",
+            "Access Token を入力してアカウントを追加できます。Refresh Token とデバイス鍵を入力すると自動更新に対応します。",
+            "認証 JSON",
+            "TRAE アプリ（グローバル）",
+            "TRAE グローバル版の認証ファイルを選択または貼り付けて取り込めます。",
+            "リージョン（任意・自動判定）",
+        ],
+        "ko" => [
+            "브라우저 PKCE 로그인",
+            "브라우저에서 TRAE 글로벌(trae.ai) 인증을 완료한 뒤 리디렉션된 콜백 URL을 아래에 붙여넣으세요.",
+            "인증 정보 붙여넣기",
+            "인증 JSON 가져오기",
+            "Access Token을 입력해 계정을 추가할 수 있으며, Refresh Token과 기기 키를 함께 입력하면 자동 갱신을 지원합니다.",
+            "인증 JSON",
+            "TRAE 앱(글로벌)",
+            "TRAE 글로벌 인증 파일을 선택하거나 붙여넣어 계정을 가져올 수 있습니다.",
+            "리전(선택 사항, 자동 감지)",
+        ],
+        "pt-BR" => [
+            "Login PKCE no navegador",
+            "Abra a página oficial do TRAE Global (trae.ai) no navegador para autorizar e cole abaixo a URL de callback redirecionada.",
+            "Colar credenciais",
+            "Importar credenciais JSON",
+            "Informe o Access Token para adicionar a conta; inclua o Refresh Token e as chaves do dispositivo para ativar a renovação automática.",
+            "Credenciais JSON",
+            "Aplicativo TRAE (Global)",
+            "Selecione ou cole um arquivo de credenciais do TRAE Global para importar a conta.",
+            "Região (opcional, detecção automática)",
+        ],
+        _ => [
+            "浏览器 PKCE 登录",
+            WEB,
+            "粘贴凭据",
+            "导入凭据 JSON",
+            "填写 Access Token 即可添加账号；一并填写 Refresh Token 与设备密钥时支持自动续期。",
+            "凭据 JSON",
+            "TRAE 应用（国际版）",
+            "选择或粘贴 TRAE 国际版凭据文件即可导入账号；包含完整登录信息时支持自动续期。",
+            "区域（可选，默认自动识别）",
+        ],
+    }
+}
+
+pub fn web(locale: &str) -> &'static str {
+    texts(locale)[1]
+}
+
+pub fn methods(locale: &str) -> Value {
+    let t = texts(locale);
+    let variants = json!([
+        { "value": "intl", "label": "TRAE IDE (Global)" },
+        { "value": "solo-intl", "label": "TRAE SOLO (Global)" }
+    ]);
+    let regions = json!([
+        { "value": "", "label": "Auto (SG / US)" },
+        { "value": "SG", "label": "SG (Singapore)" },
+        { "value": "US", "label": "US (Virginia)" }
+    ]);
+    json!({
+        "methods": [
+            {
+                "methodIndex": 0,
+                "type": "oauth",
+                "label": t[0],
+                "instructions": t[1],
+                "prompts": [
+                    { "key": "variant", "type": "select", "label": t[6], "default": "intl", "options": variants }
+                ],
+                "browserMode": "external",
+                "manualCallback": true,
+                "callbackInput": "url",
+                "validatesCallback": true
+            },
+            {
+                "methodIndex": 1,
+                "type": "api",
+                "label": t[2],
+                "instructions": t[4],
+                "prompts": [
+                    { "key": "accessToken", "type": "text", "label": "accessToken", "secret": true, "optional": true },
+                    { "key": "refreshToken", "type": "text", "label": "refreshToken", "secret": true, "optional": true },
+                    { "key": "uid", "type": "text", "label": "uid", "optional": true },
+                    { "key": "region", "type": "select", "label": t[8], "default": "", "options": regions },
+                    { "key": "deviceId", "type": "text", "label": "deviceId", "secret": true, "optional": true },
+                    { "key": "machineId", "type": "text", "label": "machineId", "secret": true, "optional": true },
+                    { "key": "authClientId", "type": "text", "label": "authClientId", "optional": true },
+                    { "key": "variant", "type": "select", "label": t[6], "default": "intl", "options": variants },
+                    { "key": "devicePublicKey", "type": "text", "label": "Device public key (PEM)", "secret": true, "optional": true },
+                    { "key": "devicePrivateKey", "type": "text", "label": "Device private key (PEM)", "secret": true, "optional": true }
+                ]
+            },
+            {
+                "methodIndex": 2,
+                "type": "api",
+                "label": t[3],
+                "instructions": t[7],
+                "prompts": [
+                    { "key": "credentialJson", "type": "text", "label": t[5], "secret": true }
+                ]
+            }
+        ]
+    })
+}

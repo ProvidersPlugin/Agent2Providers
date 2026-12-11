@@ -11,6 +11,7 @@ use crate::util;
 
 const SCHEMA: u32 = 1;
 const PREFIX: &str = "chat.v1.";
+const TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
 pub struct Stored {
     pub conversation_id: String,
@@ -86,10 +87,11 @@ pub fn save(key: &str, stored: &Stored) -> Result<()> {
         SCHEMA,
         snapshot.revision,
         value.clone(),
-        0,
+        TTL_MS,
     )? {
         return Ok(());
     }
     let snapshot = state::get(Scope::Account, key, SCHEMA)?;
-    state::compare_exchange(Scope::Account, key, SCHEMA, snapshot.revision, value, 0).map(|_| ())
+    state::compare_exchange(Scope::Account, key, SCHEMA, snapshot.revision, value, TTL_MS)
+        .map(|_| ())
 }

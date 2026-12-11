@@ -278,9 +278,6 @@ impl Decoder {
                 continue;
             };
             let key = format!("{}:{id}", if reasoning { "reasoning" } else { "text" });
-            if append && source == "chunk" && self.compact_channel.contains(&key) {
-                continue;
-            }
             if append
                 && source == "notify"
                 && (self.chunk_channel.contains(&key) || self.compact_channel.contains(&key))
@@ -313,9 +310,7 @@ impl Decoder {
                 .ok_or_else(|| errors::protocol("豆包工作紧凑文本增量缺少已确认的所属内容块"))?,
         };
         let key = format!("{}:{id}", if reasoning { "reasoning" } else { "text" });
-        if self.chunk_channel.contains(&key) {
-            return Ok(Vec::new());
-        }
+        // STREAM_CHUNK 与 CHUNK_DELTA 在同一内容块内首尾相接、互不重复，不再互斥丢弃。
         self.compact_channel.insert(key.clone());
         Ok(self.text(key, text, true, reasoning)?.into_iter().collect())
     }
@@ -347,7 +342,7 @@ impl Decoder {
     }
 
     pub fn begin_stream(&mut self) {
-        // 后续异步任务有独立内容块编号空间，正文/图片历史仍保留。
+        // 后续异步任务有独立内容块编号空间，正文/图片历史与首段会话标识仍保留。
         self.blocks.clear();
         self.parent_ids.clear();
         self.block_types.clear();
@@ -355,9 +350,6 @@ impl Decoder {
         self.chunk_channel.clear();
         self.compact_channel.clear();
         self.active_block = None;
-        self.conversation_id = None;
-        self.section_id = None;
-        self.user_index = None;
     }
 
     pub fn frame(&mut self, event: &str, raw: &str) -> Result<(Vec<Delta>, bool)> {
@@ -384,16 +376,22 @@ impl Decoder {
         self.observe_restriction(&value);
         if event == "SSE_ACK" {
             if let Some(meta) = value.get("ack_client_meta") {
-                self.conversation_id = meta["conversation_id"]
+                if let Some(id) = meta["conversation_id"]
                     .as_str()
                     .filter(|id| !id.is_empty() && id.len() <= 64)
-                    .map(str::to_string);
-                self.section_id = meta["section_id"]
+                {
+                    self.conversation_id = Some(id.to_string());
+                }
+                if let Some(id) = meta["section_id"]
                     .as_str()
                     .filter(|id| !id.is_empty() && id.len() <= 64)
-                    .map(str::to_string);
+                {
+                    self.section_id = Some(id.to_string());
+                }
             }
-            self.user_index = value["query_list"][0]["message_index"].as_u64();
+            if let Some(index) = value["query_list"][0]["message_index"].as_u64() {
+                self.user_index = Some(index);
+            }
         }
         let done = event == "SSE_REPLY_END" && util::integer(&value["end_type"]) == Some(3);
         let deltas = match event {

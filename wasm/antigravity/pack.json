@@ -2,7 +2,7 @@
   "id": "agent2api-wasm-antigravity",
   "name": "Antigravity",
   "description": "通过官方 Antigravity CLI (agy) 的 ACP 协议接入对话、思考、图片输入与工具调用，兼容旧凭证，支持官方登录、按账号查模型与配额。",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "protocol": 1,
   "providers": [
     {

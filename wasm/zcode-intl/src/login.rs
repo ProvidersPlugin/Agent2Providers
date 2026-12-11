@@ -13,6 +13,25 @@ use agent2api_wasm_sdk::{
 const KEY: &str = "cli-login";
 const TTL: i64 = 300_000;
 
+fn epoch_ms(value: &Value) -> Option<i64> {
+    network::integer(value)
+        .filter(|raw| *raw > 0)
+        .map(|raw| if raw > 100_000_000_000 { raw } else { raw.saturating_mul(1000) })
+}
+
+fn compute_expires_ms(data: &Value, now: i64) -> i64 {
+    let Some(expires_ms) = epoch_ms(&data["expires_at"]) else {
+        return now + TTL;
+    };
+    if let Some(server_ms) = epoch_ms(&data["server_time"]) {
+        if expires_ms > server_ms {
+            let ttl_ms = (expires_ms - server_ms).clamp(60_000, TTL);
+            return now.saturating_add(ttl_ms);
+        }
+    }
+    expires_ms.min(now + TTL)
+}
+
 pub fn start(params: &Value) -> Result<Value> {
     if !matches!(
         params["method"].as_str().unwrap_or(""),
@@ -31,7 +50,12 @@ pub fn start(params: &Value) -> Result<Value> {
     let poll_token = network::random_hex(32)?;
     let generation = network::uuid()?;
     let now = sdk::now();
-    let locale = super::i18n::locale(params["payload"]["locale"].as_str().unwrap_or("zh-CN"));
+    let locale = super::i18n::locale(
+        params["payload"]["locale"]
+            .as_str()
+            .or_else(|| params["options"]["locale"].as_str())
+            .unwrap_or("zh-CN"),
+    );
     let mut working = json!({ "pollToken": poll_token, "expiresAt": now + TTL, "locale": locale,
         "deviceMid": network::uuid()?, "phase": "initializing", "pollMs": 3000, "nextAt": now, "generation": generation });
     let before = state::get(Scope::Login, KEY, 1)?;
@@ -79,17 +103,7 @@ pub fn start(params: &Value) -> Result<Value> {
         url.query_pairs_mut()
             .extend_pairs(pairs)
             .append_pair("redirect_uri", &target);
-        let expires = network::integer(&data["expires_at"])
-            .filter(|value| *value > 0)
-            .map(|value| {
-                if value > 100_000_000_000 {
-                    value
-                } else {
-                    value.saturating_mul(1000)
-                }
-            })
-            .unwrap_or(now + TTL)
-            .min(now + TTL);
+        let expires = compute_expires_ms(&data, now);
         let interval = network::integer(&data["poll_interval_sec"])
             .unwrap_or(3)
             .clamp(1, 60)
@@ -101,7 +115,7 @@ pub fn start(params: &Value) -> Result<Value> {
         Ok(
             json!({ "flow": flow, "url": url.to_string(), "poll_interval_ms": interval,
             "instructions": super::i18n::text(locale, "authorize"),
-            "external_browser": false, "allowed_hosts": ["zcode.z.ai", "chat.z.ai", "api.z.ai"],
+            "external_browser": false, "allowed_hosts": [],
             "login_ui": { "browserMode": "choice", "manualCallback": false, "callbackInput": "url", "cookieCapture": null, "captureCallback": false } }),
         )
     })();
@@ -188,11 +202,26 @@ pub fn poll(_params: &Value) -> Result<Value> {
     }
     match result {
         Ok(Some(secret)) => {
-            if sdk::now() >= current.value["expiresAt"].as_i64().unwrap_or(0) {
+            if current.value["phase"] == "pending"
+                && sdk::now() >= current.value["expiresAt"].as_i64().unwrap_or(0)
+            {
                 state::compare_exchange(Scope::Login, KEY, 1, current.revision, Value::Null, 1000)?;
                 return Ok(failed(&super::i18n::text(locale, "expired")));
             }
-            let account = account::normalized(secret)?;
+            let account = match account::normalized(secret) {
+                Ok(account) => account,
+                Err(error) => {
+                    let _ = state::compare_exchange(
+                        Scope::Login,
+                        KEY,
+                        1,
+                        current.revision,
+                        Value::Null,
+                        1000,
+                    );
+                    return Err(error);
+                }
+            };
             if !state::compare_exchange(Scope::Login, KEY, 1, current.revision, Value::Null, 1000)?
             {
                 return Ok(failed("ZCode 国际版登录已取消，未保存凭据"));
@@ -278,6 +307,11 @@ fn step(state: &mut Value) -> Result<Option<Value>> {
         state["email"] = data["user"]["email"].clone();
         state["phase"] = json!("business-login");
         state["pollToken"] = Value::Null;
+        // 授权已通过上游确认，给后续换取编码密钥阶段预留充足窗口，避免卡在临界到期误判过期。
+        let extended = sdk::now().saturating_add(90_000);
+        if extended > state["expiresAt"].as_i64().unwrap_or(0) {
+            state["expiresAt"] = json!(extended);
+        }
         return Ok(None);
     }
     login_key::advance(state)
@@ -316,4 +350,25 @@ pub fn methods(locale: &str) -> Value {
             { "key": "credentialJson", "type": "text", "label": labels[4], "secret": true }
         ] }
     ] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_expires_ms_compensates_clock_skew_when_server_time_present() {
+        let now = 1_800_000_000_000_i64;
+        let data = json!({
+            "expires_at": 1_700_000_300_i64,
+            "server_time": 1_700_000_000_i64
+        });
+        assert_eq!(compute_expires_ms(&data, now), now + 300_000);
+    }
+
+    #[test]
+    fn methods_declare_unrestricted_oauth_window() {
+        let m = methods("zh-CN");
+        assert_eq!(m["methods"][0]["type"], "oauth");
+    }
 }

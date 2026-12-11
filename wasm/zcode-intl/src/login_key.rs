@@ -1,5 +1,5 @@
-//! 国际版 OAuth → z/login → 默认项目 zcode-api-key → 优先 copy secret，被上游 403 拒绝时
-//! 按 ZCode 4.0 协议调用 access_tokens 换取短期项目访问令牌（PAT）并保存位置供自动续换。
+//! 国际版 OAuth → z/login → 默认项目 zcode-api-key → 优先按 ZCode 4.0 协议调用 access_tokens
+//! 换取短期项目访问令牌（PAT）并保存位置供自动续换；若端点不可用或未开启再回退旧 copy secret。
 //! 一次轮询只执行一个阶段，OAuth/biz 令牌仅存于调用方的 flow 隔离状态。
 use super::{
     account, config,
@@ -37,6 +37,24 @@ fn valid_id(id: &str) -> bool {
         && !id.chars().any(char::is_control)
 }
 
+fn contains_sensitive_segment(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "/api/biz/",
+        "/v1/organization/",
+        "/organization/",
+        "/projects/",
+        "/api_keys",
+        "/access_tokens",
+        "org-",
+        "org_",
+        "proj-",
+        "proj_",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
 fn sanitized_message(value: &Value) -> Option<String> {
     let raw = [
         value.get("msg"),
@@ -49,18 +67,73 @@ fn sanitized_message(value: &Value) -> Option<String> {
     .find_map(Value::as_str)
     .map(str::trim)
     .filter(|text| !text.is_empty())?;
-    let cleaned = raw
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(160)
-        .collect::<String>();
-    let cleaned = cleaned.trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_string())
+    let cleaned = raw.chars().filter(|ch| !ch.is_control()).collect::<String>();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = if contains_sensitive_segment(trimmed) {
+        let mut kept = Vec::new();
+        for token in trimmed.split_whitespace() {
+            if contains_sensitive_segment(token) {
+                if let Some(pos) = token.find('/') {
+                    let prefix = token[..pos].trim_end_matches(|ch| matches!(ch, '：' | ':'));
+                    if !prefix.is_empty()
+                        && !prefix.eq_ignore_ascii_case("http")
+                        && !prefix.eq_ignore_ascii_case("https")
+                        && !contains_sensitive_segment(prefix)
+                    {
+                        kept.push(prefix.to_string());
+                    }
+                }
+                continue;
+            }
+            kept.push(token.to_string());
+        }
+        let joined = kept.join(" ");
+        if joined.trim().is_empty() {
+            "上游接口不可用或路径受限".to_string()
+        } else {
+            joined
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let clipped = redacted.chars().take(160).collect::<String>();
+    let clipped = clipped.trim();
+    (!clipped.is_empty()).then(|| clipped.to_string())
 }
 
 fn is_copy_refused(error: &Error) -> bool {
     error.code.as_deref() != Some("forbidden")
         && (error.status == Some(403) || error.upstream_code == Some(403))
+}
+
+fn is_endpoint_unavailable(error: &Error) -> bool {
+    if error.code.as_deref() == Some("forbidden") {
+        return false;
+    }
+    if matches!(error.status, Some(404 | 405 | 501))
+        || matches!(error.upstream_code, Some(404 | 405 | 501))
+    {
+        return true;
+    }
+    let lower = error.message.to_ascii_lowercase();
+    [
+        "接口不存在",
+        "路由不存在",
+        "方法不支持",
+        "not found",
+        "no route",
+        "route not found",
+        "does not exist",
+        "unknown api",
+        "unknown endpoint",
+        "not implemented",
+        "method not allowed",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
 }
 
 fn request(
@@ -92,7 +165,7 @@ fn request(
     let detail = sanitized_message(&reply.value);
     if !(200..300).contains(&reply.status) {
         let mut error = Error::http(
-            if matches!(reply.status, 401 | 403 | 404) {
+            if matches!(reply.status, 401 | 403 | 404 | 405 | 501) {
                 reply.status
             } else {
                 502
@@ -130,6 +203,8 @@ fn request(
             Some(401) => 401,
             Some(403) => 403,
             Some(404) => 404,
+            Some(405) => 405,
+            Some(501) => 501,
             _ => 502,
         };
         let mut error = Error::http(
@@ -285,6 +360,29 @@ pub fn mint_project_token(
     Ok((token, expires_at_ms))
 }
 
+fn legacy_copy_secret(
+    org_id: &str,
+    project_id: &str,
+    api_key_id: &str,
+    biz_token: &str,
+) -> Result<String> {
+    let authorization = format!("Bearer {biz_token}");
+    let copy_path = format!(
+        "{}/copy/{}",
+        keys_path_parts(org_id, project_id),
+        network::query(api_key_id)
+    );
+    let data = request("读取密钥明文", "GET", &copy_path, Some(&authorization), None)?;
+    let secret = text(&data, &["secretKey", "secret_key"]);
+    if secret.is_empty() {
+        return Err(Error::http(502, "ZCode 国际版未返回编码密钥明文"));
+    }
+    credential(&secret)?;
+    let access = format!("{api_key_id}.{secret}");
+    credential(&access)?;
+    Ok(access)
+}
+
 fn exchange_secret_or_pat(
     org_id: &str,
     project_id: &str,
@@ -295,48 +393,37 @@ fn exchange_secret_or_pat(
     if !valid_id(api_key_id) {
         return Err(Error::http(502, "ZCode 国际版密钥标识无效"));
     }
-    let authorization = format!("Bearer {biz_token}");
-    let copy_path = format!(
-        "{}/copy/{}",
-        keys_path_parts(org_id, project_id),
-        network::query(api_key_id)
-    );
-    match request("读取密钥明文", "GET", &copy_path, Some(&authorization), None) {
-        Ok(data) => {
-            let secret = text(&data, &["secretKey", "secret_key"]);
-            if !secret.is_empty() {
-                credential(&secret)?;
-                let access = format!("{api_key_id}.{secret}");
-                credential(&access)?;
-                return Ok((access, None));
+    // ZCode 4.0 起优先使用短期项目访问令牌（/access_tokens），避免先请求已下线的 copy 接口。
+    match mint_project_token(org_id, project_id, api_key_id, biz_token) {
+        Ok((token, expires_at_ms)) => {
+            credential(&token)?;
+            Ok((
+                token,
+                Some(PatLocation {
+                    org_id: org_id.to_string(),
+                    project_id: project_id.to_string(),
+                    api_key_id: api_key_id.to_string(),
+                    expires_at_ms,
+                }),
+            ))
+        }
+        Err(pat_err)
+            if is_endpoint_unavailable(&pat_err)
+                || pat_err.code.as_deref() == Some("zcode_pat_disabled") =>
+        {
+            match legacy_copy_secret(org_id, project_id, api_key_id, biz_token) {
+                Ok(access) => Ok((access, None)),
+                Err(copy_err) if copy_err.code.as_deref() == Some("forbidden") => Err(copy_err),
+                Err(_) if pat_err.code.as_deref() == Some("zcode_pat_disabled") => Err(pat_err),
+                Err(copy_err)
+                    if is_copy_refused(&copy_err) || is_endpoint_unavailable(&copy_err) =>
+                {
+                    Err(pat_err)
+                }
+                Err(copy_err) => Err(copy_err),
             }
-            // 上游不再下发 secretKey 时，按 ZCode 4.0 回退到短期项目访问令牌。
-            let (token, expires_at_ms) =
-                mint_project_token(org_id, project_id, api_key_id, biz_token)?;
-            Ok((
-                token,
-                Some(PatLocation {
-                    org_id: org_id.to_string(),
-                    project_id: project_id.to_string(),
-                    api_key_id: api_key_id.to_string(),
-                    expires_at_ms,
-                }),
-            ))
         }
-        Err(error) if is_copy_refused(&error) => {
-            let (token, expires_at_ms) =
-                mint_project_token(org_id, project_id, api_key_id, biz_token)?;
-            Ok((
-                token,
-                Some(PatLocation {
-                    org_id: org_id.to_string(),
-                    project_id: project_id.to_string(),
-                    api_key_id: api_key_id.to_string(),
-                    expires_at_ms,
-                }),
-            ))
-        }
-        Err(error) => Err(error),
+        Err(pat_err) => Err(pat_err),
     }
 }
 
@@ -587,5 +674,25 @@ mod tests {
             "expiresIn": 3600
         });
         assert_eq!(parse_pat_expiry_ms(&data, asked), Some(1_700_003_500_000));
+    }
+
+    #[test]
+    fn redacts_org_project_key_paths_and_detects_missing_endpoint() {
+        let payload = json!({
+            "code": 1000,
+            "success": false,
+            "msg": "接口不存在：/v1/organization/org-secret123/projects/proj_secret456/api_keys/copy/key_secret789"
+        });
+        let detail = sanitized_message(&payload).expect("should keep semantic prefix");
+        assert_eq!(detail, "接口不存在");
+        assert!(!detail.contains("org-secret123"));
+        assert!(!detail.contains("proj_secret456"));
+        assert!(!detail.contains("key_secret789"));
+
+        let err = Error::http(502, format!("ZCode 国际版编码密钥换取被拒（读取密钥明文：{detail}）"));
+        assert!(is_endpoint_unavailable(&err));
+
+        let host_err = Error::coded("接口不存在：forbidden", "forbidden");
+        assert!(!is_endpoint_unavailable(&host_err));
     }
 }

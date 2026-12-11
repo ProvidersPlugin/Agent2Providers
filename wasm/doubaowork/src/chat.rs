@@ -7,7 +7,7 @@ use crate::{
     catalog,
     credentials::Credentials,
     endpoints::{self, ReadEndpoint},
-    errors, network, prompt,
+    errors, network, prompt, session,
     stream::{Decoder, Delta, Parser},
 };
 
@@ -51,39 +51,120 @@ pub fn forward(params: &Value) -> Result<Value> {
 fn run(params: &Value, output: &mut Output) -> Result<Value> {
     let current = account::current()?;
     current.verify()?;
-    let prepared = prompt::prepare(&params["body"])?;
+    let prompt::Prepared {
+        text,
+        instruction,
+        history,
+        images,
+        bridge,
+    } = prompt::prepare(&params["body"])?;
+    let Value::Array(history) = history else {
+        return Err(errors::protocol("豆包工作对话历史格式无效"));
+    };
     let target = catalog::target(params)?;
     let credentials = current
         .credentials
         .with_runtime_device(target.device_id.as_deref());
     credentials.chat_context()?;
     let mut attachments = Vec::new();
-    for image in prepared.images {
+    for image in images {
         attachments.push(sdk::host(
             "doubao.image.upload",
             json!({"resource":image.id}),
         )?);
         image.remove()?;
     }
+    let state_key = session::key(
+        &current.id,
+        &target.model.id,
+        history.first().unwrap_or(&Value::Null),
+    );
+    let mut continuation = None;
+    if let Some(stored) = session::load(&state_key) {
+        if stored.count <= history.len()
+            && stored.digest == session::digest(&history[..stored.count])
+        {
+            let fresh = history[stored.count..]
+                .iter()
+                .filter(|message| message["role"].as_str() != Some("assistant"))
+                .cloned()
+                .collect::<Vec<_>>();
+            if fresh.len() == 1 && fresh[0]["role"].as_str() == Some("user") {
+                continuation = Some((stored, Value::Array(fresh)));
+            }
+        }
+    }
+    let resumed_text = continuation.as_ref().map(|(_, fresh)| {
+        let content = &fresh[0]["content"];
+        let body = if content.is_string() {
+            content.as_str().unwrap_or("").to_string()
+        } else {
+            fresh.to_string()
+        };
+        format!("{instruction}{body}")
+    });
+    let continue_meta = continuation
+        .as_ref()
+        .map(|(stored, _)| prompt::Continue {
+            conversation_id: stored.conversation_id.as_str(),
+            section_id: stored.section_id.as_str(),
+            last_message_index: stored.latest_index,
+        });
+    let retry_attachments = attachments.clone();
     let body = prompt::payload(
         &target.bot,
         &target.model,
-        &prepared.text,
+        resumed_text.as_deref().unwrap_or(&text),
         attachments,
         &params["body"],
         false,
+        continue_meta.as_ref(),
     )?;
     let mut decoder = Decoder::default();
-    consume(
+    let mut result = consume(
         &current,
         &credentials,
         ReadEndpoint::Chat,
         &body,
         &mut decoder,
         Some(&mut *output),
-        !prepared.bridge.active(),
-    )?;
+        !bridge.active(),
+    );
+    if result.is_err() && continue_meta.is_some() && !output.started {
+        let body = prompt::payload(
+            &target.bot,
+            &target.model,
+            &text,
+            retry_attachments,
+            &params["body"],
+            false,
+            None,
+        )?;
+        decoder = Decoder::default();
+        result = consume(
+            &current,
+            &credentials,
+            ReadEndpoint::Chat,
+            &body,
+            &mut decoder,
+            Some(&mut *output),
+            !bridge.active(),
+        );
+    }
+    result?;
     current.unchanged()?;
+    if let (Some(conversation_id), Some(user_index)) =
+        (decoder.conversation_id.clone(), decoder.user_index)
+    {
+        let stored = session::Stored {
+            conversation_id,
+            section_id: decoder.section_id.clone().unwrap_or_default(),
+            latest_index: user_index.saturating_add(1),
+            count: history.len(),
+            digest: session::digest(&history),
+        };
+        let _ = session::save(&state_key, &stored);
+    }
     let mut consumed = BTreeSet::new();
     loop {
         let receipt = sdk::host("doubao.turn.receipt", json!({}))?;
@@ -115,7 +196,7 @@ fn run(params: &Value, output: &mut Output) -> Result<Value> {
             &json!({"task_id":id,"seq_start":0,"append_scene":task["append_scene"],"ext":{}}),
             &mut decoder,
             Some(&mut *output),
-            !prepared.bridge.active(),
+            !bridge.active(),
         )?;
     }
     if let Some(error) = decoder.restriction().cloned() {
@@ -126,8 +207,8 @@ fn run(params: &Value, output: &mut Output) -> Result<Value> {
         return Err(errors::protocol("豆包工作未返回回答或图片"));
     }
     let images = decoder.image_markdown();
-    if prepared.bridge.active() {
-        let mut message = prepared.bridge.message(&decoder.text)?;
+    if bridge.active() {
+        let mut message = bridge.message(&decoder.text)?;
         if message["tool_calls"].is_null() && !images.is_empty() {
             message["content"] = json!(format!(
                 "{}{images}",

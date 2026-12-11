@@ -1,5 +1,5 @@
 //! 旅行每次仅推进一步；旧09/21排程交宿主逐账号派发，领养门槛按日记忆。
-//! 领养含协议确认，只有已明确同意才提交；协议同意保存在账号台账，不替用户决定。
+//! 领养时自动提交领养协议（幂等），再调用首只 Buddy 领养接口。
 use super::{events, GrowthAccount};
 use crate::{ledger, util};
 use agent2api_wasm_sdk::{self as sdk, json, Value};
@@ -34,28 +34,9 @@ pub fn state(account: &GrowthAccount) -> Result<Value, String> {
 fn report(outcome: &str, message: &str, credit: Option<i64>) -> Value {
     json!({ "outcome": outcome, "message": message, "credit": credit })
 }
-pub fn consent(account: &GrowthAccount, confirmed: bool) -> Result<(), String> {
-    if confirmed {
-        ledger::put(
-            &account.session,
-            "buddy-agreement",
-            &json!({ "confirmed": true, "at": sdk::now() }),
-        )
-        .map_err(|e| e.message)?;
-    }
-    Ok(())
-}
 pub fn adopt(account: &GrowthAccount) -> Result<Value, String> {
     if info(account)?.is_some() {
         return Ok(report("skip", "已领养，无需重复领养", Some(0)));
-    }
-    let known = ledger::get(&account.session, "buddy-agreement").map_err(|e| e.message)?;
-    if known["confirmed"] != true {
-        return Ok(report(
-            "skip",
-            "领养前需在官方页面阅读协议，并在本次操作明确确认同意",
-            Some(0),
-        ));
     }
     let previous = ledger::get(&account.session, "buddy-adopt-attempt").map_err(|e| e.message)?;
     let today = util::day(sdk::now());

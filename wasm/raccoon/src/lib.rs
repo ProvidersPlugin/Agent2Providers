@@ -42,7 +42,7 @@ fn metadata() -> Value {
             "anonymous_default_session": false, "system_proxy_when_unset": false, "refresh_uses_account": true,
             "supports_default_model": false, "env_credentials": false },
         "login_methods": [
-            { "kind": "browser", "button": "网页登录", "hint": "桌面应用内完成官方登录后自动接回；网页和手机请使用凭据导入" },
+            { "kind": "browser", "button": "网页登录", "hint": "桌面应用或本机网页面板自动接回；远程网页和手机端授权后复制回调地址粘贴即可" },
             { "kind": "token", "label": "登录态JSON", "placeholder": "粘贴auth.json或Access Token", "extra_fields": [] },
             { "kind": "desktop", "button": "导入本机登录态", "hint": "读取所连接网关电脑的官方登录文件；本机续期与安全写回需另行授权，IAM 凭据仍须重新登录" }
         ],

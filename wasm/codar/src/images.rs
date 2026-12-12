@@ -120,9 +120,6 @@ fn payload(body: &Value) -> Result<Value> {
         !value.is_null()
             && (value.as_u64().is_none_or(|value| value > 100) || body["output_format"] != "jpeg")
     }) || body
-        .get("quality")
-        .is_some_and(|value| !value.is_null() && value != "auto")
-        || body
             .get("user")
             .is_some_and(|value| !value.is_null() && !value.is_string())
         || body

@@ -31,6 +31,7 @@ struct Stage<'a> {
     status: &'a str,
     http: Option<u16>,
     code: Option<i64>,
+    message: &'a str,
 }
 
 struct State<'a> {
@@ -184,10 +185,18 @@ impl Task {
                             .with_code("monkeycode_task_needs_interaction"),
                         ))
                     }
-                    Some("failed") if value["interaction"].is_null() => Ok(Item::Failed(
-                        Error::http(502, "任务观察失败或未确认正常结束，本轮未完成；不自动重放")
-                            .with_code("monkeycode_task_observation_failed"),
-                    )),
+                    Some("failed") if value["interaction"].is_null() => {
+                        let detail = value["message"].as_str().unwrap_or("").trim();
+                        let message = if detail.is_empty() {
+                            "任务观察失败或未确认正常结束，本轮未完成；不自动重放".to_string()
+                        } else {
+                            format!("MonkeyCode 任务未完成：{detail}")
+                        };
+                        Ok(Item::Failed(
+                            Error::http(502, message)
+                                .with_code("monkeycode_task_observation_failed"),
+                        ))
+                    }
                     _ => Err(protocol()),
                 }
             }
@@ -230,13 +239,25 @@ impl Task {
 
 fn call(method: &str, params: Value) -> Result<Value> {
     sdk::host(method, params).map_err(|error| {
-        // 不回显宿主异常原文/URL/账号材料，也不把权限/取消错误改成可重试请求。
+        // 保留宿主返回的安全可读诊断，不回显含控制字符、URL 或异常过长的原文，也不改成可重试请求。
+        let detail = error.message.trim();
+        let safe_detail = !detail.is_empty()
+            && detail.len() <= 1024
+            && !detail.chars().any(char::is_control)
+            && !detail.contains("http://")
+            && !detail.contains("https://")
+            && !detail.contains("monkeycode_ai_session");
+        let message = if safe_detail {
+            detail.to_string()
+        } else {
+            "受控任务服务未完成或未获本次授权；没有普通网络回落、换号或重试".to_string()
+        };
         let mut safe = Error::http(
             error
                 .status
                 .filter(|status| (400..600).contains(status))
                 .unwrap_or(503),
-            "受控任务服务未完成或未获本次授权；没有普通网络回落、换号或重试",
+            message,
         )
         .with_code(
             error
@@ -359,7 +380,7 @@ fn stage(value: &Value, stop: bool) -> Result<Stage<'_>> {
                 .ok_or_else(protocol)?,
         ),
     };
-    safe_message(&value["message"])?;
+    let message = safe_message(&value["message"])?;
     match status {
         "not_sent" if !stop && http.is_none() && code.is_none() => {}
         "pending" if http.is_none() && code.is_none() => {}
@@ -377,38 +398,86 @@ fn stage(value: &Value, stop: bool) -> Result<Stage<'_>> {
         "unknown" => {}
         _ => return Err(protocol()),
     }
-    Ok(Stage { status, http, code })
+    Ok(Stage {
+        status,
+        http,
+        code,
+        message,
+    })
+}
+
+fn format_stage_detail(prefix: &str, stage: &Stage<'_>) -> String {
+    let mut meta = Vec::new();
+    if let Some(http) = stage.http {
+        meta.push(format!("HTTP {http}"));
+    }
+    if let Some(code) = stage.code {
+        meta.push(format!("业务码 {code}"));
+    }
+    let detail = stage.message.trim();
+    let tag = if meta.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", meta.join("，"))
+    };
+    if detail.is_empty() {
+        format!("{prefix}{tag}")
+    } else if detail.contains(prefix)
+        || stage
+            .code
+            .is_some_and(|code| detail.contains(&code.to_string()))
+    {
+        detail.to_string()
+    } else {
+        format!("{prefix}{tag}：{detail}")
+    }
 }
 
 fn creation_error(state: &State<'_>) -> Error {
-    let (status, code, message) = match (state.status, state.creation.code) {
-        ("rejected", Some(10811)) => (
+    let stage = &state.creation;
+    let (status, code, message) = match (state.status, stage.http, stage.code) {
+        ("rejected", _, Some(10811)) => (
             409,
             "monkeycode_task_busy",
-            "上游明确报告任务名额占用（10811）；未猜额度、枚举或停止其他任务",
+            format_stage_detail("MonkeyCode 任务名额已占用", stage),
         ),
-        ("not_sent", _) => (
+        ("rejected", Some(401), _) | ("rejected", _, Some(401 | 40100)) => (
+            401,
+            "monkeycode_session_expired",
+            format_stage_detail("MonkeyCode 登录态无效或已过期，请重新登录", stage),
+        ),
+        ("rejected", Some(403), _)
+        | ("rejected", _, Some(403 | 10001 | 10202 | 40002 | 40003 | 40004)) => (
+            403,
+            "monkeycode_forbidden",
+            format_stage_detail("MonkeyCode 当前账号无权创建任务", stage),
+        ),
+        ("rejected", Some(429), _) | ("rejected", _, Some(429)) => (
+            429,
+            "monkeycode_rate_limited",
+            format_stage_detail("MonkeyCode 请求过于频繁，请稍后重试", stage),
+        ),
+        ("not_sent", _, _) => (
             503,
             "monkeycode_task_not_sent",
-            "本次任务确定未提交或未获授权；本调用不再创建",
+            format_stage_detail("本次任务未提交", stage),
         ),
-        ("rejected", _) => (
-            state
-                .creation
+        ("rejected", _, _) => (
+            stage
                 .http
                 .filter(|status| (400..600).contains(status))
                 .unwrap_or(502),
             "monkeycode_task_rejected",
-            "上游明确拒绝本次任务成功判定；不重新创建",
+            format_stage_detail("MonkeyCode 上游拒绝创建任务", stage),
         ),
         _ => (
             502,
             "monkeycode_task_unknown",
-            "本次任务创建结果未知；没有真实可用收据，禁止重放",
+            format_stage_detail("MonkeyCode 任务创建结果未知，禁止自动重放", stage),
         ),
     };
     let mut error = Error::http(status, message).with_code(code);
-    error.upstream_code = state.creation.code;
+    error.upstream_code = stage.code;
     error
 }
 
@@ -430,13 +499,13 @@ fn shape(value: &Value, fields: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn safe_message(value: &Value) -> Result<()> {
-    if !value.as_str().is_some_and(|text| {
-        !text.is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control)
-    }) {
-        return Err(protocol());
-    }
-    Ok(())
+fn safe_message<'a>(value: &'a Value) -> Result<&'a str> {
+    value
+        .as_str()
+        .filter(|text| {
+            !text.is_empty() && text.len() <= 4096 && !text.chars().any(char::is_control)
+        })
+        .ok_or_else(protocol)
 }
 
 fn protocol() -> Error {

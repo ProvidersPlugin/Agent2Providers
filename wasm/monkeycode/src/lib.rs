@@ -37,7 +37,7 @@ fn metadata() -> Value {
             "kind": "token", "label": "Session／完整 Cookie",
             "placeholder": "monkeycode_ai_session 的值或完整 Cookie；添加前会在线校验",
             "extra_fields": [{ "key": "imageId", "label": "执行环境镜像编号（可选）",
-                "placeholder": "留空使用官方默认镜像；不扫描历史任务", "optional": true, "multiline": false }]
+                "placeholder": "留空自动选用官方默认或首个可用镜像", "optional": true, "multiline": false }]
         }],
         "account_features": {
             "usage": true, "credit_detail": true, "credit_expiry": false,

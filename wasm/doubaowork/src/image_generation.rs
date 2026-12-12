@@ -20,7 +20,6 @@ pub fn generate(params: &Value) -> Result<Value> {
         "image",
         "mask",
         "input_fidelity",
-        "quality",
         "style",
         "background",
         "moderation",

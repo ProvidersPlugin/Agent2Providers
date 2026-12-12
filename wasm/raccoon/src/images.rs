@@ -22,7 +22,6 @@ fn validate(body: &Value) -> Result<()> {
         return Err(Error::http(400, "小浣熊图片单次仅支持n=1"));
     }
     for (key, allowed) in [
-        ("quality", &["auto", "standard"][..]),
         ("background", &["auto", "opaque"][..]),
         ("moderation", &["auto"][..]),
     ] {

@@ -42,7 +42,7 @@ fn metadata() -> Value {
         "login_methods": [{ "kind": "token", "label": "国际 Session／Cookie／JSON",
             "placeholder": "粘贴 MonkeyCode 国际站 Session 或 Cookie",
             "extra_fields": [{ "key": "imageId", "label": "镜像编号（可选）",
-                "placeholder": "留空使用国际站官方默认镜像", "optional": true, "multiline": false }] }],
+                "placeholder": "留空自动选用国际站官方默认或首个可用镜像", "optional": true, "multiline": false }] }],
         "account_features": { "usage": true, "credit_detail": true, "credit_expiry": false,
             "identifier": ["userId"], "expiry": ["expiresAt"], "long_lived": false,
             "edition": false, "claim": false, "plan_channel": false, "default_limiters": [] },
@@ -53,8 +53,8 @@ fn metadata() -> Value {
     attach(
         meta,
         vec![
-            class("rate_limit", &[409], &["10811", "monkeycode_task_busy"]),
-            class("auth", &[401], &["monkeycode_session_expired"]),
+            class("rate_limit", &[409], &["10811", "monkeycode_task_busy", "monkeycode_intl_task_busy"]),
+            class("auth", &[401], &["monkeycode_session_expired", "monkeycode_intl_session_invalid"]),
         ],
         vec![
             rule("mc_task_busy", "任务并发名额已满（409）", "账号当前后台任务名额占满时，短冷却该账号并切换其他可用账号。", "rate_limit", &[409], "monkeycode_task_busy", "switch_account", "fixed", 60, true, 300, "account"),

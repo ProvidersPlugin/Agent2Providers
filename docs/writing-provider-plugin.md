@@ -240,6 +240,12 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
+### 2026-12（3.6.8 之后）：放宽通用网页授权登录回调（多阶段回调、自定义参数/无 `state`、`POST` 表单回调、双通道轮询完成与路径绑定网关回调）
+
+- **变更内容**：主程序扩展 `wasm.json` 的 `managed_login.custom_loopback_profiles`（最多 8 组，仅用自定义配置时可省略顶层 `authorization_origins`），新增可选字段 `callback_method`（`"get"` / `"post_form"`，支持仅限已声明 `authorization_origins` 的 CORS 锁定 `POST` 表单与 `OPTIONS` 预检）、`require_state`（设为 `false` 时强制 `ports: [0]` 随机高位端口）、`state_param`、`code_param`、`redirect_in_query`、`redirect_param` 与 `allow_poll_completion`（允许发布浏览器步骤后由 `login.poll` 原子收尾）；支持在 `login.callback` 消费本步输入后继续链式开启下一阶段监听并发布下一步（单次登录最多切换 6 步）。同时 `login.callback.v1` 新增路径绑定路由 `GET /api/session/login/wasm-callback/{flow}`，并在 `login.start` 中一并注入 `callback_url_with_flow` 与 `callback_origin`。`agent2api-wasm-sdk` 的 `login::managed` 同步新增 `publish_browser_with_options`、`CallbackInput` 与 `take_callback_input`。
+- **生效版本**：主程序 `3.6.8` 之后的发布版本及同步更新后的 `agent2api-wasm-sdk`。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 与既有默认值不变）；使用了新增清单字段或 `/api/session/login/wasm-callback/{flow}` 路由的新版插件在 `<= 3.6.8` 的旧版主程序上会被校验拦截或找不到路由，安装前请先升级主程序。
+
 ### 2026-12（3.6.6 之后）：全面开放人机验证、通用二维码、入站图片、验证令牌池与受控本机 OAuth 回调
 
 - **变更内容**：主程序解除多项宿主能力的官方白名单限制，向所有第三方 WASM 插件全面开放：入站对话图片资源通道（`resources.inbound-images.v1`）、通用二维码登录（`login.interaction.v1` `qr` 支持离线 `text`、内联 `imageDataUrl` 与 `origins` 白名单 URL）、登录与短信阿里云 V2/V3 及自定义 `captchaId` 的 Alicom4 验证（`login.captcha.aliyun.v1`、`login.captcha.alicom4.v1`、`login.sms.alicom4.v1`）、账号/模型请求验证令牌池（`verification.account.v1`，三端原生管理界面 + `/api/verification/captcha` 通用接口）以及受控自定义本机 OAuth 回调端口（`wasm.json` `managed_login.custom_loopback_profiles`，移动端同步支持托管登录）。`agent2api-wasm-sdk` 同步新增 `login::AliyunCaptcha`、`login::Alicom4`、`login::Captcha`、`login::Qr` 与 `login::sms::Challenge::Aliyun` 类型。同步将已开放的签到验证（`verification.claim.v1`）、短信/设备码/回调登录、插件周期任务（`tasks.v1`）、按账号动态源（`http.account-origin.v1`）与客户端切号（`desktop.launch.v1`）纳入公开能力列表。

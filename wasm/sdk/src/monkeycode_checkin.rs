@@ -24,10 +24,20 @@ fn request(provider: &str, session: &str, method: &str, path: &str, body: Option
     if envelope {
         if value["code"].as_i64() != Some(0) {
             let code = value["code"].as_i64();
+            let detail = upstream_message(&value, session);
+            let message = match (code, detail.as_deref()) {
+                (Some(code), Some(detail)) => {
+                    format!("MonkeyCode 操作被拒（业务码 {code}）：{detail}")
+                }
+                (Some(code), None) => format!("MonkeyCode 未确认操作成功（业务码 {code}）"),
+                (None, Some(detail)) => format!("MonkeyCode 未确认操作成功：{detail}"),
+                (None, None) => "MonkeyCode 未确认操作成功".to_string(),
+            };
             let mut error = Error::http(match code {
-                Some(401 | 403 | 429) => code.unwrap_or(502) as u16,
+                Some(401 | 40100) => 401,
+                Some(403 | 429) => code.unwrap_or(502) as u16,
                 _ => 502,
-            }, "MonkeyCode 未确认操作成功").with_code(if code.is_some() {
+            }, message).with_code(if code.is_some() {
                 "monkeycode_checkin_business_rejected"
             } else { "monkeycode_checkin_protocol_error" });
             error.upstream_code = code;
@@ -40,15 +50,69 @@ fn request(provider: &str, session: &str, method: &str, path: &str, body: Option
     Ok(value)
 }
 
+fn upstream_message(value: &Value, session: &str) -> Option<String> {
+    let raw = ["message", "msg", "error"]
+        .into_iter()
+        .find_map(|key| value.get(key).and_then(Value::as_str))?
+        .trim();
+    if raw.is_empty() || (!session.is_empty() && raw.contains(session)) {
+        return None;
+    }
+    let clean: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(256)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn select_default_image(rows: &[Value]) -> Result<String> {
+    let valid_rows: Vec<(&Value, String)> = rows
+        .iter()
+        .filter_map(|row| {
+            let id = row["id"]
+                .as_str()
+                .filter(|id| uuid(id))?
+                .to_ascii_lowercase();
+            Some((row, id))
+        })
+        .collect();
+    if valid_rows.is_empty() {
+        return Err(Error::http(
+            400,
+            "官方运行环境列表没有有效镜像编号，请先在官网配置或在账号页填写镜像编号",
+        )
+        .with_code("monkeycode_image_missing"));
+    }
+    if let Some((_, id)) = valid_rows.iter().find(|(row, _)| row["is_default"] == true) {
+        return Ok(id.clone());
+    }
+    if let Some((_, id)) = valid_rows.iter().find(|(row, _)| image_available(row)) {
+        return Ok(id.clone());
+    }
+    Ok(valid_rows[0].1.clone())
+}
+
+fn image_available(row: &Value) -> bool {
+    let Some(status) = row.get("status").and_then(Value::as_str).map(str::trim) else {
+        return true;
+    };
+    if status.is_empty() {
+        return true;
+    }
+    !matches!(
+        status.to_ascii_lowercase().as_str(),
+        "deleted" | "failed" | "error" | "disabled" | "offline" | "unavailable"
+    )
+}
+
 pub fn default_image(provider: &str, session: &str) -> Result<String> {
     let data = request(provider, session, "GET", "/api/v1/users/images?limit=100", None, true)?;
     let rows = data["images"].as_array().filter(|rows| !rows.is_empty() && rows.len() <= 100)
-        .ok_or_else(|| Error::http(400,"账号没有可用的运行环境，请先在官网配置或在账号页填写镜像编号"))?;
-    let defaults: Vec<_> = rows.iter().filter(|row| row["is_default"] == true).collect();
-    let row = if defaults.len() == 1 { defaults[0] } else if rows.len() == 1 { &rows[0] }
-        else { return Err(Error::http(400,"账号有多个运行环境且未指定默认项，请在账号页填写要使用的镜像编号")); };
-    row["id"].as_str().filter(|id| uuid(id)).map(str::to_ascii_lowercase)
-        .ok_or_else(|| Error::http(502,"官方运行环境没有返回有效编号"))
+        .ok_or_else(|| Error::http(400,"账号没有可用的运行环境，请先在官网配置或在账号页填写镜像编号")
+            .with_code("monkeycode_image_missing"))?;
+    select_default_image(rows)
 }
 
 pub fn claim(provider: &str) -> Result<Value> {
@@ -157,4 +221,45 @@ fn pow_error() -> Error { Error::http(503,"官方计算验证资料无效、过�
 fn uuid(value: &str) -> bool {
     value.len() == 36 && value.bytes().enumerate().all(|(index,byte)| if matches!(index,8|13|18|23) { byte == b'-' } else { byte.is_ascii_hexdigit() })
         && value.bytes().any(|byte| matches!(byte,b'1'..=b'9'|b'a'..=b'f'|b'A'..=b'F'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IMG_A: &str = "11111111-1111-1111-1111-111111111111";
+    const IMG_B: &str = "22222222-2222-2222-2222-222222222222";
+    const IMG_C: &str = "33333333-3333-3333-3333-333333333333";
+
+    #[test]
+    fn falls_back_to_first_available_image_when_all_is_default_false() {
+        let rows = vec![
+            json!({"id": IMG_A, "is_default": false, "status": "offline"}),
+            json!({"id": IMG_B, "is_default": false, "status": "ready"}),
+            json!({"id": IMG_C, "is_default": false}),
+        ];
+        assert_eq!(select_default_image(&rows).ok().as_deref(), Some(IMG_B));
+
+        let plain = vec![
+            json!({"id": IMG_A, "is_default": false}),
+            json!({"id": IMG_B, "is_default": false}),
+        ];
+        assert_eq!(select_default_image(&plain).ok().as_deref(), Some(IMG_A));
+    }
+
+    #[test]
+    fn prefers_explicit_default_image_over_earlier_rows() {
+        let rows = vec![
+            json!({"id": IMG_A, "is_default": false}),
+            json!({"id": IMG_B, "is_default": true}),
+        ];
+        assert_eq!(select_default_image(&rows).ok().as_deref(), Some(IMG_B));
+    }
+
+    #[test]
+    fn rejects_list_without_valid_uuid() {
+        let rows = vec![json!({"id": "00000000-0000-0000-0000-000000000000", "is_default": true})];
+        let err = select_default_image(&rows).err();
+        assert_eq!(err.as_ref().and_then(|e| e.code.as_deref()), Some("monkeycode_image_missing"));
+    }
 }

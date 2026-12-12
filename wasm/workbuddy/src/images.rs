@@ -75,13 +75,13 @@ pub fn generate(params: &Value, editing: bool) -> Result<Value> {
     let hunyuan = model.starts_with("hunyuan-");
     let gemini = model.starts_with("gemini-");
     if (hunyuan || gemini)
-        && ["quality", "style", "background", "moderation"]
+        && ["style", "background", "moderation"]
             .iter()
             .any(|key| original.get(*key).is_some_and(|v| !v.is_null()))
     {
         return Err(Error::http(
             400,
-            "此WorkBuddy图片模型不接收质量、风格或背景参数，请写在提示词中",
+            "此WorkBuddy图片模型不接收风格或背景参数，请写在提示词中",
         ));
     }
     if original.get("mask").is_some_and(|v| !v.is_null()) {

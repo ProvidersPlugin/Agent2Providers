@@ -142,13 +142,18 @@ fn resource_of(item: &Value) -> Value {
     }
     let start = billing_time(item.get("DeductionStartTime"))
         .or_else(|| billing_time(item.get("CycleStartTime")));
+    // `DeductionEndTime` 对体验版/试用类包是「发放 + 99 个月」的账期上限哨兵，
+    // 不是积分有效期；真实到期是 `CycleEndTime`。两边都取到就取较小值。
     let expire = if daily {
         billing_time(item.get("CycleEndTime"))
     } else {
-        billing_time(item.get("DeductionEndTime"))
+        let declared = billing_time(item.get("DeductionEndTime"))
             .or_else(|| billing_time(item.get("ExpiredTime")))
-            .or_else(|| billing_time(item.get("PackageEndTime")))
-            .or_else(|| billing_time(item.get("CycleEndTime")))
+            .or_else(|| billing_time(item.get("PackageEndTime")));
+        match (declared, billing_time(item.get("CycleEndTime"))) {
+            (Some(declared), Some(cycle)) => Some(declared.min(cycle)),
+            (declared, cycle) => declared.or(cycle),
+        }
     };
     let refresh = if daily {
         None

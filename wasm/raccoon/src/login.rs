@@ -213,12 +213,12 @@ pub fn cancel(params: &Value) -> Result<Value> {
 
 pub fn browser_instructions(locale: &str) -> &'static str {
     match locale {
-        "en" => "Sign in on the official Raccoon page to add the account; when accessing the panel remotely, paste the callback URL if it does not return automatically.",
-        "zh-Hant" => "在小浣熊官方頁面完成登入即可新增帳號；遠端存取面板且未自動返回時，按提示貼上回呼網址即可。",
-        "ja" => "Raccoon の公式ページでログインするとアカウントを追加できます。リモート画面で自動的に戻らない場合はコールバック URL を貼り付けてください。",
-        "ko" => "Raccoon 공식 페이지에서 로그인하면 계정이 추가됩니다. 원격 패널에서 자동으로 돌아오지 않으면 콜백 URL을 붙여넣으세요.",
-        "pt-BR" => "Conclua o login na página oficial do Raccoon para adicionar a conta; no acesso remoto ao painel, cole a URL de callback caso não retorne automaticamente.",
-        _ => "在小浣熊官方页面完成登录即可添加账号；远程访问面板且未自动返回时，按提示粘贴回调地址即可。",
+        "en" => "Sign in on the official Raccoon page to add the account. When accessing the panel remotely (e.g. Docker/NAS), the browser redirecting to 127.0.0.1 and showing \"connection refused\" is normal — copy the full URL from the address bar and paste it into the callback box below.",
+        "zh-Hant" => "在小浣熊官方頁面完成登入即可新增帳號；遠端 / Docker 存取面板時，登入後瀏覽器跳轉至 127.0.0.1 並顯示無法連線屬正常現象，直接複製網址列完整連結貼回下方回呼輸入框即可完成綁定。",
+        "ja" => "Raccoon の公式ページでログインするとアカウントを追加できます。Docker や NAS などのリモート環境では、ログイン後に 127.0.0.1 へ遷移して接続拒否と表示されるのが正常です。アドレスバーの URL 全体をコピーして下のコールバック欄に貼り付けてください。",
+        "ko" => "Raccoon 공식 페이지에서 로그인하면 계정이 추가됩니다. Docker/NAS 등 원격 접속 시 로그인 후 127.0.0.1로 이동하며 연결 거부 화면이 뜨는 것은 정상입니다. 주소창의 전체 URL을 복사해 아래 콜백 입력란에 붙여넣으세요.",
+        "pt-BR" => "Conclua o login na página oficial do Raccoon para adicionar a conta. Em acesso remoto (Docker/NAS), é normal o navegador redirecionar para 127.0.0.1 e exibir erro de conexão — copie a URL completa da barra de endereços e cole no campo de callback abaixo.",
+        _ => "在小浣熊官方页面完成登录即可添加账号；远程 / Docker 访问面板时，登录后浏览器跳转到 127.0.0.1 并提示无法连接属于正常现象，直接复制地址栏里的完整链接粘贴回下方回调输入框即可完成绑定。",
     }
 }
 

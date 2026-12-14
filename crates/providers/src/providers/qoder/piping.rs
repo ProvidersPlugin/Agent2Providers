@@ -77,7 +77,14 @@ pub(super) async fn prefetch_stream_head(
                 };
                 return Err(chat::AttemptError::Fatal(GatewayError::with_status(502, message)));
             }
-            None => break,
+            None => {
+                // 上游未下发 [DONE] 且尚未产出任何实质内容即断开：
+                // 视为首字前断流，交回编排层重试/换号，避免发出 HTTP 200 后记成 0 token 成功。
+                return Err(chat::AttemptError::Fatal(GatewayError::with_status(
+                    502,
+                    "Qoder 上游流式响应未返回内容即中断",
+                )));
+            }
         };
         // 调试模式：预读消费掉的字节也要旁路给采集器 —— drive_stream 续用
         // 同一个实例（`telemetry.capture()` 返回同一 Arc），字节不丢
@@ -115,8 +122,10 @@ pub(super) async fn prefetch_stream_head(
                     ));
                 }
                 SseEvent::Chunk(chunk) => {
+                    if chunk_has_meaningful_content(&chunk) {
+                        got_content = true;
+                    }
                     prefetched.push(chunk);
-                    got_content = true;
                 }
             }
         }
@@ -353,8 +362,77 @@ pub(super) async fn drive_stream(
     Ok(())
 }
 
+/// 判断一个上游 SSE chunk 是否已包含实质输出（正文 / 思考 / 工具调用）。
+///
+/// Qoder 在排队或初始化阶段可能先吐出空 `delta`（如仅含 `role` 或空 `content`），
+/// 随后长时间静默直至断流。首帧预读必须等到真正出现实质内容才放行 200 响应头，
+/// 在此之前发生断流、空闲超时或排队信封均可无损交回编排层重试或换号。
+fn chunk_has_meaningful_content(chunk: &Value) -> bool {
+    let Some(choices) = chunk.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    for choice in choices {
+        let Some(delta) = choice.get("delta") else {
+            continue;
+        };
+        if delta
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+        {
+            return true;
+        }
+        if delta
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+        {
+            return true;
+        }
+        if delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 一帧 SSE 写进通道；客户端断开时返回 Err（由调用方结束循环）
 async fn send_frame(sink: &mut ConversationSink<'_>, value: &Value) -> Result<(), ()> {
     let frame = stream::sse_frame(value);
     sink.send(frame.as_bytes()).await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chunk_has_meaningful_content;
+    use serde_json::json;
+
+    #[test]
+    fn empty_or_role_only_chunk_is_not_meaningful_content() {
+        assert!(!chunk_has_meaningful_content(&json!({})));
+        assert!(!chunk_has_meaningful_content(&json!({ "choices": [] })));
+        assert!(!chunk_has_meaningful_content(&json!({
+            "choices": [{ "delta": { "role": "assistant", "content": "" } }]
+        })));
+        assert!(!chunk_has_meaningful_content(&json!({
+            "choices": [{ "delta": { "reasoning_content": "", "tool_calls": [] } }]
+        })));
+    }
+
+    #[test]
+    fn content_reasoning_or_tool_call_chunk_is_meaningful() {
+        assert!(chunk_has_meaningful_content(&json!({
+            "choices": [{ "delta": { "content": "你好" } }]
+        })));
+        assert!(chunk_has_meaningful_content(&json!({
+            "choices": [{ "delta": { "reasoning_content": "先分析一下" } }]
+        })));
+        assert!(chunk_has_meaningful_content(&json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_1" }] } }]
+        })));
+    }
 }

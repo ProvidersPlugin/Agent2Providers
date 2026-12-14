@@ -62,7 +62,7 @@ fn metadata() -> Value {
     attach(
         meta,
         vec![
-            class("balance", &[402], &[]),
+            class("balance", &[402], &["accio_balance"]),
             class("auth", &[401], &["accio_auth"]),
             class("quota", &[429], &["accio_quota"]),
             class("content", &[], &["accio_content_blocked"]),

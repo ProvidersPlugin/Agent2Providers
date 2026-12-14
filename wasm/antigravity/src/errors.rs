@@ -36,6 +36,9 @@ fn marker(value: &Value) -> String {
                 "usage_verification_required"
                     | "usage_unavailable"
                     | "invalid_prompt"
+                    | "account_model_unavailable"
+                    | "account_model_permissions_unknown"
+                    | "model_not_available_for_account"
                     | "credential_conflict"
                     | "local_precondition"
                     | "plugin_resource_limit"
@@ -293,6 +296,21 @@ pub fn upstream(status: u16, value: &Value) -> Error {
         let mut err = Error::http(400, safe_msg).with_code("invalid_prompt");
         err.upstream_code = code;
         return err;
+    } else if matches!(
+        own.as_str(),
+        "account_model_unavailable"
+            | "account_model_permissions_unknown"
+            | "model_not_available_for_account"
+    ) {
+        let host_msg = util::text(value, &["message"]);
+        let safe_msg = if host_msg.starts_with("当前 Antigravity 账号不支持") {
+            host_msg
+        } else {
+            "当前 Antigravity 账号不支持所选模型（可能受账号套餐或官方权限限制），请在账号模型列表核对".to_string()
+        };
+        let mut err = Error::http(400, safe_msg).with_code(own.as_str());
+        err.upstream_code = code;
+        return err;
     } else if own == "usage_unavailable" {
         let host_msg = util::text(value, &["message"]);
         let safe_msg = if host_msg.starts_with("官方 agy 额度查询命令") {
@@ -531,5 +549,17 @@ mod tests {
             }),
         );
         assert!(region.message.contains("切换到 Google 支持的地区"));
+
+        let missing_model = upstream(
+            400,
+            &json!({
+                "code": "account_model_unavailable",
+                "message": "当前 Antigravity 账号不支持模型「claude-sonnet-5-5」（可能受账号套餐或官方权限限制），请在账号模型列表核对"
+            }),
+        );
+        assert_eq!(missing_model.status, Some(400));
+        assert_eq!(missing_model.code.as_deref(), Some("account_model_unavailable"));
+        assert!(!local(&missing_model), "不支持当前模型应允许正常选路切换其他账号，不能标为 local stop");
+        assert!(missing_model.message.contains("claude-sonnet-5-5"));
     }
 }

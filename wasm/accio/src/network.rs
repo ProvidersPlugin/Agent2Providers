@@ -101,33 +101,43 @@ pub fn get(credential: &Credentials, path: &str) -> Result<Value> {
     )
 }
 
-pub fn post(path: &str, body: &Value, secrets: &[&str]) -> Result<Value> {
-    read(
-        http::open(
-            "POST",
-            &format!("{}{path}", endpoints::GATEWAY),
-            headers()?,
-            Some(body),
-        )
-        .map_err(errors::transport)?,
-        secrets,
-        4 * 1024 * 1024,
+pub fn post_with_status(
+    path: &str,
+    headers: Value,
+    body: &Value,
+    secrets: &[&str],
+) -> (Option<u16>, Result<Value>) {
+    let response = match http::open(
+        "POST",
+        &format!("{}{path}", endpoints::GATEWAY),
+        headers,
+        Some(body),
     )
+    .map_err(errors::transport)
+    {
+        Ok(response) => response,
+        Err(error) => return (None, Err(error)),
+    };
+    let raw_status = response.status;
+    (Some(raw_status), read(response, secrets, 4 * 1024 * 1024))
+}
+
+pub fn post(path: &str, body: &Value, secrets: &[&str]) -> Result<Value> {
+    let (_, result) = post_with_status(path, headers()?, body, secrets);
+    result
 }
 
 pub fn profile(credential: &Credentials) -> Result<Value> {
-    if endpoints::ID == "accio-cn" {
-        // 当前中国站客户端的 userinfo 只读接口使用 POST，参数名为 accessToken。
-        // 仅旧部署明确拒绝该方法时尝试原 GET，其他错误不重复或改写鉴权方式。
-        match post(
-            endpoints::PROFILE,
-            &json!({ "accessToken": credential.access }),
-            &credential.secrets(),
-        ) {
-            Ok(value) => return Ok(data(value)),
-            Err(error) if error.status == Some(405) => {}
-            Err(error) => return Err(error),
-        }
+    // 当前客户端（国际站与国内站）的 userinfo 只读接口均使用 POST，参数名为 accessToken。
+    // 仅旧部署明确拒绝该方法时尝试原 GET，其他错误不重复或改写鉴权方式。
+    match post(
+        endpoints::PROFILE,
+        &json!({ "accessToken": credential.access }),
+        &credential.secrets(),
+    ) {
+        Ok(value) => return Ok(data(value)),
+        Err(error) if error.status == Some(405) => {}
+        Err(error) => return Err(error),
     }
     get(credential, endpoints::PROFILE).map(data)
 }

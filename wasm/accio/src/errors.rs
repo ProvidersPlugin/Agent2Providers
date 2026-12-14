@@ -5,6 +5,7 @@ use agent2api_wasm_sdk::{json, Error, Value};
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Auth,
+    Balance,
     Quota,
     Content,
     Other,
@@ -14,6 +15,9 @@ pub fn kind(status: u16, message: &str) -> Kind {
     let lower = message.to_ascii_lowercase();
     if status == 401 {
         return Kind::Auth;
+    }
+    if status == 402 {
+        return Kind::Balance;
     }
     if status == 429 {
         return Kind::Quota;
@@ -106,6 +110,7 @@ pub fn upstream(status: u16, code: &str, message: &str, secrets: &[&str]) -> Err
     let raw = format!("{code} {message}");
     let (status, provider_code) = match kind(effective, &raw) {
         Kind::Auth => (401, "accio_auth"),
+        Kind::Balance => (402, "accio_balance"),
         Kind::Quota => (429, "accio_quota"),
         Kind::Content => (400, "accio_content_blocked"),
         Kind::Other => (
@@ -137,9 +142,16 @@ pub fn upstream(status: u16, code: &str, message: &str, secrets: &[&str]) -> Err
 
 pub fn classify(status: u16, body: &Value) -> Value {
     let message = message(body);
-    let business_status = number(&body["upstreamCode"])
-        .or_else(|| number(&body["upstream_code"]))
-        .or_else(|| number(&body["code"]))
+    let business = [
+        "upstreamCode",
+        "upstream_code",
+        "code",
+        "errorCode",
+        "error_code",
+    ]
+    .iter()
+    .find_map(|key| number(&body[*key]));
+    let business_status = business
         .and_then(|code| u16::try_from(code).ok())
         .filter(|code| (400..600).contains(code));
     let effective = if (200..300).contains(&status) {
@@ -149,11 +161,14 @@ pub fn classify(status: u16, body: &Value) -> Value {
     };
     let kind = if body["providerCode"] == "accio_content_blocked" {
         Kind::Content
+    } else if body["providerCode"] == "accio_balance" {
+        Kind::Balance
     } else {
         kind(effective, &message)
     };
     let (name, status) = match kind {
         Kind::Auth => ("token_expired", 401),
+        Kind::Balance => ("quota_limited", 402),
         Kind::Quota => ("quota_limited", 429),
         Kind::Content => ("content_blocked", 400),
         Kind::Other => (
@@ -166,8 +181,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
         ),
     };
     json!({ "kind": name, "status": status, "message": if message.is_empty() { "Accio 国际版上游请求失败" } else { &message },
-        "upstream_code": number(&body["upstreamCode"]).or_else(|| number(&body["upstream_code"]))
-            .or_else(|| number(&body["code"])),
+        "upstream_code": business,
         "reset_at": number(&body["reset_at"]).or_else(|| number(&body["resetAt"])) })
 }
 
@@ -242,4 +256,31 @@ pub fn sanitize(value: &Value, secrets: &[&str]) -> Value {
 pub fn event(error: &Error) -> Value {
     json!({ "error": { "message": error.message, "status": error.status.unwrap_or(502), "code": error.code,
         "upstream_code": error.upstream_code, "type": if error.status == Some(429) { "rate_limit_error" } else { "upstream_error" } } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify, upstream};
+    use agent2api_wasm_sdk::json;
+
+    #[test]
+    fn treats_402_with_unauthorized_text_as_balance_not_auth() {
+        let http_402 = upstream(402, "402", "unauthorized", &[]);
+        assert_eq!(http_402.status, Some(402));
+        assert_eq!(http_402.code.as_deref(), Some("accio_balance"));
+
+        let biz_402 = upstream(200, "402", "unauthorized", &[]);
+        assert_eq!(biz_402.status, Some(402));
+        assert_eq!(biz_402.code.as_deref(), Some("accio_balance"));
+        assert_eq!(biz_402.upstream_code, Some(402));
+
+        let classified = classify(200, &json!({ "errorCode": "402", "message": "unauthorized" }));
+        assert_eq!(classified["kind"], json!("quota_limited"));
+        assert_eq!(classified["status"], json!(402));
+        assert_eq!(classified["upstream_code"], json!(402));
+
+        let not_login = upstream(200, "401", "NOT_LOGIN", &[]);
+        assert_eq!(not_login.status, Some(401));
+        assert_eq!(not_login.code.as_deref(), Some("accio_auth"));
+    }
 }

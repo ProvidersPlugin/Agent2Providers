@@ -33,7 +33,11 @@ pub fn query_usage(current: &Session) -> Result<Value> {
 
 fn get_personal_usage(current: &Session) -> Result<Value> {
     let fetched = resources::fetch(current)?;
-    let mut packs: Vec<Value> = fetched.accounts.iter().map(resource_of).collect();
+    Ok(personal_usage_from(&fetched.accounts, fetched.summary))
+}
+
+fn personal_usage_from(accounts: &[Value], summary: Option<(f64, f64)>) -> Value {
+    let mut packs: Vec<Value> = accounts.iter().map(resource_of).collect();
     packs.sort_by(|a, b| {
         plan_priority(a.get("packageCode").and_then(Value::as_str))
             .cmp(&plan_priority(b.get("packageCode").and_then(Value::as_str)))
@@ -53,12 +57,10 @@ fn get_personal_usage(current: &Session) -> Result<Value> {
             resources::number(item.get(field)).map(|value| sum + value)
         })
     };
-    let total = fetched
-        .summary
+    let total = summary
         .map(|(total, _)| total)
         .or_else(|| aggregate("total"));
-    let left = fetched
-        .summary
+    let left = summary
         .map(|(_, left)| left)
         .or_else(|| aggregate("left"));
     let used = total.zip(left).map(|(total, left)| (total - left).max(0.0));
@@ -93,17 +95,25 @@ fn get_personal_usage(current: &Session) -> Result<Value> {
     } else {
         "free"
     };
-    Ok(json!({
+    let is_paid_plan = matches!(edition, "flagship" | "advanced" | "youth" | "pro");
+    let subscription_expire = active.and_then(|item| {
+        if is_paid_plan {
+            item.get("planExpireAt").or_else(|| item.get("expireAt"))
+        } else {
+            item.get("expireAt")
+        }
+    });
+    json!({
         "kind": "personal", "editionType": edition, "isPro": pro.is_some(),
         "isTrial": trial.is_some() && pro.is_none() && advanced.is_none() && flagship.is_none() && youth.is_none(),
         "planName": active.and_then(|item| item.get("name")).and_then(Value::as_str).unwrap_or(""),
         "packageCode": active.and_then(|item| item.get("packageCode")),
         "usageTotal": total.map(js_int_string), "usageLeft": left.map(js_int_string), "usageUsed": used.map(js_int_string),
-        "expireAt": active.and_then(|item| item.get("expireAt")),
+        "expireAt": subscription_expire,
         "refreshAt": active.and_then(|item| item.get("refreshAt")),
         "autoRenew": active.and_then(|item| item.get("autoRenew")).and_then(Value::as_bool).unwrap_or(false),
         "resources": packs,
-    }))
+    })
 }
 
 fn resource_of(item: &Value) -> Value {
@@ -141,23 +151,36 @@ fn resource_of(item: &Value) -> Value {
     }
     let start = billing_time(item.get("DeductionStartTime"))
         .or_else(|| billing_time(item.get("CycleStartTime")));
+    let declared_expire = billing_time(item.get("DeductionEndTime"))
+        .or_else(|| billing_time(item.get("ExpiredTime")))
+        .or_else(|| billing_time(item.get("PackageEndTime")));
+    let cycle_end = billing_time(item.get("CycleEndTime"));
+    // `DeductionEndTime` 对体验版/试用类包是「发放 + 99 个月」的账期上限哨兵，
+    // 对包年/多周期付费套餐则是整个订阅截止时间；而当期积分都在 `CycleEndTime`
+    // 到期清零，因此单份积分包有效期取较小值，另保留 `planExpireAt` 供付费套餐汇总使用。
     let expire = if daily {
-        billing_time(item.get("CycleEndTime"))
+        cycle_end
     } else {
-        billing_time(item.get("DeductionEndTime"))
-            .or_else(|| billing_time(item.get("ExpiredTime")))
-            .or_else(|| billing_time(item.get("PackageEndTime")))
-            .or_else(|| billing_time(item.get("CycleEndTime")))
+        match (declared_expire, cycle_end) {
+            (Some(declared), Some(cycle)) => Some(declared.min(cycle)),
+            (declared, cycle) => declared.or(cycle),
+        }
+    };
+    let plan_expire = if daily {
+        cycle_end
+    } else {
+        declared_expire.or(cycle_end)
     };
     let refresh = if daily {
         None
     } else {
-        billing_time(item.get("CycleEndTime")).map(|time| time.saturating_add(1000))
+        cycle_end.map(|time| time.saturating_add(1000))
     };
     for (key, value) in [
         ("startAt", start),
         ("createAt", billing_time(item.get("CreateTime"))),
         ("expireAt", expire),
+        ("planExpireAt", plan_expire),
         ("refreshAt", refresh),
     ] {
         if let Some(value) = value {
@@ -336,4 +359,52 @@ pub fn credit_packs_from(usage: &Value) -> Vec<Value> {
             Value::Object(row)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_experience_pack_uses_cycle_end_instead_of_99_month_sentinel() {
+        let cycle = billing_time(Some(&json!("2026-12-31 23:59:59"))).unwrap();
+        let usage = personal_usage_from(
+            &[json!({
+                "PackageCode": codes::FREE_MON,
+                "PackageName": "Buddy AI个人体验版",
+                "CycleCapacitySizePrecise": "500",
+                "CycleCapacityRemainPrecise": "420",
+                "DeductionEndTime": "2035-02-14 20:43:00",
+                "CycleEndTime": "2026-12-31 23:59:59"
+            })],
+            None,
+        );
+        let packs = credit_packs_from(&usage);
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0]["expireAt"], json!(cycle));
+        assert!(packs[0].get("planExpireAt").is_none());
+        let sub = subscription_of(&usage).unwrap();
+        assert_eq!(sub["expireAt"], json!(cycle));
+    }
+
+    #[test]
+    fn paid_yearly_plan_keeps_subscription_expiry_while_pack_uses_cycle_end() {
+        let cycle = billing_time(Some(&json!("2026-12-31 23:59:59"))).unwrap();
+        let plan_end = billing_time(Some(&json!("2027-12-01 23:59:59"))).unwrap();
+        let usage = personal_usage_from(
+            &[json!({
+                "PackageCode": codes::PRO_YEAR,
+                "PackageName": "专业版包年",
+                "CycleCapacitySizePrecise": "2000",
+                "CycleCapacityRemainPrecise": "1500",
+                "DeductionEndTime": "2027-12-01 23:59:59",
+                "CycleEndTime": "2026-12-31 23:59:59"
+            })],
+            None,
+        );
+        let packs = credit_packs_from(&usage);
+        assert_eq!(packs[0]["expireAt"], json!(cycle));
+        let sub = subscription_of(&usage).unwrap();
+        assert_eq!(sub["expireAt"], json!(plan_end));
+    }
 }

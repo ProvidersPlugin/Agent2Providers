@@ -224,6 +224,20 @@ pub enum LoginPoll {
     Done {
         /// 与 `account.normalize` 的产出同形。
         account: NormalizedAccount,
+        /// Additional accounts produced by the same login flow (batch logins).
+        ///
+        /// ── Why this exists ─────────────────────────────────────────
+        /// Some providers can yield several accounts from one login flow
+        /// (batch device authorization, batch password enrolment). Previously
+        /// `Done` carried a single account and the gateway stopped polling right
+        /// after persisting it, leaving batch plugins with no way out.
+        ///
+        /// ── Compatibility ───────────────────────────────────────────
+        /// Old plugins leave this empty → gateway behaviour is byte-for-byte
+        /// unchanged. Old gateways ignore the unknown field and persist only
+        /// `account`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_accounts: Vec<NormalizedAccount>,
     },
     /// 失败了（用户取消、上游拒绝、超时）。
     Failed { message: String },

@@ -278,8 +278,13 @@ pub fn callback(params: &Value) -> Result<Value> {
         if let Ok(info) = serde_json::from_str::<Value>(user_info) {
             let projected = profile::project(&info);
             for key in ["region", "apiHost", "nickname", "enterpriseId"] {
-                if !util::text(&projected, &[key]).is_empty() {
-                    secret[key] = projected[key].clone();
+                let value = if key == "region" {
+                    credentials::region(&projected)
+                } else {
+                    util::text(&projected, &[key])
+                };
+                if !value.is_empty() {
+                    secret[key] = json!(value);
                 }
             }
         }
@@ -289,8 +294,13 @@ pub fn callback(params: &Value) -> Result<Value> {
     let fetched = profile::fetch(&parsed)?;
     let mut final_secret = parsed;
     for key in ["uid", "nickname", "enterpriseId", "region", "apiHost"] {
-        if !util::text(&fetched, &[key]).is_empty() {
-            final_secret[key] = fetched[key].clone();
+        let value = if key == "region" {
+            credentials::region(&fetched)
+        } else {
+            util::text(&fetched, &[key])
+        };
+        if !value.is_empty() {
+            final_secret[key] = json!(value);
         }
     }
     let normalized = account::normalized(credentials::parse(&final_secret)?, "oauth", None)?;

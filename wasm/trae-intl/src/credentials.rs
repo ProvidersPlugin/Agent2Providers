@@ -7,6 +7,23 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 pub const LEAD_MS: i64 = 24 * 3600 * 1000;
 pub const MAX_AGE_MS: i64 = 15 * 24 * 3600 * 1000;
 
+pub fn normalize_region(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("auto")
+        || value.len() > 64
+        || value.chars().any(char::is_control)
+    {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+pub fn region(secret: &Value) -> String {
+    normalize_region(&util::scalar(&secret["region"])).unwrap_or_default()
+}
+
 pub fn variant(secret: &Value) -> &'static str {
     if secret["variant"] == "solo-intl" {
         "solo-intl"
@@ -138,9 +155,8 @@ pub fn parse(payload: &Value) -> Result<Value> {
     .into_iter()
     .flatten()
     .map(util::scalar)
-    .find(|v| !v.is_empty())
-    .unwrap_or_default();
-    if !region.is_empty() && region.len() <= 64 && !region.chars().any(char::is_control) {
+    .find_map(|v| normalize_region(&v));
+    if let Some(region) = region {
         out["region"] = json!(region);
     }
     for field in ["uid", "enterpriseId", "nickname"] {
@@ -233,11 +249,12 @@ pub fn token(secret: &Value) -> Result<String> {
 }
 
 pub fn binding(secret: &Value) -> String {
+    let region = normalize_region(&util::scalar(&secret["region"]));
     util::digest(
         json!([
             variant(secret),
             secret["uid"],
-            secret["region"],
+            region,
             secret["apiHost"],
             secret["deviceId"],
             secret["machineId"],
@@ -246,4 +263,59 @@ pub fn binding(secret: &Value) -> String {
         .to_string()
         .as_bytes(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{binding, normalize_region, parse, region};
+    use agent2api_wasm_sdk::json;
+
+    #[test]
+    fn normalize_region_treats_auto_and_empty_as_unset() {
+        for raw in ["", "   ", "auto", "AUTO", " Auto "] {
+            assert_eq!(normalize_region(raw), None, "raw={raw:?}");
+        }
+        assert_eq!(normalize_region("SG"), Some("SG".to_string()));
+        assert_eq!(normalize_region(" US "), Some("US".to_string()));
+    }
+
+    #[test]
+    fn parse_drops_auto_and_empty_region_and_preserves_explicit_region() {
+        for raw in ["", "auto", "AUTO", " Auto "] {
+            let parsed = parse(&json!({
+                "accessToken": "tok_test_123",
+                "region": raw
+            }))
+            .expect("parse should succeed");
+            assert!(
+                parsed.get("region").is_none(),
+                "region {raw:?} should not be stored"
+            );
+            assert!(region(&parsed).is_empty());
+        }
+
+        let explicit = parse(&json!({
+            "accessToken": "tok_test_123",
+            "region": "US"
+        }))
+        .expect("parse should succeed");
+        assert_eq!(explicit["region"], json!("US"));
+        assert_eq!(region(&explicit), "US");
+
+        let fallback = parse(&json!({
+            "account": { "region": "auto" },
+            "auth": { "accessToken": "tok_test_123", "region": "SG" }
+        }))
+        .expect("parse should succeed");
+        assert_eq!(fallback["region"], json!("SG"));
+    }
+
+    #[test]
+    fn binding_treats_auto_same_as_unset_region() {
+        let unset = json!({ "accessToken": "tok_test_123", "uid": "u1" });
+        let empty = json!({ "accessToken": "tok_test_123", "uid": "u1", "region": "" });
+        let auto = json!({ "accessToken": "tok_test_123", "uid": "u1", "region": "auto" });
+        assert_eq!(binding(&unset), binding(&empty));
+        assert_eq!(binding(&unset), binding(&auto));
+    }
 }

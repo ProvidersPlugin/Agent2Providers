@@ -240,6 +240,12 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
+### 2026-12（3.6.11 之后）：`wasm.json` 新增静态关键词替换规则声明（`sanitize_rules`）
+
+- **变更内容**：`wasm.json` 新增可选字段 `sanitize_rules`（无需新增 `requires` 能力），允许提供商插件静态声明专属出站关键词替换规则（单插件最多 32 条，`pattern` / `replacement` 各最多 1024 字符，支持 `literal` / `regex`、正则删除重复清理与 `roles` 角色限定）。插件规则仅对该插件自身生效，受全局「关键词替换」开关控制；用户可在「设置 → 安全 → 关键词替换 → 插件自带规则」按来源查看、启停、编辑、删除或一键恢复默认，用户删改不会被插件升级或重启覆盖，卸载插件时自动清理。
+- **生效版本**：主程序 `3.6.11` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.10`）。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 不变，未声明 `sanitize_rules` 默认为空）；声明了 `sanitize_rules` 的新版插件在 `<= 3.6.11` 的旧版主程序上会被严格清单校验拒绝，安装前请先升级主程序。
+
 ### 2026-12（3.6.8 之后）：放宽通用网页授权登录回调（多阶段回调、自定义参数/无 `state`、`POST` 表单回调、双通道轮询完成与路径绑定网关回调）
 
 - **变更内容**：主程序扩展 `wasm.json` 的 `managed_login.custom_loopback_profiles`（最多 8 组，仅用自定义配置时可省略顶层 `authorization_origins`），新增可选字段 `callback_method`（`"get"` / `"post_form"`，支持仅限已声明 `authorization_origins` 的 CORS 锁定 `POST` 表单与 `OPTIONS` 预检）、`require_state`（设为 `false` 时强制 `ports: [0]` 随机高位端口）、`state_param`、`code_param`、`redirect_in_query`、`redirect_param` 与 `allow_poll_completion`（允许发布浏览器步骤后由 `login.poll` 原子收尾）；支持在 `login.callback` 消费本步输入后继续链式开启下一阶段监听并发布下一步（单次登录最多切换 6 步）。同时 `login.callback.v1` 新增路径绑定路由 `GET /api/session/login/wasm-callback/{flow}`，并在 `login.start` 中一并注入 `callback_url_with_flow` 与 `callback_origin`。`agent2api-wasm-sdk` 的 `login::managed` 同步新增 `publish_browser_with_options`、`CallbackInput` 与 `take_callback_input`。

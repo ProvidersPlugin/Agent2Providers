@@ -16,7 +16,7 @@ pub fn project(value: &Value) -> Value {
         "uid": take(&["UserID", "userId", "uid", "UID", "user_id"]),
         "nickname": take(&["ScreenName", "screenName", "Nickname", "nickname", "Name", "name", "displayName"]),
         "enterpriseId": take(&["EnterpriseID", "enterpriseId", "TenantID", "tenantId"]),
-        "region": take(&["AIRegion", "aiRegion", "Region", "region"]),
+        "region": credentials::normalize_region(&take(&["AIRegion", "aiRegion", "Region", "region"])).unwrap_or_default(),
         "apiHost": take(&["Host", "host", "ApiHost", "apiHost"]),
     })
 }

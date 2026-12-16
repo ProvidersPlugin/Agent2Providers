@@ -24,7 +24,7 @@ pub fn view(secret: &Value) -> Value {
         .rev()
         .collect();
     let variant = credentials::variant(secret);
-    let region = util::text(secret, &["region"]);
+    let region = credentials::region(secret);
     let name = util::text(secret, &["name", "nickname"]);
     let mut value = json!({
         "name": if name.is_empty() {
@@ -129,14 +129,21 @@ pub fn normalize(params: &Value) -> Result<Value> {
         payload = parse_text(&token)?;
     }
     let mut secret = credentials::parse(&payload)?;
-    if (util::text(&secret, &["uid"]).is_empty() || util::text(&secret, &["region"]).is_empty())
-        && !util::text(&secret, &["accessToken"]).is_empty()
-    {
+    if should_fetch_profile(&secret) {
         if let Ok(profile) = super::profile::fetch(&secret) {
             for key in ["uid", "nickname", "enterpriseId", "region", "apiHost"] {
-                if util::text(&secret, &[key]).is_empty() && !util::text(&profile, &[key]).is_empty()
-                {
-                    secret[key] = profile[key].clone();
+                let current_empty = if key == "region" {
+                    credentials::region(&secret).is_empty()
+                } else {
+                    util::text(&secret, &[key]).is_empty()
+                };
+                let fetched_val = if key == "region" {
+                    credentials::region(&profile)
+                } else {
+                    util::text(&profile, &[key])
+                };
+                if current_empty && !fetched_val.is_empty() {
+                    secret[key] = json!(fetched_val);
                 }
             }
         }
@@ -146,6 +153,11 @@ pub fn normalize(params: &Value) -> Result<Value> {
         "manual",
         params["name"].as_str(),
     )
+}
+
+pub(crate) fn should_fetch_profile(secret: &Value) -> bool {
+    (util::text(secret, &["uid"]).is_empty() || credentials::region(secret).is_empty())
+        && !util::text(secret, &["accessToken"]).is_empty()
 }
 
 pub fn current() -> Result<Value> {
@@ -162,4 +174,46 @@ pub fn unchanged(secret: &Value) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_fetch_profile, view};
+    use crate::credentials;
+    use agent2api_wasm_sdk::json;
+
+    #[test]
+    fn auto_region_triggers_profile_auto_detect_and_does_not_leak_in_view() {
+        let parsed = credentials::parse(&json!({
+            "accessToken": "tok_test_1234",
+            "uid": "user_1",
+            "region": "auto"
+        }))
+        .expect("parse should succeed");
+        assert!(
+            should_fetch_profile(&parsed),
+            "auto region should trigger profile auto-detection"
+        );
+
+        let raw_auto = json!({
+            "accessToken": "tok_test_1234",
+            "uid": "user_1",
+            "region": "AUTO"
+        });
+        assert!(should_fetch_profile(&raw_auto));
+        let public = view(&raw_auto);
+        assert_eq!(public["name"], json!("TRAE Global"));
+        assert_eq!(public["region"], json!(""));
+
+        let explicit = credentials::parse(&json!({
+            "accessToken": "tok_test_1234",
+            "uid": "user_1",
+            "region": "SG"
+        }))
+        .expect("parse should succeed");
+        assert!(!should_fetch_profile(&explicit));
+        let explicit_public = view(&explicit);
+        assert_eq!(explicit_public["name"], json!("TRAE Global (SG)"));
+        assert_eq!(explicit_public["region"], json!("SG"));
+    }
 }

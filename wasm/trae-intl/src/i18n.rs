@@ -86,7 +86,7 @@ pub fn methods(locale: &str) -> Value {
         { "value": "solo-intl", "label": "TRAE SOLO (Global)" }
     ]);
     let regions = json!([
-        { "value": "", "label": "Auto (SG / US)" },
+        { "value": "auto", "label": "Auto (SG / US)" },
         { "value": "SG", "label": "SG (Singapore)" },
         { "value": "US", "label": "US (Virginia)" }
     ]);
@@ -114,7 +114,7 @@ pub fn methods(locale: &str) -> Value {
                     { "key": "accessToken", "type": "text", "label": "accessToken", "secret": true, "optional": true },
                     { "key": "refreshToken", "type": "text", "label": "refreshToken", "secret": true, "optional": true },
                     { "key": "uid", "type": "text", "label": "uid", "optional": true },
-                    { "key": "region", "type": "select", "label": t[8], "default": "", "options": regions },
+                    { "key": "region", "type": "select", "label": t[8], "default": "auto", "options": regions },
                     { "key": "deviceId", "type": "text", "label": "deviceId", "secret": true, "optional": true },
                     { "key": "machineId", "type": "text", "label": "machineId", "secret": true, "optional": true },
                     { "key": "authClientId", "type": "text", "label": "authClientId", "optional": true },
@@ -134,4 +134,68 @@ pub fn methods(locale: &str) -> Value {
             }
         ]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::methods;
+    use std::collections::HashSet;
+
+    #[test]
+    fn select_prompts_have_non_empty_unique_values_and_valid_defaults() {
+        for locale in ["zh-CN", "en", "zh-Hant", "ja", "ko", "pt-BR"] {
+            let schema = methods(locale);
+            let list = schema["methods"]
+                .as_array()
+                .expect("methods should be an array");
+            let mut saw_region = false;
+            for method in list {
+                let prompts = method["prompts"]
+                    .as_array()
+                    .expect("prompts should be an array");
+                for prompt in prompts {
+                    if prompt["type"].as_str() != Some("select") {
+                        continue;
+                    }
+                    let key = prompt["key"].as_str().unwrap_or("");
+                    let options = prompt["options"]
+                        .as_array()
+                        .expect("select prompt must have options");
+                    assert!(!options.is_empty(), "select {key} must have options");
+
+                    let mut seen = HashSet::new();
+                    for option in options {
+                        let value = option["value"]
+                            .as_str()
+                            .expect("option value must be a string");
+                        assert!(
+                            !value.trim().is_empty(),
+                            "select {key} in locale {locale} has empty option value"
+                        );
+                        assert!(
+                            seen.insert(value),
+                            "select {key} in locale {locale} has duplicate option value {value}"
+                        );
+                    }
+
+                    let default = prompt["default"]
+                        .as_str()
+                        .expect("select prompt must have string default");
+                    assert!(
+                        !default.trim().is_empty() && seen.contains(default),
+                        "select {key} in locale {locale} has invalid default {default:?}"
+                    );
+
+                    if key == "region" {
+                        saw_region = true;
+                        assert_eq!(default, "auto");
+                        assert!(seen.contains("auto"));
+                        assert!(seen.contains("SG"));
+                        assert!(seen.contains("US"));
+                    }
+                }
+            }
+            assert!(saw_region, "locale {locale} missing region select prompt");
+        }
+    }
 }

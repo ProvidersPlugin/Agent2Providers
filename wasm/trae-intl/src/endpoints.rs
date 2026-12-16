@@ -45,11 +45,7 @@ pub fn platform_code(variant: &str) -> &'static str {
 }
 
 pub fn is_us_region(secret: &Value) -> bool {
-    let region = secret["region"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
+    let region = super::credentials::region(secret).to_ascii_uppercase();
     if region == "US"
         || region.starts_with("US-")
         || region.starts_with("US_")
@@ -77,5 +73,28 @@ pub fn pay_host(secret: &Value) -> &'static str {
         PAY_US
     } else {
         PAY_SG
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{agent_host, is_us_region, AGENT_SG, AGENT_US};
+    use agent2api_wasm_sdk::json;
+
+    #[test]
+    fn auto_region_falls_back_to_host_or_sg() {
+        assert!(!is_us_region(&json!({ "region": "auto" })));
+        assert_eq!(agent_host(&json!({ "region": "auto" })), AGENT_SG);
+        assert!(is_us_region(&json!({
+            "region": "auto",
+            "apiHost": "https://coreva-normal.trae.ai"
+        })));
+        assert_eq!(
+            agent_host(&json!({
+                "region": "AUTO",
+                "apiHost": "https://coreva-normal.trae.ai"
+            })),
+            AGENT_US
+        );
     }
 }

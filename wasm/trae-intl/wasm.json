@@ -4,8 +4,25 @@
   "requires": [
     "http.v1", "resources.v1", "accounts.cas.v1", "accounts.identity.v1", "clock.v1", "random.v1",
     "runtime.platform.v1", "locks.v1", "state.v1", "catalog.v1", "catalog.accounts.v1",
-    "chat.stream.v1", "login.forms.v1", "login.interaction.v1", "errors.v1"
+    "chat.stream.v1", "login.forms.v1", "login.interaction.v1", "login.managed.v1", "login.loopback.v1",
+    "errors.v1"
   ],
+  "managed_login": {
+    "methods": [0],
+    "custom_loopback_profiles": [
+      {
+        "id": "trae-intl.pkce.v1",
+        "method": 0,
+        "host": "127.0.0.1",
+        "path": "/authorize",
+        "ports": [0],
+        "authorization_origins": ["https://www.trae.ai"],
+        "require_state": false,
+        "code_param": "authCodeInfo",
+        "redirect_param": "auth_callback_url"
+      }
+    ]
+  },
   "origins": [
     "https://www.trae.ai",
     "https://growsg-normal.trae.ai",

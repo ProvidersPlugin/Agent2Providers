@@ -2,11 +2,52 @@
 //! 已输出后绝不重放；流后半正式quota错误返回主机，冷却记账能力未接，不私改账号状态。
 
 use super::{
-    account, client, credentials, endpoints, errors, events::Decoder, headers, models, payload,
-    refresh, stream::Output, util,
+    account, client, credentials, device, endpoints, errors, events::Decoder, headers, models,
+    payload, refresh, stream::Output, util,
 };
-use agent2api_wasm_sdk::{self as sdk, http, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, http, json, state::Scope, Error, Result, Value};
 use sha2::Digest;
+
+const SHAPE_KEY: &str = "chat-device-shape";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceShapeMode {
+    Default,
+    Shaped,
+    Rejected,
+}
+
+fn load_shape_mode(secret: &Value) -> DeviceShapeMode {
+    let Ok(state) = sdk::state::get(Scope::Account, SHAPE_KEY, 1) else {
+        return DeviceShapeMode::Default;
+    };
+    if !state.compatible || state.value["binding"] != credentials::binding(secret) {
+        return DeviceShapeMode::Default;
+    }
+    match state.value["mode"].as_str() {
+        Some("shaped") => DeviceShapeMode::Shaped,
+        Some("rejected") => DeviceShapeMode::Rejected,
+        _ => DeviceShapeMode::Default,
+    }
+}
+
+fn save_shape_mode(secret: &Value, mode: &str) {
+    if let Ok(old) = sdk::state::get(Scope::Account, SHAPE_KEY, 1) {
+        if old.compatible {
+            let _ = sdk::state::compare_exchange(
+                Scope::Account,
+                SHAPE_KEY,
+                1,
+                old.revision,
+                json!({
+                    "binding": credentials::binding(secret),
+                    "mode": mode,
+                }),
+                0,
+            );
+        }
+    }
+}
 
 struct HashWriter<'a>(&'a mut sha2::Sha256);
 
@@ -146,14 +187,30 @@ pub fn forward(mut params: Value) -> Result<()> {
             }
             Err(error) => return Err(error),
         };
+        let mut try_shaped = false;
+        let mut stored_4011: Option<Error> = None;
         loop {
             let secret = credentials::parse(&record["secret"])?;
             account::unchanged(&record["secret"])?;
+            let shape_mode = load_shape_mode(&secret);
+            let derived = if device::is_old_shape(&secret) && shape_mode != DeviceShapeMode::Rejected
+            {
+                device::chat_device_secret(&secret)
+            } else {
+                None
+            };
+            let using_shaped =
+                derived.is_some() && (try_shaped || shape_mode == DeviceShapeMode::Shaped);
+            let active_secret = if using_shaped {
+                derived.as_ref().unwrap_or(&secret)
+            } else {
+                &secret
+            };
             let response = http::open(
                 "POST",
                 &format!("{}{}", endpoints::AGENT, endpoints::CHAT),
-                headers::chat(&secret, true)?,
-                Some(body),
+                headers::chat_with_client(active_secret, true, route.ide_client)?,
+                Some(&body),
             )
             .map_err(errors::transport)?;
             let status = response.status;
@@ -178,6 +235,9 @@ pub fn forward(mut params: Value) -> Result<()> {
                 }
             };
             if output.started || output.observed_tools() {
+                if using_shaped && shape_mode != DeviceShapeMode::Shaped {
+                    save_shape_mode(&secret, "shaped");
+                }
                 if result.is_ok() {
                     let _ = models::remember(&record["secret"], &model, &route);
                 }
@@ -185,12 +245,34 @@ pub fn forward(mut params: Value) -> Result<()> {
             }
             match result {
                 Ok(()) => {
+                    if using_shaped && shape_mode != DeviceShapeMode::Shaped {
+                        save_shape_mode(&secret, "shaped");
+                    }
                     let _ = models::remember(&record["secret"], &model, &route);
                     return Ok(());
+                }
+                Err(error)
+                    if error.upstream_code == Some(4011)
+                        && !using_shaped
+                        && !try_shaped
+                        && derived.is_some() =>
+                {
+                    // 旧 16 位/UUID 形态凭据遇到 4011：不改持久化凭据，切稳定 15/64 派生设备重试一次。
+                    stored_4011 = Some(error);
+                    try_shaped = true;
+                }
+                Err(error)
+                    if using_shaped && error.code.as_deref() == Some("trae_session_expired") =>
+                {
+                    // 派生设备遇到 1001/鉴权拒绝：该令牌强绑定原设备，停止派生并恢复原始 4011。
+                    save_shape_mode(&secret, "rejected");
+                    return Err(stored_4011.unwrap_or(error));
                 }
                 Err(error) if error.code.as_deref() == Some("trae_session_expired") && !renewed => {
                     record = refresh::ensure(true, Some(&record["secret"]))?;
                     renewed = true;
+                    try_shaped = false;
+                    stored_4011 = None;
                     if !models::for_chat(&record, &model)?.contains(&route) {
                         return Err(Error::http(
                             409,

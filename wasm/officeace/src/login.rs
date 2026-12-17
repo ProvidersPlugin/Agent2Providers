@@ -227,50 +227,75 @@ pub fn poll(params: &Value) -> Result<Value> {
     if !save(&old, working.clone())? {
         return Ok(pending());
     }
-    let reserved = load()?;
+    let mut reserved = load()?;
     if reserved.value["lease"] != lease {
         return Ok(failed("OfficeAce 登录已取消或更新"));
     }
-    let result = advance(&mut working);
-    let current = load()?;
-    if current.revision != reserved.revision || current.value["lease"] != lease {
-        return Ok(failed("OfficeAce 登录已取消或更新，未保存返回的凭据"));
+    for _ in 0..6 {
+        let result = advance(&mut working);
+        let current = load()?;
+        if current.revision != reserved.revision || current.value["lease"] != lease {
+            return Ok(failed("OfficeAce 登录已取消或更新，未保存返回的凭据"));
+        }
+        match result {
+            Ok(Some(account)) => {
+                if !save(
+                    &reserved,
+                    json!({ "phase": "done", "account": account, "expiresAt": working["expiresAt"] }),
+                )? {
+                    return Ok(failed("OfficeAce 登录已取消，未添加账号"));
+                }
+                return Ok(sdk::login::done(account));
+            }
+            Ok(None) => {
+                let phase = working["phase"].as_str().unwrap_or("").to_string();
+                if matches!(phase.as_str(), "waiting" | "consent") {
+                    working["busyUntil"] = json!(0);
+                    let interval = working["intervalMs"]
+                        .as_i64()
+                        .unwrap_or(INTERVAL)
+                        .clamp(INTERVAL, MAX_INTERVAL);
+                    // 正常间隔由宿主轮询节拍控制，仅在触发退避时写入 nextAt，避免时钟误差跳过整拍。
+                    working["nextAt"] = if phase == "waiting" && interval > INTERVAL {
+                        json!(sdk::now().saturating_add(interval))
+                    } else {
+                        json!(0)
+                    };
+                    if !save(&reserved, working.clone())? {
+                        return Ok(failed("OfficeAce 登录已取消"));
+                    }
+                    return Ok(if phase == "consent" {
+                        confirmation(&working)
+                    } else {
+                        pending()
+                    });
+                }
+                working["busyUntil"] = json!(sdk::now().saturating_add(120_000));
+                working["nextAt"] = json!(0);
+                if !save(&reserved, working.clone())? {
+                    return Ok(failed("OfficeAce 登录已取消"));
+                }
+                reserved = load()?;
+                if reserved.value["lease"] != lease {
+                    return Ok(failed("OfficeAce 登录已取消或更新"));
+                }
+            }
+            Err(mut error) => {
+                errors::redact(&mut error, &working);
+                save(
+                    &reserved,
+                    json!({ "phase": "failed", "message": error.message, "expiresAt": working["expiresAt"] }),
+                )?;
+                return Ok(failed(&error.message));
+            }
+        }
     }
-    match result {
-        Ok(Some(account)) => {
-            if !save(
-                &reserved,
-                json!({ "phase": "done", "account": account, "expiresAt": working["expiresAt"] }),
-            )? {
-                return Ok(failed("OfficeAce 登录已取消，未添加账号"));
-            }
-            Ok(sdk::login::done(account))
-        }
-        Ok(None) => {
-            working["busyUntil"] = json!(0);
-            let interval = working["intervalMs"]
-                .as_i64()
-                .unwrap_or(INTERVAL)
-                .clamp(INTERVAL, MAX_INTERVAL);
-            working["nextAt"] = json!(sdk::now().saturating_add(interval));
-            if !save(&reserved, working.clone())? {
-                return Ok(failed("OfficeAce 登录已取消"));
-            }
-            if working["phase"] == "consent" {
-                Ok(confirmation(&working))
-            } else {
-                Ok(pending())
-            }
-        }
-        Err(mut error) => {
-            errors::redact(&mut error, &working);
-            save(
-                &reserved,
-                json!({ "phase": "failed", "message": error.message, "expiresAt": working["expiresAt"] }),
-            )?;
-            Ok(failed(&error.message))
-        }
+    working["busyUntil"] = json!(0);
+    working["nextAt"] = json!(0);
+    if !save(&reserved, working)? {
+        return Ok(failed("OfficeAce 登录已取消"));
     }
+    Ok(pending())
 }
 
 fn backoff(working: &mut Value) {

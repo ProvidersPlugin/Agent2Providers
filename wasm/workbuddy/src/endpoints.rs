@@ -11,8 +11,8 @@ pub const COS: &str = "https://acc-1258344699.cos.accelerate.myqcloud.com";
 pub const STATIC: &str = "https://static.workbuddy.cn";
 pub const HELPER: &str = "desktop.credentials.workbuddy.v1";
 pub const AUTH: &str = "/v2/plugin";
-pub const VERSION: &str = "5.9.3";
-pub const UA: &str = "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0";
+pub const VERSION: &str = "5.13.1";
+pub const UA: &str = "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0";
 pub const MAX_CREDENTIALS: usize = 256 * 1024;
 
 // 宿主在唯一对话投递前检查固定官方入口；地址候选不改变域名、TLS或原代理出口。

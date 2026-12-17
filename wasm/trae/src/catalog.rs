@@ -18,12 +18,14 @@ pub const LEGACY_SUFFIX: &str = "-solo";
 pub const LEGACY_MAX_SUFFIX: &str = "-solo-max";
 /// 新 Max 变体后缀：`<config>-max`。基础模型保持 dev 档，Max 必须显式选择。
 pub const MAX_SUFFIX: &str = "-max";
-pub const CHAT_FUNCTIONS: [&str; 7] = [
+pub const CHAT_FUNCTIONS: [&str; 9] = [
     "chat_v3",
     "solo_work_lite",
     "solo_agent",
     "solo_agent_lite",
     "solo_coder",
+    "builder_v3",
+    "builder",
     "solo_work_remote",
     "solo_agent_remote",
 ];
@@ -38,6 +40,8 @@ pub struct Route {
     #[serde(default)]
     pub supports_images: Option<bool>,
     pub reasoning: Vec<String>,
+    #[serde(default)]
+    pub ide_client: bool,
 }
 
 impl Route {
@@ -434,6 +438,10 @@ fn route_for(
             })
             .map(reasoning_levels)
             .unwrap_or_else(|| reasoning_levels(entry)),
+        ide_client: entry
+            .get("__ide_client")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 

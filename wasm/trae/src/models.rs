@@ -66,31 +66,31 @@ pub fn list(params: &Value) -> Result<Value> {
     })
 }
 
-fn request(path: &str, body: &Value, secret: &Value) -> Result<Value> {
+fn request(path: &str, body: &Value, secret: &Value, use_ide_client: bool) -> Result<Value> {
     client::post(
         &format!("{}{path}", endpoints::AGENT),
-        headers::chat(secret, false)?,
+        headers::chat_with_client(secret, false, use_ide_client)?,
         body,
     )?
     .accepted()
 }
 
 fn fetch(secret: &Value) -> Result<Catalog> {
-    let checked_request = |path: &str, body: &Value, secret: &Value| {
+    let checked_request = |path: &str, body: &Value, secret: &Value, use_ide_client: bool| {
         let current = credentials::parse(&account::current()?["secret"])?;
         if credentials::binding(&current) != credentials::binding(secret) {
             return Err(
                 Error::http(409, "Trae 模型目录读取期间凭据已变化").with_code("local_precondition")
             );
         }
-        request(path, body, secret)
+        request(path, body, secret, use_ide_client)
     };
     let body = json!({ "functions": CHAT_FUNCTIONS, "agent_type": "",
         "current_config_info": { "config_name": "", "is_custom_model": false }, "mode_type": 0,
         "access_type": 0, "ab_force_vids": "", "ab_autotest_advanced_mode": 0, "show_custom_model": true });
     let mut received = false;
     let mut last_failure = None;
-    let mut groups = match checked_request(endpoints::BATCH_MODELS, &body, secret) {
+    let mut groups = match checked_request(endpoints::BATCH_MODELS, &body, secret, false) {
         Ok(value) => {
             received = value
                 .get("function_configs")
@@ -121,7 +121,7 @@ fn fetch(secret: &Value) -> Result<Catalog> {
         }
         let body = json!({ "function": function, "config_names": null, "need_prompt": false,
             "current_config_info": null, "poly_prompt": true, "mode_type": null, "agent_type": null });
-        match checked_request(endpoints::MODELS, &body, secret) {
+        match checked_request(endpoints::MODELS, &body, secret, false) {
             Ok(value) => {
                 if let Some(entries) = catalog::single_entries(&value) {
                     received = true;
@@ -136,12 +136,55 @@ fn fetch(secret: &Value) -> Result<Catalog> {
             }
         }
     }
+    // 补拉 3.4.30 IDE 客户端专属目录：仅追加 SOLO 目录中不存在的模型并标记 ide_client，
+    // 转发这些模型时自动切 3.4.30 请求头，不影响既有 SOLO 模型；失败时静默忽略。
+    if let Ok(ide_value) = checked_request(endpoints::BATCH_MODELS, &body, secret, true) {
+        let mut own_configs = std::collections::HashSet::new();
+        for group in &groups {
+            for entry in group["config_info_list"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let name = util::text(entry, &["config_name"]).to_lowercase();
+                if !name.is_empty() {
+                    own_configs.insert(name);
+                }
+            }
+        }
+        for ide_group in catalog::function_groups(&ide_value) {
+            let function = util::text(&ide_group, &["function"]);
+            if function.is_empty() {
+                continue;
+            }
+            let extra: Vec<Value> = ide_group["config_info_list"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| {
+                    let name = util::text(entry, &["config_name"]).to_lowercase();
+                    !name.is_empty() && !own_configs.contains(&name)
+                })
+                .map(|entry| {
+                    let mut cloned = entry.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        obj.insert("__ide_client".to_string(), json!(true));
+                    }
+                    cloned
+                })
+                .collect();
+            if !extra.is_empty() {
+                received = true;
+                groups.push(json!({ "function": function, "config_info_list": extra }));
+            }
+        }
+    }
     let total: usize = groups
         .iter()
         .filter_map(|g| g["config_info_list"].as_array())
         .map(Vec::len)
         .sum();
-    if groups.len() > 32 || total > 4096 {
+    if groups.len() > 64 || total > 4096 {
         return Err(Error::http(502, "Trae 模型目录超过受控大小"));
     }
     let catalog = catalog::parse(&groups);

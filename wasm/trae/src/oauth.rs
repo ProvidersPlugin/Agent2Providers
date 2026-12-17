@@ -12,8 +12,8 @@ pub fn context(variant: &str, callback: &str) -> Result<Value> {
     value["verifier"] = json!(verifier);
     value["challenge"] = json!(util::b64url(&Sha256::digest(verifier.as_bytes())));
     value["trace"] = json!(util::uuid()?);
-    value["machineId"] = json!(util::uuid()?);
-    value["deviceId"] = json!(util::digits(16)?);
+    value["machineId"] = json!(util::random_hex(32)?);
+    value["deviceId"] = json!(util::digits(15)?);
     value["platform"] = json!(headers::platform()?);
     value["callback"] = json!(callback);
     value["variant"] = json!(variant);

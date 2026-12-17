@@ -63,11 +63,15 @@ pub fn digits(length: usize) -> Result<String> {
     let mut out = String::new();
     for _ in 0..16 {
         for byte in random(32)? {
-            if byte < 250 {
-                out.push(char::from(b'0' + byte % 10));
-                if out.len() == length {
-                    return Ok(out);
+            if out.is_empty() {
+                if byte < 252 {
+                    out.push(char::from(b'1' + byte % 9));
                 }
+            } else if byte < 250 {
+                out.push(char::from(b'0' + byte % 10));
+            }
+            if out.len() == length {
+                return Ok(out);
             }
         }
     }

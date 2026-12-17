@@ -1,9 +1,21 @@
 //! 主动标准Chat SSE；协议转换由SDK持有，必须真实DONE，完整保留工具/思考/usage。
 //! 流开始后的额度换号和错误元数据传递仍依赖宿主，包内不能回滚已下发文本。
-use super::{catalog, errors, headers, network, normalize, reasoning, session};
+use super::{catalog, errors, headers, network, normalize, reasoning, session, unflag};
 use agent2api_wasm_sdk::{
     self as sdk, json, protocol::Converter, sse::SseDecoder, Error, Result, Value,
 };
+
+fn is_custom_model(model: &str) -> bool {
+    model.starts_with("custom:") || model.starts_with("custom-local:")
+}
+
+fn is_error_response(response: &agent2api_wasm_sdk::http::Response) -> bool {
+    !(200..300).contains(&response.status)
+        || response
+            .header_values("content-type")
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains("application/json"))
+}
 
 pub fn forward(mut params: Value) -> Result<()> {
     let current = session::ensure(false)?;
@@ -21,13 +33,20 @@ pub fn forward(mut params: Value) -> Result<()> {
     }
     // 轮次摘要必须取归一化之前的原始入站消息：归一化会改写角色与图片形态，
     // 也会补系统提示；拿它算摘要会改变同一会话的轮次标识。
-    let chat_headers = headers::conversation(&current.secret, &params, &params["body"])?;
+    let mut chat_headers = headers::conversation(&current.secret, &params, &params["body"])?;
+    if is_custom_model(&model) {
+        if let Some(obj) = chat_headers.as_object_mut() {
+            obj.remove("X-Private-Data");
+            obj.remove("X-Agent-Intent");
+        }
+    }
     // 正文从入站参数里移交出去：整条出站链路只保留这一份，不再复制。
     let mut body = match params.as_object_mut().and_then(|object| object.remove("body")) {
         Some(body) => body,
         None => return Err(Error::http(400, "WorkBuddy请求体必须为对象")),
     };
     let report = normalize::normalize_outbound(&mut body, &current.secret);
+    unflag::unflag_messages(&mut body);
     body["model"] = json!(model);
     body["stream"] = json!(true);
     let _ = (report.notable(), report.describe());
@@ -45,29 +64,97 @@ pub fn forward(mut params: Value) -> Result<()> {
     {
         messages.insert(
             0,
-            json!({ "role": "system", "content": "你是一个得力助手" }),
+            json!({ "role": "system", "content": unflag::DEFAULT_SYSTEM }),
         );
     }
-    // 正文走分片资源通道：不再生成整份 JSON 字符串与 base64 信封。
+
+    let sys_key = unflag::system_key(&body);
+    let cached_mode = sys_key
+        .as_deref()
+        .map(unflag::load_mode)
+        .unwrap_or(unflag::PromptMode::Default);
+    let mut tried_comma = false;
+    let mut tried_moved = false;
+    match cached_mode {
+        unflag::PromptMode::Comma => {
+            let _ = unflag::comma_pause(&mut body);
+            tried_comma = true;
+        }
+        unflag::PromptMode::Moved => {
+            let _ = unflag::system_as_user(&mut body);
+            tried_comma = true;
+            tried_moved = true;
+        }
+        unflag::PromptMode::Default => {}
+    }
+
+    let endpoint = current.endpoint()?;
     let mut response = network::open_chat(
-        &current.endpoint()?,
+        &endpoint,
         "/v2/chat/completions",
-        chat_headers,
+        chat_headers.clone(),
         &body,
     )?;
-    if !(200..300).contains(&response.status)
-        || response
-            .header_values("content-type")
-            .iter()
-            .any(|s| s.to_ascii_lowercase().contains("application/json"))
-    {
-        let reply = network::read(response, 1024 * 1024)?;
+    if is_error_response(&response) {
+        let mut reply = network::read(response, 1024 * 1024)?;
+        if unflag::is_unapproved_channel(reply.status, &reply.value) {
+            if !tried_comma {
+                let (changed, touched_system) = unflag::comma_pause(&mut body);
+                tried_comma = true;
+                if changed {
+                    let retry_resp = network::open_chat(
+                        &endpoint,
+                        "/v2/chat/completions",
+                        chat_headers.clone(),
+                        &body,
+                    )?;
+                    if !is_error_response(&retry_resp) {
+                        if touched_system {
+                            if let Some(key) = sys_key.as_deref() {
+                                unflag::save_mode(key, unflag::PromptMode::Comma);
+                            }
+                        }
+                        response = retry_resp;
+                        return stream_response(response, &current, &model);
+                    }
+                    reply = network::read(retry_resp, 1024 * 1024)?;
+                }
+            }
+            if !tried_moved && unflag::is_unapproved_channel(reply.status, &reply.value) {
+                tried_moved = true;
+                if unflag::system_as_user(&mut body) {
+                    let retry_resp = network::open_chat(
+                        &endpoint,
+                        "/v2/chat/completions",
+                        chat_headers,
+                        &body,
+                    )?;
+                    if !is_error_response(&retry_resp) {
+                        if let Some(key) = sys_key.as_deref() {
+                            unflag::save_mode(key, unflag::PromptMode::Moved);
+                        }
+                        response = retry_resp;
+                        return stream_response(response, &current, &model);
+                    }
+                    reply = network::read(retry_resp, 1024 * 1024)?;
+                }
+            }
+        }
+        let _ = (tried_comma, tried_moved);
         return Err(errors::upstream(
             reply.status,
             &reply.value,
             &current.secrets(),
         ));
     }
+    stream_response(response, &current, &model)
+}
+
+fn stream_response(
+    mut response: agent2api_wasm_sdk::http::Response,
+    current: &session::Session,
+    model: &str,
+) -> Result<()> {
     let mut converter = Converter::new("chat", &model)?;
     let mut decoder = SseDecoder::default();
     let mut started = false;

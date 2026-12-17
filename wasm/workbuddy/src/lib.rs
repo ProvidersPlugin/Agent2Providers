@@ -23,6 +23,7 @@ mod refresh_identity;
 mod search;
 mod session;
 mod tasks;
+mod unflag;
 mod util;
 mod web_session;
 

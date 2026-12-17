@@ -22,6 +22,7 @@ mod reasoning;
 mod refresh_identity;
 mod search;
 mod session;
+mod unflag;
 mod util;
 mod web_session;
 

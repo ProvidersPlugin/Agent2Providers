@@ -204,16 +204,49 @@ fn emit(event: &str, secrets: &[&str], started: &mut bool, done: &mut bool) -> R
     }
     let value: Value =
         serde_json::from_str(event).map_err(|_| Error::http(502, "WorkBuddy流式JSON无效"))?;
-    if errors::failed(200, &value) {
-        return Err(errors::upstream(200, &value, secrets));
-    }
-    if !value["choices"].is_array() && !value["usage"].is_object() {
-        return Err(Error::http(502, "WorkBuddy流缺少choices或usage"));
-    }
+    validate_chunk(&value, secrets)?;
     if !*started {
         sdk::stream_head(200)?;
         *started = true;
     }
     // 是否剥除纯换行由宿主开关消费sse_strip_newline_chunks，不能在包内无条件吞帧。
     sdk::stream_event(&value)
+}
+
+fn validate_chunk(value: &Value, secrets: &[&str]) -> Result<()> {
+    if errors::failed(200, value) {
+        return Err(errors::upstream(200, value, secrets));
+    }
+    // 有些失败帧只有 finish_reason，不能据此推断限额或凭据状态。
+    if value["choices"].as_array().is_some_and(|choices| {
+        choices.iter().any(|choice| choice["finish_reason"] == "error")
+    }) {
+        return Err(Error::http(502, "WorkBuddy流异常结束"));
+    }
+    if !value["choices"].is_array() && !value["usage"].is_object() {
+        return Err(Error::http(502, "WorkBuddy流缺少choices或usage"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_finish_without_an_upstream_code_is_a_stream_failure() {
+        let frame = json!({"choices": [{"finish_reason": "stop"}, {"finish_reason": "error"}]});
+        let err = validate_chunk(&frame, &[]).unwrap_err();
+        assert_eq!(err.status, Some(502));
+        assert_eq!(err.upstream_code, None);
+    }
+
+    #[test]
+    fn accepts_normal_chunks_and_usage() {
+        for reason in [None, Some("stop"), Some("length"), Some("tool_calls")] {
+            let frame = json!({"choices": [{"finish_reason": reason}]});
+            validate_chunk(&frame, &[]).unwrap();
+        }
+        validate_chunk(&json!({"usage": {"total_tokens": 9}}), &[]).unwrap();
+    }
 }

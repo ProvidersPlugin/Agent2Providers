@@ -400,6 +400,7 @@ fn preview_once(snapshot: &account::Snapshot) -> Result<Value> {
             }
         }
         Err(error) if is_fatal_source(&error) => return Err(error),
+        Err(error) if matches!(error.status, Some(404 | 410)) => {}
         Err(error) => {
             notices.push(format!("客户端任务查询失败：{}", error.message));
             first_error.get_or_insert(error);
@@ -542,7 +543,13 @@ fn claim_login_active(id: &str, today: &str, snapshot: &account::Snapshot, ledge
 }
 
 fn claim_client_task(id: &str, task_id: &str, today: &str, snapshot: &account::Snapshot, ledger: &mut Value) -> Result<Value> {
-    let tasks = fetch_client_tasks(&snapshot.secret)?;
+    let tasks = match fetch_client_tasks(&snapshot.secret) {
+        Ok(tasks) => tasks,
+        Err(error) if matches!(error.status, Some(404 | 410)) => {
+            return Ok(outcome_json(id, "inactive", None, "当前客户端任务接口已下线"));
+        }
+        Err(error) => return Err(error),
+    };
     let Some(task) = tasks.iter().find(|t| client_task_id(t) == task_id && t["display"] != false) else {
         return Ok(outcome_json(id, "inactive", None, "当前客户端任务列表未开启此任务"));
     };
@@ -562,6 +569,12 @@ fn claim_client_task(id: &str, task_id: &str, today: &str, snapshot: &account::S
     set_claim_state(snapshot, ledger, id, "confirming", Some(today))?;
 
     let reply = client::request("POST", TASK_COMPLETE, &account::access(&snapshot.secret), Some(&json!({ "task_id": task_id })), "客户端任务领取");
+    if let Ok(ref res) = reply {
+        if matches!(res.status, 404 | 410) {
+            clear_claim_state(snapshot, ledger, id)?;
+            return Ok(outcome_json(id, "inactive", None, "当前客户端任务领取接口已下线"));
+        }
+    }
     handle_task_reply(id, reply, snapshot, ledger, |s, claims| {
         let latest_tasks = fetch_client_tasks(&s.secret)?;
         let current = latest_tasks.iter().find(|t| client_task_id(t) == task_id);

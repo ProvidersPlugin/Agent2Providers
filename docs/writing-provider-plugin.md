@@ -240,6 +240,12 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
+### 2026-12（3.7.3 之后）：`desktop.launch.v1` 新增 `presence_file` 标记文件存储与 `keyring` 清空支持
+
+- **变更内容**：主程序 `desktop_launch.clients[].resources[].storage` 新增 `"kind": "presence_file"`（受安全路径校验约束，上限 4 KiB，支持 Windows 与 Linux，按布尔值原子创建空文件或删除，并纳入加密备份与 CAS 回滚），同时 `"kind": "keyring"` 在 `desktop.launch.prepare` 中新增支持传入 `null` 清空指定 Windows 凭据条目（含备份还原）。官方 `wasm/antigravity` 同步适配 Antigravity 2.41+ 双槽位统一登录机制，切号时清理 `~/.gemini/antigravity-unified-session` 标记文件及 `gemini:antigravity-unified` 统一槽位凭据。
+- **生效版本**：主程序 `3.7.3` 之后的发布版本、更新后的 `agent2api-wasm-antigravity` 与内置「Agent2API 插件制作」Skill（`1.0.11`）。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 不变）；使用 `presence_file` 或向 `keyring` 传 `null` 的新版插件在 `<= 3.7.3` 的旧版主程序上会被校验拒绝，更新插件前请先升级主程序。
+
 ### 2026-12（3.6.11 之后）：`wasm.json` 新增静态关键词替换规则声明（`sanitize_rules`）
 
 - **变更内容**：`wasm.json` 新增可选字段 `sanitize_rules`（无需新增 `requires` 能力），允许提供商插件静态声明专属出站关键词替换规则（单插件最多 32 条，`pattern` / `replacement` 各最多 1024 字符，支持 `literal` / `regex`、正则删除重复清理与 `roles` 角色限定）。插件规则仅对该插件自身生效，受全局「关键词替换」开关控制；用户可在「设置 → 安全 → 关键词替换 → 插件自带规则」按来源查看、启停、编辑、删除或一键恢复默认，用户删改不会被插件升级或重启覆盖，卸载插件时自动清理。

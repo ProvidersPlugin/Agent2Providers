@@ -26,7 +26,9 @@
         "hot_switch": {"service_executables":["language_server.exe","language_server_windows_x64.exe"],"respawn_timeout_ms":15000},
         "proxy_launch": {"kind":"chromium_env"},
         "resources": [
-          {"id":"oauth","label":"Antigravity 登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity","username":"antigravity"}}
+          {"id":"oauth","label":"Antigravity 登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity","username":"antigravity"}},
+          {"id":"unified_session","label":"Antigravity 统一登录会话标记","storage":{"kind":"presence_file","location":{"root":"home","path":".gemini/antigravity-unified-session"}}},
+          {"id":"unified_oauth","label":"Antigravity 统一登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity-unified","username":"antigravity-unified"}}
         ]
       },
       {
@@ -73,7 +75,9 @@
         ],
         "identity": {"kind":"authenticode","signers":["Google LLC"]},
         "resources": [
-          {"id":"oauth","label":"Antigravity 登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity","username":"antigravity"}}
+          {"id":"oauth","label":"Antigravity 登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity","username":"antigravity"}},
+          {"id":"unified_session","label":"Antigravity 统一登录会话标记","storage":{"kind":"presence_file","location":{"root":"home","path":".gemini/antigravity-unified-session"}}},
+          {"id":"unified_oauth","label":"Antigravity 统一登录凭证","storage":{"kind":"keyring","target":"gemini:antigravity-unified","username":"antigravity-unified"}}
         ]
       },
       {
@@ -87,7 +91,8 @@
         ],
         "identity": {"kind":"elf_executable"},
         "resources": [
-          {"id":"oauth","label":"Antigravity CLI 登录凭证","storage":{"kind":"json_file","location":{"root":"home","path":".gemini/antigravity-cli/antigravity-oauth-token"},"create":true,"fields":["token","auth_method","id_token","id_token_email"]}}
+          {"id":"oauth","label":"Antigravity CLI 登录凭证","storage":{"kind":"json_file","location":{"root":"home","path":".gemini/antigravity-cli/antigravity-oauth-token"},"create":true,"fields":["token","auth_method","id_token","id_token_email"]}},
+          {"id":"unified_session","label":"Antigravity 统一登录会话标记","storage":{"kind":"presence_file","location":{"root":"home","path":".gemini/antigravity-unified-session"}}}
         ]
       }
     ]

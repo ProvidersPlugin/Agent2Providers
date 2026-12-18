@@ -212,6 +212,12 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 
 ## 8. Protocol Change Log
 
+### After `3.7.3` — `desktop.launch.v1` `presence_file` Storage & Keyring Deletion
+
+- **What changed**: Extended `wasm.json` `desktop_launch.clients[].resources[].storage` with `"kind": "presence_file"` (subject to the existing safe path allowlist, max 4 KiB, supported on Windows and Linux; `desktop.launch.read` exposes a boolean, `desktop.launch.prepare` accepts `true` to create an empty marker file or `false` to delete it, with full CAS locking, encrypted backup, and rollback). Also extended `"kind": "keyring"` in `desktop.launch.prepare` to accept `null` for deleting an alternate Windows Credential Manager slot with full backup/restore. The official `wasm/antigravity` plugin now clears `~/.gemini/antigravity-unified-session` and `gemini:antigravity-unified` when switching Antigravity 2.41+ accounts.
+- **Effective from**: First Agent2API host release after `3.7.3`, paired with updated `agent2api-wasm-antigravity` and built-in Skill `1.0.11`.
+- **Compatibility & migration**: 100% backward-compatible for existing plugins (`protocol: 1`, `abi: 1` unchanged). Plugins declaring `presence_file` or passing `null` to `keyring` are rejected on older hosts (`<= 3.7.3`) — upgrade the Agent2API host before updating the plugin.
+
 ### After `3.6.11` — Static Outbound Keyword Replacement Rules in `wasm.json` (`sanitize_rules`)
 
 - **What changed**: Added optional static `sanitize_rules` array in `wasm.json` (no extra `requires` capability needed; up to 32 rules per plugin, `pattern` / `replacement` up to 1024 chars each, supporting `literal` / `regex`, regex-deletion `repeat`, and `roles` scoping). Rules apply strictly to the declaring plugin's own provider only (under the global Keyword Replacement switch); users can inspect, toggle, edit, delete, or restore defaults per plugin in **Settings → Security → Keyword Replacement**, and user overrides persist across plugin upgrades/restarts and are cleaned up on uninstall.

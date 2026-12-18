@@ -1,14 +1,16 @@
-//! WorkBuddy 通道敏感指纹最小改写与 11-128 两级自动重试兜底（对标 magpie workbuddy 0.2.75）。
+//! WorkBuddy 通道敏感指纹出站前改写与 11-128 两级自动重试兜底（兼容新旧宿主防重放约束）。
 //!
 //! 1. 出站前对所有消息角色执行最小改写（FLAGGED），覆盖 system / user / assistant 中的已知客户端指纹；
-//! 2. 服务端仍返回 400 unapproved channel 时，先尝试在 system / assistant 开场身份句插入逗号（comma_pause），
-//!    再不行则将 system 提示词包入 <instructions> 移至首条 user 消息（system_as_user），并按系统提示摘要记住策略。
+//! 2. 服务端仍返回 400 / 11128 unapproved channel 时，先尝试在 system / assistant 开场身份句插入逗号（comma_pause），
+//!    再不行则将 system 提示词包入 <instructions> 移至首条 user 消息（system_as_user），并按系统提示摘要记住策略；
+//! 3. 若旧版宿主因单次出口防重放拦截了调用内重试，则捕获 request_replay_blocked、记住升级策略供后续请求生效，
+//!    并将原始上游 400 错误返回宿主，避免对外暴露 502 request_replay_blocked。
 
 use super::{errors, util};
 use agent2api_wasm_sdk::{
     json,
     state::{self, Scope},
-    Value,
+    Error, Value,
 };
 
 pub const DEFAULT_SYSTEM: &str = "You are a helpful AI assistant.";
@@ -48,7 +50,23 @@ pub fn is_unapproved_channel(status: u16, body: &Value) -> bool {
     if msg.contains("first message is not system prompt") {
         return false;
     }
-    msg.contains("unapproved channel") || msg.contains("illegal api invocation")
+    errors::code(body) == Some(11_128)
+        || msg.contains("unapproved channel")
+        || msg.contains("illegal api invocation")
+}
+
+/// 判断本次重试失败是否源于宿主的单次出口防重放拦截。
+pub fn is_replay_blocked(error: &Error) -> bool {
+    error.code.as_deref() == Some("request_replay_blocked")
+}
+
+/// 当 comma_pause 后的调用内重发被旧版宿主防重放拦截时，确定应写入缓存供下次请求生效的策略。
+pub fn fallback_mode_after_comma(touched_system: bool) -> PromptMode {
+    if touched_system {
+        PromptMode::Comma
+    } else {
+        PromptMode::Moved
+    }
 }
 
 /// 提取系统提示词摘要键；为空或本身已是默认占位句时返回 None。
@@ -205,13 +223,8 @@ pub fn unflag_text(input: &str) -> String {
     out = replace_ascii_ci(&out, mb_from, "Main branch (usually the base for PRs)");
     // Codex CLI 开源声明指纹
     out = replace_codex_open_source(&out);
-    // Codex CLI 身份句
-    let cx_from = concat!("You are a coding agent running in the ", "Codex CLI, a terminal-based coding assistant.");
-    out = replace_ascii_ci(
-        &out,
-        cx_from,
-        "You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant.",
-    );
+    // Codex CLI 身份句（含上游规则已替换为 Codex CLI tool 的变体；位于开头时补安全前缀）
+    out = replace_codex_identity(&out);
     // DeepSeek Harness 身份句与 Web GUI 句
     out = replace_dsh_opener(&out);
     out = replace_dsh_web_gui(&out);
@@ -291,6 +304,53 @@ fn replace_codex_open_source(input: &str) -> String {
         } else {
             out.push_str("The Codex CLI is an open source project led by OpenAI.");
         }
+        pos = end;
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn replace_codex_identity(input: &str) -> String {
+    let raw = concat!(
+        "you are a coding agent running in the ",
+        "codex cli, a terminal-based coding assistant."
+    );
+    let with_tool = concat!(
+        "you are a coding agent running in the ",
+        "codex cli tool, a terminal-based coding assistant."
+    );
+    let safe_body =
+        "You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant.";
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains(raw) && !lower.contains(with_tool) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + DEFAULT_SYSTEM.len() + 16);
+    let mut pos = 0;
+    while pos < input.len() {
+        let next_raw = lower[pos..].find(raw).map(|rel| (pos + rel, raw.len()));
+        let next_tool = lower[pos..]
+            .find(with_tool)
+            .map(|rel| (pos + rel, with_tool.len()));
+        let found = match (next_raw, next_tool) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        let Some((start, len)) = found else {
+            break;
+        };
+        let end = start + len;
+        if !input.is_char_boundary(start) || !input.is_char_boundary(end) {
+            out.push_str(&input[pos..]);
+            return out;
+        }
+        out.push_str(&input[pos..start]);
+        let at_start = input[..start].trim().is_empty();
+        if at_start {
+            out.push_str(DEFAULT_SYSTEM);
+            out.push(' ');
+        }
+        out.push_str(safe_body);
         pos = end;
     }
     out.push_str(&input[pos..]);
@@ -599,5 +659,60 @@ mod tests {
             body["messages"][1]["content"],
             "<instructions>\nYou are a coding agent, running on MyHarness.\n</instructions>\n\nhello"
         );
+    }
+
+    #[test]
+    fn unflag_prefixes_leading_codex_identity_and_is_idempotent() {
+        let raw = "You are a coding agent running in the Codex CLI, a terminal-based coding assistant.\nMore rules.";
+        let expected = "You are a helpful AI assistant. You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant.\nMore rules.";
+        assert_eq!(unflag_text(raw), expected);
+        // 再次执行不重复拼接前缀
+        assert_eq!(unflag_text(&expected), expected);
+
+        // 已被宿主关键词规则改写为 Codex CLI tool 但仍位于开头时，同样补安全前缀
+        let already_tool = "You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant.";
+        assert_eq!(
+            unflag_text(already_tool),
+            "You are a helpful AI assistant. You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant."
+        );
+
+        // 不在开头时不重复插入安全前缀，仅做最小改写
+        let prefixed = "You are a helpful AI assistant. You are a coding agent running in the Codex CLI, a terminal-based coding assistant.";
+        assert_eq!(
+            unflag_text(prefixed),
+            "You are a helpful AI assistant. You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant."
+        );
+        // 已被新版宿主脱敏规则改写为安全身份句时保持原样
+        let host_v373 = "You are a helpful AI assistant and coding agent, a terminal-based coding assistant.";
+        assert_eq!(unflag_text(host_v373), host_v373);
+    }
+
+    #[test]
+    fn unapproved_channel_detection_and_replay_block_fallback() {
+        let err_11128 = json!({
+            "code": 11128,
+            "msg": "Illegal API invocation from an unapproved channel"
+        });
+        assert!(is_unapproved_channel(400, &err_11128));
+        assert!(!is_unapproved_channel(502, &err_11128));
+
+        let err_hyphen = json!({
+            "code": "11-128",
+            "msg": "blocked by security policy"
+        });
+        assert!(is_unapproved_channel(400, &err_hyphen));
+
+        let err_not_sys = json!({
+            "code": 11128,
+            "msg": "first message is not system prompt"
+        });
+        assert!(!is_unapproved_channel(400, &err_not_sys));
+
+        let blocked = Error::http(502, "blocked").with_code("request_replay_blocked");
+        let other = Error::http(502, "timeout").with_code("timeout");
+        assert!(is_replay_blocked(&blocked));
+        assert!(!is_replay_blocked(&other));
+        assert_eq!(fallback_mode_after_comma(true), PromptMode::Comma);
+        assert_eq!(fallback_mode_after_comma(false), PromptMode::Moved);
     }
 }

@@ -73,23 +73,23 @@ pub fn forward(mut params: Value) -> Result<()> {
         .as_deref()
         .map(unflag::load_mode)
         .unwrap_or(unflag::PromptMode::Default);
-    let mut tried_comma = false;
-    let mut tried_moved = false;
+    let tried_comma = matches!(
+        cached_mode,
+        unflag::PromptMode::Comma | unflag::PromptMode::Moved
+    );
+    let tried_moved = matches!(cached_mode, unflag::PromptMode::Moved);
     match cached_mode {
         unflag::PromptMode::Comma => {
             let _ = unflag::comma_pause(&mut body);
-            tried_comma = true;
         }
         unflag::PromptMode::Moved => {
             let _ = unflag::system_as_user(&mut body);
-            tried_comma = true;
-            tried_moved = true;
         }
         unflag::PromptMode::Default => {}
     }
 
     let endpoint = current.endpoint()?;
-    let mut response = network::open_chat(
+    let response = network::open_chat(
         &endpoint,
         "/v2/chat/completions",
         chat_headers.clone(),
@@ -98,49 +98,64 @@ pub fn forward(mut params: Value) -> Result<()> {
     if is_error_response(&response) {
         let mut reply = network::read(response, 1024 * 1024)?;
         if unflag::is_unapproved_channel(reply.status, &reply.value) {
+            let mut replay_blocked = false;
             if !tried_comma {
                 let (changed, touched_system) = unflag::comma_pause(&mut body);
-                tried_comma = true;
                 if changed {
-                    let retry_resp = network::open_chat(
+                    match network::open_chat(
                         &endpoint,
                         "/v2/chat/completions",
                         chat_headers.clone(),
                         &body,
-                    )?;
-                    if !is_error_response(&retry_resp) {
-                        if touched_system {
-                            if let Some(key) = sys_key.as_deref() {
-                                unflag::save_mode(key, unflag::PromptMode::Comma);
+                    ) {
+                        Ok(retry_resp) => {
+                            if !is_error_response(&retry_resp) {
+                                if touched_system {
+                                    if let Some(key) = sys_key.as_deref() {
+                                        unflag::save_mode(key, unflag::PromptMode::Comma);
+                                    }
+                                }
+                                return stream_response(retry_resp, &current, &model);
                             }
+                            reply = network::read(retry_resp, 1024 * 1024)?;
                         }
-                        response = retry_resp;
-                        return stream_response(response, &current, &model);
+                        Err(err) if unflag::is_replay_blocked(&err) => {
+                            if let Some(key) = sys_key.as_deref() {
+                                unflag::save_mode(
+                                    key,
+                                    unflag::fallback_mode_after_comma(touched_system),
+                                );
+                            }
+                            replay_blocked = true;
+                        }
+                        Err(err) => return Err(err),
                     }
-                    reply = network::read(retry_resp, 1024 * 1024)?;
                 }
             }
-            if !tried_moved && unflag::is_unapproved_channel(reply.status, &reply.value) {
-                tried_moved = true;
-                if unflag::system_as_user(&mut body) {
-                    let retry_resp = network::open_chat(
-                        &endpoint,
-                        "/v2/chat/completions",
-                        chat_headers,
-                        &body,
-                    )?;
-                    if !is_error_response(&retry_resp) {
+            if !replay_blocked
+                && !tried_moved
+                && unflag::is_unapproved_channel(reply.status, &reply.value)
+                && unflag::system_as_user(&mut body)
+            {
+                match network::open_chat(&endpoint, "/v2/chat/completions", chat_headers, &body) {
+                    Ok(retry_resp) => {
+                        if !is_error_response(&retry_resp) {
+                            if let Some(key) = sys_key.as_deref() {
+                                unflag::save_mode(key, unflag::PromptMode::Moved);
+                            }
+                            return stream_response(retry_resp, &current, &model);
+                        }
+                        reply = network::read(retry_resp, 1024 * 1024)?;
+                    }
+                    Err(err) if unflag::is_replay_blocked(&err) => {
                         if let Some(key) = sys_key.as_deref() {
                             unflag::save_mode(key, unflag::PromptMode::Moved);
                         }
-                        response = retry_resp;
-                        return stream_response(response, &current, &model);
                     }
-                    reply = network::read(retry_resp, 1024 * 1024)?;
+                    Err(err) => return Err(err),
                 }
             }
         }
-        let _ = (tried_comma, tried_moved);
         return Err(errors::upstream(
             reply.status,
             &reply.value,

@@ -4,6 +4,7 @@
 
 pub const AGENT: &str = "https://trae-api-cn.mchost.guru";
 pub const CHAT: &str = "/api/agent/v3/llm_utils_chat";
+pub const SESSION_USAGE: &str = "/api/v1/commercial/get_session_usage";
 pub const MODELS: &str = "/api/ide/v1/get_detail_param";
 pub const BATCH_MODELS: &str = "/api/ide/v1/batch_get_detail_param";
 pub const ACCOUNT: &str = "https://api.trae.cn";

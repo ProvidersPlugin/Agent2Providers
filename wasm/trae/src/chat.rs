@@ -3,7 +3,9 @@
 
 use super::{
     account, client, credentials, device, endpoints, errors, events::Decoder, headers, models,
-    payload, refresh, stream::Output, util,
+    payload, refresh,
+    stream::{parse_session_usage, Output, SessionCacheUsage},
+    util,
 };
 use agent2api_wasm_sdk::{self as sdk, http, json, state::Scope, Error, Result, Value};
 use sha2::Digest;
@@ -113,14 +115,90 @@ fn session(params: &Value, record: &Value) -> Result<String> {
     ))
 }
 
-fn consume(mut response: http::Response, output: &mut Output) -> Result<()> {
+const CACHE_BACKFILL_ATTEMPTS: usize = 2;
+const CACHE_BACKFILL_BUDGET_MS: i64 = 1_500;
+const CACHE_BACKFILL_RETRY_DELAY_MS: i64 = 250;
+
+fn should_retry_session_usage_status(status: u16) -> bool {
+    (500..600).contains(&status)
+}
+
+fn fetch_session_usage(
+    secret: &Value,
+    use_ide_client: bool,
+    session_id: &str,
+    expected_input: i64,
+    expected_output: i64,
+) -> Option<SessionCacheUsage> {
+    if session_id.is_empty() || expected_input <= 0 || expected_output < 0 {
+        return None;
+    }
+    let start = util::now().ok()?;
+    let deadline = start.saturating_add(CACHE_BACKFILL_BUDGET_MS);
+    let url = format!("{}{}", endpoints::AGENT, endpoints::SESSION_USAGE);
+    let body = json!({ "session_id": session_id });
+    for attempt in 0..CACHE_BACKFILL_ATTEMPTS {
+        if attempt > 0 {
+            let remaining = deadline.saturating_sub(util::now().ok()?);
+            if remaining <= 0 {
+                return None;
+            }
+            let wait = remaining.min(CACHE_BACKFILL_RETRY_DELAY_MS) as u64;
+            if sdk::sleep(wait).is_err() {
+                return None;
+            }
+        }
+        let remaining = deadline.saturating_sub(util::now().ok()?);
+        if remaining <= 0 {
+            return None;
+        }
+        let Ok(req_headers) = headers::chat_with_client(secret, false, use_ide_client) else {
+            return None;
+        };
+        let Ok(response) =
+            http::open_timeout("POST", &url, req_headers, Some(&body), remaining as u64)
+        else {
+            continue;
+        };
+        if !(200..300).contains(&response.status) {
+            if should_retry_session_usage_status(response.status) {
+                continue;
+            }
+            return None;
+        }
+        let Ok(reply) = client::read(response) else {
+            continue;
+        };
+        if errors::failed(&reply.body) {
+            return None;
+        }
+        if let Some(candidate) = parse_session_usage(&reply.body, session_id) {
+            if candidate.input_tokens == expected_input
+                && candidate.output_tokens == expected_output
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn consume(
+    mut response: http::Response,
+    output: &mut Output,
+    secret: &Value,
+    use_ide_client: bool,
+) -> Result<()> {
     let mut decoder = Decoder::default();
+    let mut backfill = |sid: &str, input: i64, output_tokens: i64| {
+        fetch_session_usage(secret, use_ide_client, sid, input, output_tokens)
+    };
     loop {
         let bytes = match response.read() {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 for event in decoder.finish()? {
-                    output.apply(event)?;
+                    output.apply_with_backfill(event, &mut backfill)?;
                 }
                 break;
             }
@@ -130,7 +208,7 @@ fn consume(mut response: http::Response, output: &mut Output) -> Result<()> {
             }
         };
         for event in decoder.push(&bytes)? {
-            output.apply(event)?;
+            output.apply_with_backfill(event, &mut backfill)?;
             // 首内容前业务错误及时交给路由/续期；不消费错误后的正常文本。
             if !output.started && output.failure.is_some() {
                 return output.end();
@@ -225,7 +303,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                     Err(error) => Err(error),
                 }
             } else {
-                let result = consume(response, &mut output);
+                let result = consume(response, &mut output, active_secret, route.ide_client);
                 match result {
                     Err(error) => {
                         output.fail(error)?;
@@ -290,4 +368,19 @@ pub fn forward(mut params: Value) -> Result<()> {
         }
     }
     Err(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_retry_session_usage_status;
+
+    #[test]
+    fn session_usage_only_retries_5xx_statuses() {
+        for status in [400, 401, 403, 404, 429] {
+            assert!(!should_retry_session_usage_status(status), "status={status} 不应重试");
+        }
+        for status in [500, 502, 503, 504] {
+            assert!(should_retry_session_usage_status(status), "status={status} 应允许重试一次");
+        }
+    }
 }

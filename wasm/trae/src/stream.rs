@@ -12,6 +12,7 @@ pub struct Output {
     pub terminal: bool,
     pub failure: Option<Error>,
     usage: Option<Value>,
+    session_id: Option<String>,
     reasoning: String,
     reasoning_chars: usize,
     last_reasoning: String,
@@ -267,6 +268,7 @@ fn usage(value: &Value) -> Option<Value> {
     let read = [
         out.pointer("/prompt_tokens_details/cached_tokens"),
         out.pointer("/input_tokens_details/cached_tokens"),
+        out.get("cache_read_input_tokens"),
         out.get("cached_tokens"),
         out.get("prompt_cache_hit_tokens"),
     ]
@@ -407,6 +409,7 @@ impl Output {
             terminal: false,
             failure: None,
             usage: None,
+            session_id: None,
             reasoning: String::new(),
             reasoning_chars: 0,
             last_reasoning: String::new(),
@@ -652,13 +655,22 @@ impl Output {
         Ok(())
     }
 
-    pub fn apply(&mut self, event: Event) -> Result<()> {
+    pub fn apply_with_backfill(
+        &mut self,
+        event: Event,
+        mut backfill: impl FnMut(&str, i64, i64) -> Option<SessionCacheUsage>,
+    ) -> Result<()> {
         if self.terminal {
             return Ok(());
         }
         match event {
             Event::Error(error) => self.fail(error)?,
             Event::Other => {}
+            Event::Metadata { session_id } => {
+                if !session_id.is_empty() {
+                    self.session_id = Some(session_id);
+                }
+            }
             Event::Usage(value) => {
                 if let Some(value) = usage(&value) {
                     self.usage = Some(merge_usage(self.usage.take(), value));
@@ -717,6 +729,16 @@ impl Output {
                     self.fail(Error::http(502, "Trae 结束前没有返回有效回答"))?;
                 }
                 if self.failure.is_none() {
+                    if let Some((session_id, input_tokens, output_tokens)) =
+                        self.cache_backfill_target()
+                    {
+                        if let Some(candidate) = backfill(&session_id, input_tokens, output_tokens)
+                        {
+                            if let Some(usage) = self.usage.as_mut() {
+                                apply_session_cache_backfill(usage, &candidate);
+                            }
+                        }
+                    }
                     let reason = if reason == "stop" && self.tools_seen {
                         "tool_calls"
                     } else {
@@ -736,6 +758,16 @@ impl Output {
 
     pub fn observed_tools(&self) -> bool {
         !self.tool_calls.is_empty()
+    }
+
+    fn cache_backfill_target(&self) -> Option<(String, i64, i64)> {
+        if self.failure.is_some() {
+            return None;
+        }
+        let session_id = self.session_id.as_deref().filter(|id| !id.is_empty())?;
+        let usage = self.usage.as_ref()?;
+        let (input, output) = zero_cache_read_tokens(usage)?;
+        Some((session_id.to_string(), input, output))
     }
 
     pub fn end(&mut self) -> Result<()> {
@@ -760,6 +792,96 @@ impl Output {
             None => Ok(()),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCacheUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: Option<i64>,
+}
+
+fn zero_cache_read_tokens(usage: &Value) -> Option<(i64, i64)> {
+    let input = usage.get("prompt_tokens").and_then(util::integer).filter(|n| *n > 0)?;
+    let output = usage.get("completion_tokens").and_then(util::integer).filter(|n| *n >= 0)?;
+    let cached = [
+        usage.pointer("/prompt_tokens_details/cached_tokens"),
+        usage.get("cache_read_input_tokens"),
+        usage.get("cached_tokens"),
+        usage.get("prompt_cache_hit_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(util::integer)
+    .max();
+    // 仅当 SSE 明确上报缓存读取为 0（或全部已知缓存字段为 0）时才回填，绝不覆盖非零读数。
+    (cached == Some(0)).then_some((input, output))
+}
+
+pub fn parse_session_usage(document: &Value, expected_session_id: &str) -> Option<SessionCacheUsage> {
+    if expected_session_id.is_empty() {
+        return None;
+    }
+    let session = document.get("user_usage_group_by_session")?.as_object()?;
+    if session.get("session_id").and_then(Value::as_str) != Some(expected_session_id) {
+        return None;
+    }
+    let extra = session.get("extra_info")?.as_object()?;
+    let input_tokens = extra.get("input_token").and_then(util::integer).filter(|n| *n > 0)?;
+    let output_tokens = extra.get("output_token").and_then(util::integer).filter(|n| *n >= 0)?;
+    let cache_read_tokens = extra
+        .get("cache_read_token")
+        .and_then(util::integer)
+        .filter(|n| *n >= 0 && *n <= input_tokens)?;
+    let cache_write_tokens = extra
+        .get("cache_write_token")
+        .and_then(util::integer)
+        .filter(|n| *n >= 0);
+    Some(SessionCacheUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    })
+}
+
+pub fn apply_session_cache_backfill(usage: &mut Value, candidate: &SessionCacheUsage) -> bool {
+    let Some((input, output)) = zero_cache_read_tokens(usage) else {
+        return false;
+    };
+    if candidate.input_tokens != input || candidate.output_tokens != output {
+        return false;
+    }
+    if candidate.cache_read_tokens < 0 || candidate.cache_read_tokens > input {
+        return false;
+    }
+    let mut updated = false;
+    if candidate.cache_read_tokens > 0 {
+        usage["cache_read_input_tokens"] = json!(candidate.cache_read_tokens);
+        if !usage["prompt_tokens_details"].is_object() {
+            usage["prompt_tokens_details"] = json!({});
+        }
+        usage["prompt_tokens_details"]["cached_tokens"] = json!(candidate.cache_read_tokens);
+        usage.as_object_mut().map(|fields| fields.remove("magpie_cache_unknown"));
+        updated = true;
+    }
+    if let Some(write_tokens) = candidate.cache_write_tokens.filter(|n| *n > 0) {
+        let existing_write = usage
+            .pointer("/prompt_tokens_details/cache_write_tokens")
+            .or_else(|| usage.get("cache_creation_input_tokens"))
+            .and_then(util::integer)
+            .unwrap_or(0);
+        if existing_write == 0 {
+            usage["cache_creation_input_tokens"] = json!(write_tokens);
+            if !usage["prompt_tokens_details"].is_object() {
+                usage["prompt_tokens_details"] = json!({});
+            }
+            usage["prompt_tokens_details"]["cache_write_tokens"] = json!(write_tokens);
+            updated = true;
+        }
+    }
+    updated
 }
 
 #[cfg(test)]
@@ -810,11 +932,82 @@ mod tests {
             assert!(!merge(&[scalar]).is_complete());
             let mut out = Output {
                 id: "t".into(), model: "m".into(), created: 0, started: false, terminal: false,
-                failure: None, usage: None, reasoning: String::new(), reasoning_chars: 0,
+                failure: None, usage: None, session_id: None, reasoning: String::new(), reasoning_chars: 0,
                 last_reasoning: String::new(), last_keepalive: None, tools_seen: false, ended: false,
                 tool_calls: vec![ToolCall { name: "Bash".into(), arguments: scalar.into(), ..ToolCall::default() }],
             };
             assert_eq!(out.flush_tools().expect_err("non-object must fail").status, Some(502));
         }
+    }
+
+    #[test]
+    fn normalizes_cache_read_input_tokens_into_prompt_tokens_details() {
+        let normalized = usage(&json!({
+            "prompt_tokens": 5120,
+            "completion_tokens": 12,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0
+        }))
+        .expect("usage 应成功归一化");
+        assert_eq!(normalized["cache_read_input_tokens"], json!(0));
+        assert_eq!(normalized["prompt_tokens_details"]["cached_tokens"], json!(0));
+    }
+
+    #[test]
+    fn parses_and_applies_session_usage_backfill_only_when_exact_match() {
+        let doc = json!({
+            "user_usage_group_by_session": {
+                "session_id": "sess-abc",
+                "extra_info": {
+                    "input_token": 5120,
+                    "output_token": 12,
+                    "cache_read_token": 4096,
+                    "cache_write_token": 128
+                }
+            }
+        });
+        assert!(parse_session_usage(&doc, "sess-other").is_none());
+        let parsed = parse_session_usage(&doc, "sess-abc").expect("应解析合法会话用量");
+        assert_eq!(parsed.cache_read_tokens, 4096);
+        assert_eq!(parsed.cache_write_tokens, Some(128));
+
+        let mut u = usage(&json!({
+            "prompt_tokens": 5120,
+            "completion_tokens": 12,
+            "cache_read_input_tokens": 0
+        }))
+        .unwrap();
+        assert!(apply_session_cache_backfill(&mut u, &parsed));
+        assert_eq!(u["cache_read_input_tokens"], json!(4096));
+        assert_eq!(u["prompt_tokens_details"]["cached_tokens"], json!(4096));
+        assert_eq!(u["cache_creation_input_tokens"], json!(128));
+        assert_eq!(u["prompt_tokens_details"]["cache_write_tokens"], json!(128));
+    }
+
+    #[test]
+    fn backfill_never_overwrites_nonzero_cache_or_mismatched_tokens() {
+        let candidate = SessionCacheUsage {
+            input_tokens: 5120,
+            output_tokens: 12,
+            cache_read_tokens: 4096,
+            cache_write_tokens: None,
+        };
+        let mut nonzero = usage(&json!({
+            "prompt_tokens": 5120,
+            "completion_tokens": 12,
+            "cache_read_input_tokens": 1024
+        }))
+        .unwrap();
+        assert!(!apply_session_cache_backfill(&mut nonzero, &candidate));
+        assert_eq!(nonzero["prompt_tokens_details"]["cached_tokens"], json!(1024));
+
+        let mut mismatched = usage(&json!({
+            "prompt_tokens": 5120,
+            "completion_tokens": 99,
+            "cache_read_input_tokens": 0
+        }))
+        .unwrap();
+        assert!(!apply_session_cache_backfill(&mut mismatched, &candidate));
+        assert_eq!(mismatched["prompt_tokens_details"]["cached_tokens"], json!(0));
     }
 }

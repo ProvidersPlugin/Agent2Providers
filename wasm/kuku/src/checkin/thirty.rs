@@ -53,6 +53,33 @@ fn confirmed(value: &Value, outcome: &str, message: &str) -> Value {
     // signPoint仅活动配置计划值，不充当到账读数；credit保留空。
     result
 }
+fn is_submitted_today(value: &Value, owner: &str, today: i64) -> bool {
+    value["binding"] == owner && value["day"] == today && value["submitted"] == true
+}
+fn should_clear_on_transport_error(error: &Error) -> bool {
+    !errors::host_stop(error) && matches!(error.status, Some(400 | 401 | 403 | 429))
+}
+fn should_clear_on_errno(code: Option<i64>) -> bool {
+    matches!(code, Some(c) if c != 0 && c != 10152)
+}
+fn clear_submitted(key: &str, owner: &str, today: i64) {
+    let Ok(current) =
+        agent2api_wasm_sdk::state::get(agent2api_wasm_sdk::state::Scope::Account, key, 1)
+    else {
+        return;
+    };
+    if !current.compatible || !is_submitted_today(&current.value, owner, today) {
+        return;
+    }
+    let _ = agent2api_wasm_sdk::state::compare_exchange(
+        agent2api_wasm_sdk::state::Scope::Account,
+        key,
+        1,
+        current.revision,
+        json!({"binding": owner, "day": today, "submitted": false}),
+        0,
+    );
+}
 pub fn claim(c: &Credentials) -> Result<Option<Value>> {
     let conf = match network::get(
         &format!("{}{}", endpoints::BASE, endpoints::ACTIVITY_CONF),
@@ -98,7 +125,7 @@ pub fn claim(c: &Credentials) -> Result<Option<Value>> {
     }
     let today = super::day()?;
     let owner = super::binding(c);
-    if before.value["binding"] == owner && before.value["day"] == today {
+    if is_submitted_today(&before.value, &owner, today) {
         return Ok(Some(report(
             "failed",
             "库库本日签到曾提交但结果待核实，未重复提交",
@@ -126,17 +153,29 @@ pub fn claim(c: &Credentials) -> Result<Option<Value>> {
     );
     let mut secrets = c.secrets();
     secrets.push(&token);
-    let signed = network::form(&url, network::activity_headers(c), "", &secrets)?;
+    let signed = match network::form(&url, network::activity_headers(c), "", &secrets) {
+        Ok(value) => value,
+        Err(error) => {
+            if should_clear_on_transport_error(&error) {
+                clear_submitted(&key, &owner, today);
+            }
+            return Err(error);
+        }
+    };
     crate::session::unchanged(c)?;
     let code = util::integer(&signed["errno"]);
     if code == Some(10152) {
         return Ok(Some(confirmed(data, "done", "库库确认今日已签到")));
     }
     if matches!(code, Some(8001 | 8002)) {
+        clear_submitted(&key, &owner, today);
         return Ok(Some(report(
             "captcha",
             "库库签到风控未通过，请在官方客户端确认登录和活动状态",
         )));
+    }
+    if should_clear_on_errno(code) {
+        clear_submitted(&key, &owner, today);
     }
     errors::errno(&signed, &secrets)?;
     if signed["data"]["signed_today"] == true {
@@ -161,5 +200,54 @@ pub fn claim(c: &Credentials) -> Result<Option<Value>> {
             "failed",
             "库库未确认签到完成，本次状态待核实，未重复提交",
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submitted_marker_blocks_only_when_submitted_is_true_for_same_owner_and_day() {
+        let submitted = json!({"binding": "owner-a", "day": 20440, "submitted": true});
+        assert!(is_submitted_today(&submitted, "owner-a", 20440));
+        assert!(!is_submitted_today(&submitted, "owner-b", 20440));
+        assert!(!is_submitted_today(&submitted, "owner-a", 20441));
+
+        let rolled_back = json!({"binding": "owner-a", "day": 20440, "submitted": false});
+        assert!(!is_submitted_today(&rolled_back, "owner-a", 20440));
+        assert!(!is_submitted_today(&Value::Null, "owner-a", 20440));
+    }
+
+    #[test]
+    fn clears_submitted_marker_on_explicit_rejection_errnos() {
+        // 风控未通过（8001/8002）与其他明确业务错误码必须清除标记以允许后续重试
+        assert!(should_clear_on_errno(Some(8001)));
+        assert!(should_clear_on_errno(Some(8002)));
+        assert!(should_clear_on_errno(Some(-6)));
+        assert!(should_clear_on_errno(Some(1000004)));
+        assert!(should_clear_on_errno(Some(11002)));
+
+        // 成功（0）、已签到（10152）与缺失 errno（结果不明）不清除标记
+        assert!(!should_clear_on_errno(Some(0)));
+        assert!(!should_clear_on_errno(Some(10152)));
+        assert!(!should_clear_on_errno(None));
+    }
+
+    #[test]
+    fn clears_submitted_marker_only_on_explicit_client_rejection_errors() {
+        for status in [400, 401, 403, 429] {
+            assert!(should_clear_on_transport_error(&Error::http(status, "rejected")));
+        }
+        // 传输超时、5xx 与宿主中止属于结果不明，保留防重放标记
+        assert!(!should_clear_on_transport_error(
+            &Error::http(504, "timeout").with_code("kuku_transport")
+        ));
+        assert!(!should_clear_on_transport_error(
+            &Error::http(502, "bad gateway").with_code("kuku_upstream")
+        ));
+        assert!(!should_clear_on_transport_error(
+            &Error::http(403, "forbidden").with_code("forbidden")
+        ));
     }
 }

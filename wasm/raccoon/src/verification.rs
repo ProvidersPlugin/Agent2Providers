@@ -10,7 +10,7 @@ const KEY: &str = "claim-verification";
 const CLIENT_TTL: i64 = 40_000;
 const VERIFY_TTL: i64 = 50_000;
 const REPLAY_TTL: i64 = 120_000;
-const MANUAL_CLIENT_WAIT_MS: i64 = 6_000;
+const MANUAL_CLIENT_WAIT_MS: i64 = 12_000;
 
 const CAPTCHA_PREFIX: &str = "hk1r5l";
 const CAPTCHA_SCENE_ID: &str = "1pkmy0x3";
@@ -154,30 +154,23 @@ fn check_client_ready() -> Result<bool> {
     })
 }
 
+enum WaitOutcome {
+    Pending,
+    NoClient,
+    Replied(Value),
+}
+
 /// 发起一次宿主租约约束的人机验证并等待前端回传 captcha_param；调用时不得持有账号锁。
 pub fn prepare(plan_id: &str, plan_name: &str, manual: bool, deadline: i64) -> Result<String> {
     let record = account::record()?;
     let binding = binding_of(&record);
     let config = config_of(&record, &binding);
-    let mut ready = check_client_ready()?;
-    if !ready && manual {
-        let wait_until = sdk::now().saturating_add(MANUAL_CLIENT_WAIT_MS).min(deadline);
-        while !ready && sdk::now() < wait_until {
-            sdk::sleep(250)?;
-            if binding_of(&account::record()?) != binding {
-                return Err(changed());
-            }
-            ready = check_client_ready()?;
-        }
-    }
-    if !ready {
+    // 先检查并初始化会话槽（保证 binding 已写入状态槽，满足宿主租约发布时的前置校验）。
+    let ready = check_client_ready()?;
+    if !ready && !manual {
         return Err(Error::http(
             428,
-            if manual {
-                "没有可用的验证码界面，请保持管理面板在前台后重试，或前往小浣熊网页/客户端领取"
-            } else {
-                "小浣熊每日积分需要人机验证，请打开管理面板手动签到或前往小浣熊网页/客户端领取"
-            },
+            "小浣熊每日积分需要人机验证，请打开管理面板手动签到或前往小浣熊网页/客户端领取",
         ));
     }
     let budget = deadline
@@ -187,6 +180,8 @@ pub fn prepare(plan_id: &str, plan_name: &str, manual: bool, deadline: i64) -> R
     if budget < 5_000 {
         return Err(Error::http(428, "本轮剩余时间不足以完成验证，请重新签到"));
     }
+    // 手动签到（含批量「全部签到」）直接开启租约并发布等待请求，由宿主通知前端精准定位当前账号，
+    // 避免多账号批量签到时前端盲轮询错过等待窗口。
     let mut wait = lease::open(
         plan_id,
         text(&config, "configId"),
@@ -216,36 +211,51 @@ pub fn prepare(plan_id: &str, plan_name: &str, manual: bool, deadline: i64) -> R
         });
         Ok(())
     })?;
+    let unclaimed_deadline = sdk::now().saturating_add(MANUAL_CLIENT_WAIT_MS);
     loop {
         if binding_of(&account::record()?) != binding {
             return Err(changed());
         }
-        let reply = change(|state, _| {
+        let outcome = change(|state, now| {
             let request = &state["request"];
             if request["requestId"] != request_id {
                 return Err(Error::http(428, "每日积分人机验证已取消或过期，请重新签到"));
             }
-            if !request["reply"].is_object() {
-                return Ok(None);
+            if request["reply"].is_object() {
+                let reply = request["reply"].clone();
+                state["request"] = Value::Null;
+                return Ok(WaitOutcome::Replied(reply));
             }
-            let reply = request["reply"].clone();
-            state["request"] = Value::Null;
-            Ok(Some(reply))
+            if !ready && request["clientId"].is_null() && now >= unclaimed_deadline {
+                state["request"] = Value::Null;
+                return Ok(WaitOutcome::NoClient);
+            }
+            Ok(WaitOutcome::Pending)
         })?;
-        if let Some(reply) = reply {
-            wait.close()?;
-            let status = text(&reply, "status");
-            if status != "verified" {
-                let message = match status {
-                    "cancelled" => "已取消每日积分人机验证",
-                    "timeout" => "每日积分人机验证超时，请重新签到",
-                    _ => "每日积分人机验证未通过，请重新签到",
-                };
-                return Err(Error::http(428, message));
+        match outcome {
+            WaitOutcome::Pending => {}
+            WaitOutcome::NoClient => {
+                let _ = wait.close();
+                return Err(Error::http(
+                    428,
+                    "没有可用的验证码界面，请保持管理面板在前台后重试，或前往小浣熊网页/客户端领取",
+                ));
             }
-            let param = text(&reply, "param").to_string();
-            proof(&param)?;
-            return Ok(param);
+            WaitOutcome::Replied(reply) => {
+                wait.close()?;
+                let status = text(&reply, "status");
+                if status != "verified" {
+                    let message = match status {
+                        "cancelled" => "已取消每日积分人机验证",
+                        "timeout" => "每日积分人机验证超时，请重新签到",
+                        _ => "每日积分人机验证未通过，请重新签到",
+                    };
+                    return Err(Error::http(428, message));
+                }
+                let param = text(&reply, "param").to_string();
+                proof(&param)?;
+                return Ok(param);
+            }
         }
         sdk::sleep(300)?;
     }

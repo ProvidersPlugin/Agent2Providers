@@ -4,6 +4,20 @@
 use super::{account, client, endpoints, errors, models, reasoning, refresh};
 use agent2api_wasm_sdk::{self as sdk, http, json, sse::SseDecoder, Error, Result, Value};
 
+const ORIGIN_CACHE_TTL: i64 = 1_800_000;
+
+fn should_fallback_transport(error: &Error) -> bool {
+    !matches!(error.code.as_deref(), Some("aborted" | "forbidden"))
+}
+
+fn should_fallback_http(status: u16, content_type: &str, error: &Error) -> bool {
+    if content_type.to_ascii_lowercase().contains("text/html") {
+        return true;
+    }
+    error.code.as_deref() == Some("quwork_upstream")
+        && matches!(status, 403 | 404 | 405 | 502 | 503 | 504)
+}
+
 fn body(mut params: Value) -> Result<(Value, &'static str)> {
     let reasoning_level = params["reasoning"].as_str().unwrap_or("").to_string();
     let mut body = sdk::take_body(&mut params).unwrap_or(Value::Null);
@@ -222,37 +236,156 @@ impl Output {
 }
 
 pub fn forward(params: Value) -> Result<()> {
-    let (body, origin) = body(params)?;
+    let (body, catalog_origin) = body(params)?;
     let token = refresh::model_token()?;
     let record = sdk::account()?;
-    if account::text(&refresh::snapshot()?, &["llmToken"]) != token {
+    let snapshot = refresh::snapshot()?;
+    if account::text(&snapshot, &["llmToken"]) != token {
         return Err(
             Error::http(409, "QuWork 模型凭据在请求准备期间已变化，请重新发起")
                 .with_code("identity_changed"),
         );
     }
     account::unchanged(&record)?;
+    let explicit_origin = endpoints::model_origin(&account::text(&snapshot, &["modelOrigin"]));
+    let origin_key = format!(
+        "model-origin:{}",
+        account::fingerprint(&account::text(&record, &["id"]))
+    );
+    let cached_origin = if explicit_origin.is_none() {
+        sdk::session_get(&origin_key)
+            .ok()
+            .and_then(|value| value["origin"].as_str().and_then(endpoints::model_origin))
+    } else {
+        None
+    };
+    let origins = endpoints::candidate_model_origins(catalog_origin, explicit_origin, cached_origin);
     let mut headers = client::headers(Some(&token), false);
     headers["accept"] = json!("text/event-stream, application/json");
-    let response = http::open(
-        "POST",
-        &format!("{origin}/chat/completions"),
-        headers,
-        Some(&body),
-    )
-    .map_err(client::transport)?;
-    account::unchanged(&record)?;
-    if !(200..300).contains(&response.status) {
-        let reply = client::read(response)?;
-        return Err(errors::upstream(reply.status, &reply.body, "model"));
-    }
-    let mut output = Output::default();
-    match output.consume(response, &record) {
-        Ok(()) => Ok(()),
-        Err(error) if output.started => {
-            sdk::stream_event(&errors::stream_error(&error))?;
-            Err(error)
+
+    for (index, current_origin) in origins.iter().enumerate() {
+        let has_next = index + 1 < origins.len();
+        let response = match http::open(
+            "POST",
+            &format!("{current_origin}/chat/completions"),
+            headers.clone(),
+            Some(&body),
+        )
+        .map_err(client::transport)
+        {
+            Ok(response) => response,
+            Err(error) if has_next && should_fallback_transport(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        account::unchanged(&record)?;
+        let content_type = response.headers["content-type"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !(200..300).contains(&response.status) {
+            let reply = match client::read(response) {
+                Ok(reply) => reply,
+                Err(error) if has_next && should_fallback_transport(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let error = errors::upstream(reply.status, &reply.body, "model");
+            if has_next && should_fallback_http(reply.status, &content_type, &error) {
+                continue;
+            }
+            return Err(error);
         }
-        Err(error) => Err(error),
+        if content_type.contains("text/html") {
+            if has_next {
+                continue;
+            }
+            return Err(Error::http(502, "QuWork 返回了网页而不是模型回答"));
+        }
+        if explicit_origin.is_none()
+            && (*current_origin != catalog_origin
+                || cached_origin.is_some_and(|cached| cached != *current_origin))
+        {
+            let _ = sdk::session_put(
+                &origin_key,
+                json!({ "origin": current_origin }),
+                ORIGIN_CACHE_TTL,
+            );
+        }
+        let mut output = Output::default();
+        return match output.consume(response, &record) {
+            Ok(()) => Ok(()),
+            Err(error) if output.started => {
+                sdk::stream_event(&errors::stream_error(&error))?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        };
+    }
+
+    Err(Error::http(502, "QuWork 模型上游均不可用"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_triggers_on_waf_and_gateway_errors_only() {
+        let waf_405 = errors::upstream(405, &json!({ "success": false }), "model");
+        assert!(should_fallback_http(
+            405,
+            "text/html; charset=utf-8",
+            &waf_405
+        ));
+        assert!(should_fallback_http(405, "application/json", &waf_405));
+
+        let waf_403 = errors::upstream(403, &json!({ "success": false }), "model");
+        assert!(should_fallback_http(403, "text/html", &waf_403));
+        assert!(should_fallback_http(403, "application/json", &waf_403));
+
+        let gw_502 = errors::upstream(502, &json!({ "success": false }), "model");
+        assert!(should_fallback_http(502, "text/plain", &gw_502));
+    }
+
+    #[test]
+    fn fallback_does_not_trigger_on_auth_balance_rate_or_content_errors() {
+        let content_403 = errors::upstream(
+            403,
+            &json!({ "error": { "code": "content_filter" } }),
+            "model",
+        );
+        assert!(!should_fallback_http(
+            403,
+            "application/json",
+            &content_403
+        ));
+
+        let auth_401 = errors::upstream(401, &json!({ "success": false }), "model");
+        assert!(!should_fallback_http(401, "application/json", &auth_401));
+
+        let balance_402 = errors::upstream(402, &json!({ "success": false }), "model");
+        assert!(!should_fallback_http(
+            402,
+            "application/json",
+            &balance_402
+        ));
+
+        let rate_429 = errors::upstream(429, &json!({ "success": false }), "model");
+        assert!(!should_fallback_http(429, "application/json", &rate_429));
+    }
+
+    #[test]
+    fn transport_fallback_skips_aborted_and_forbidden() {
+        assert!(should_fallback_transport(
+            &Error::http(502, "network").with_code("transport")
+        ));
+        assert!(should_fallback_transport(
+            &Error::http(504, "timeout").with_code("timeout")
+        ));
+        assert!(!should_fallback_transport(
+            &Error::http(499, "aborted").with_code("aborted")
+        ));
+        assert!(!should_fallback_transport(
+            &Error::http(403, "forbidden").with_code("forbidden")
+        ));
     }
 }

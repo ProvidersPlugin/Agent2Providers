@@ -655,6 +655,11 @@ impl Output {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub fn apply(&mut self, event: Event) -> Result<()> {
+        self.apply_with_backfill(event, |_, _, _| None)
+    }
+
     pub fn apply_with_backfill(
         &mut self,
         event: Event,

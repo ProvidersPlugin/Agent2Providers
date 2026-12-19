@@ -1,4 +1,4 @@
-//! 国际summary/paid/free接口；沿用原生共享商品码查询，国际035/036/037必不可漏。
+//! 国际summary/paid/free接口；沿用原生共享商品码查询，国际035/036/037与签到053必不可漏。
 //! 仅访问国际账号主站，英文文案，账期查询仍按原生UTC+8切片；分页不完整不能伪装零余额。
 use super::commodity::codes;
 use crate::{session::Session, util};
@@ -27,6 +27,7 @@ const FREE: &[&str] = &[
     codes::BONUS_INTL,
     codes::BONUS29,
     codes::BONUS30,
+    codes::CHECKIN_BONUS_INTL,
 ];
 pub struct Resources {
     pub accounts: Vec<Value>,
@@ -185,4 +186,14 @@ pub fn capacity(resource: &Value) -> (Option<f64>, Option<f64>) {
         total,
         left.map(|left| total.map(|total| left.min(total)).unwrap_or(left)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_packages_include_checkin_bonus_intl() {
+        assert!(FREE.contains(&codes::CHECKIN_BONUS_INTL));
+    }
 }

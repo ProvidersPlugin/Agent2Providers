@@ -15,7 +15,7 @@ Agent2API runs provider plugins as **single-provider standalone WASM packages**:
 - **No-WASI sandbox**: Must target `wasm32-unknown-unknown` with zero `wasi_snapshot_preview1` / `wasi:*` imports. Plugins cannot directly access local files, environment variables, or raw sockets.
 - **Explicit least-privilege declarations**: All HTTP calls, credential storage, streaming, and login flows go through host capabilities declared in `wasm.json` (`requires`, exact `https://host[:port]` `origins`, or constrained single-label subdomain wildcards `https://*.<registrable-domain>`).
 - **One provider per package**: Accounts and model catalogs are strictly isolated per provider. Custom `ui/` directories are forbidden; Agent2API renders declared login forms natively on desktop, web, and mobile.
-- **Package limits**: ZIP ≤ **24 MiB**, `.wasm` binary ≤ **16 MiB**, `memory_mib` between **8** and **256** (default `128`; the host floors ordinary calls at `128` and chat calls at `256`, then scales with the inbound message up to 1 GiB). A single message between host and plugin is capped at **128 MiB** and the per-call resource pool at **128 MiB**; plugins built with an older SDK that does not report the limit keep running at 16 MiB (see [Section 8](#8-protocol-change-log)).
+- **Package limits**: ZIP ≤ **24 MiB**, `.wasm` binary ≤ **16 MiB**, `memory_mib` between **8** and **256** (default `128`; the host floors ordinary calls at `128` and chat calls at `256`, then scales with the inbound message up to 1 GiB). A single message between host and plugin is capped at **128 MiB** and the per-call resource pool at **128 MiB**; after `3.7.4`, `protocol.request` aligns with the plugin's active single-message limit (returning HTTP 413 when exceeded, while streaming `protocol.push` keeps its 4 MiB per-chunk output cap). Plugins built with an older SDK that does not report the limit keep running at 16 MiB (see [Section 8](#8-protocol-change-log)).
 
 ---
 
@@ -211,6 +211,12 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 ---
 
 ## 8. Protocol Change Log
+
+### After `3.7.4` — `protocol.request` Limit Aligned with Channel Message Cap & Clear 413 / Resource Limit Diagnostics
+
+- **What changed**: Raised the host `protocol.request` input/output JSON limit under `protocol.convert.v1` from the hardcoded 4 MiB to align with the plugin's active single-message cap (**128 MiB** for current SDK builds, **16 MiB** for legacy SDK builds without `a2a_message_limit`, reserving the 11-byte reply envelope) and added `limits.protocolRequestBytes` (128 MiB) to the `init` contract while keeping streaming `protocol.push` at 4 MiB per chunk. Oversized `protocol.request` payloads now return `plugin_request_too_large` (HTTP **413** / non-retryable `BadRequest`) with explicit size and guidance instead of 503 `plugin_resource_limit`, stopping repeated client retries. Also expanded `plugin_resource_limit` host message pass-through and logged/preserved sanitized fallback detail instead of swallowing the root cause.
+- **Effective from**: First Agent2API host release after `3.7.4` (built-in Skill `1.0.12`).
+- **Compatibility & migration**: 100% backward-compatible for all existing plugins with **no code or build changes required** (`protocol: 1`, `abi: 1`, `requires` unchanged). Current SDK plugins gain 128 MiB `protocol.request` headroom immediately on host upgrade; legacy SDK plugins automatically move from 4 MiB to 16 MiB (rebuild against the latest `agent2api-wasm-sdk` to reach 128 MiB).
 
 ### After `3.7.3` — `desktop.launch.v1` `presence_file` Storage & Keyring Deletion
 

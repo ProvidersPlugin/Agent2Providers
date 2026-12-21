@@ -161,20 +161,10 @@ fn run(expected_day: Option<&str>) -> Result<Value> {
         }
     }
     if let Err(error) = submitted {
-        if matches!(
-            error.code.as_deref(),
-            Some(
-                "dumate_upstream"
-                    | "dumate_rate_limited"
-                    | "dumate_quota_exhausted"
-                    | "dumate_content_blocked"
-            )
-        ) && error
-            .status
-            .is_some_and(|status| (400..500).contains(&status))
-        {
+        if is_explicit_rejection(&error) {
             save(&current, &get()?, "rejected", &before.day)?;
-            return Ok(report("failed", &error.message, after.as_ref().ok()));
+            let message = rejection_message(&error);
+            return Ok(report("failed", &message, after.as_ref().ok()));
         }
     }
     Ok(report(
@@ -199,4 +189,114 @@ pub fn info() -> Result<Value> {
         "totalPoints": status.total_points, "totalTimes": status.total_times,
         "monthPoints": status.month_points, "savedState": saved(&current, &status)? }),
     )
+}
+
+fn is_explicit_rejection(error: &Error) -> bool {
+    let known_upstream = matches!(
+        error.code.as_deref(),
+        Some(
+            "dumate_upstream"
+                | "dumate_session_expired"
+                | "dumate_rate_limited"
+                | "dumate_quota_exhausted"
+                | "dumate_content_blocked"
+        )
+    );
+    if !known_upstream {
+        return false;
+    }
+    let client_status = error
+        .status
+        .is_some_and(|status| (400..500).contains(&status));
+    let business_code = error
+        .upstream_code
+        .is_some_and(|code| code != 0 && !(500..600).contains(&code));
+    client_status || business_code
+}
+
+fn rejection_message(error: &Error) -> String {
+    let Some(code) = error.upstream_code else {
+        return error.message.clone();
+    };
+    let code_text = code.to_string();
+    if error.message.contains(&code_text) {
+        return error.message.clone();
+    }
+    if error.status == Some(502) {
+        if let Some(detail) = error.message.strip_prefix("百度搭子返回 502：") {
+            return format!("百度搭子返回错误码 {code}：{detail}");
+        }
+    }
+    format!("{}（code={code}）", error.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors;
+
+    #[test]
+    fn explicit_rejection_recognizes_http_200_business_code_410105() {
+        let error = errors::upstream(
+            200,
+            &json!({
+                "code": 410105,
+                "message": "您当前版本无法参加此活动，请更新成最新版本",
+                "success": false,
+                "result": false
+            }),
+            &[],
+        );
+        assert!(is_explicit_rejection(&error));
+        assert_eq!(
+            rejection_message(&error),
+            "百度搭子返回错误码 410105：您当前版本无法参加此活动，请更新成最新版本"
+        );
+    }
+
+    #[test]
+    fn explicit_rejection_recognizes_4xx_and_session_expired() {
+        let expired = errors::upstream(
+            200,
+            &json!({ "code": 10001, "message": "登录态已失效" }),
+            &[],
+        );
+        assert!(is_explicit_rejection(&expired));
+        assert!(rejection_message(&expired).contains("10001"));
+
+        let forbidden = errors::upstream(
+            403,
+            &json!({ "code": 40301, "message": "账号受限" }),
+            &[],
+        );
+        assert!(is_explicit_rejection(&forbidden));
+        assert!(rejection_message(&forbidden).contains("40301"));
+
+        let rate_limited = errors::upstream(
+            429,
+            &json!({ "message": "请求过于频繁" }),
+            &[],
+        );
+        assert!(is_explicit_rejection(&rate_limited));
+        assert_eq!(
+            rejection_message(&rate_limited),
+            "百度搭子返回 429：请求过于频繁"
+        );
+    }
+
+    #[test]
+    fn explicit_rejection_keeps_network_and_5xx_errors_confirming() {
+        let timeout = Error::new("network timeout");
+        assert!(!is_explicit_rejection(&timeout));
+
+        let bad_gateway = errors::upstream(502, &json!({ "error": "bad_gateway" }), &[]);
+        assert!(!is_explicit_rejection(&bad_gateway));
+
+        let upstream_500 = errors::upstream(
+            200,
+            &json!({ "code": 500, "message": "服务繁忙" }),
+            &[],
+        );
+        assert!(!is_explicit_rejection(&upstream_500));
+    }
 }

@@ -336,13 +336,25 @@ pub fn upstream(status: u16, value: &Value) -> Error {
             "antigravity_content_blocked",
             "Antigravity 内容策略拒绝了本次请求",
         )
-    } else if own == "antigravity_quota" || message.contains("resource_exhausted") || status == 429
+    } else if own == "antigravity_quota"
+        || message.contains("resource_exhausted")
+        || message.contains("quota pool exhausted")
+        || status == 429
     {
-        (
-            429,
-            "antigravity_quota",
-            "Antigravity 当前模型额度或请求窗口受限，请等待重置",
-        )
+        let host_msg = util::text(value, &["message"]);
+        let safe_msg = if host_msg.starts_with("Antigravity 组织共享额度池已耗尽")
+            || host_msg.starts_with("Antigravity 账号 AI Credits 余额不足")
+        {
+            host_msg
+        } else if message.contains("quota pool exhausted") {
+            "Antigravity 组织共享额度池已耗尽（未开启超额计费），请等待重置、联系管理员开启超额或切换账号".to_string()
+        } else {
+            "Antigravity 当前模型额度或请求窗口受限，请等待重置".to_string()
+        };
+        let mut err = Error::http(429, safe_msg).with_code("antigravity_quota");
+        err.upstream_code = code;
+        err.reset_at = reset(value);
+        return err;
     } else if own == "antigravity_credentials" || status == 401 {
         (
             401,
@@ -561,5 +573,38 @@ mod tests {
         assert_eq!(missing_model.code.as_deref(), Some("account_model_unavailable"));
         assert!(!local(&missing_model), "不支持当前模型应允许正常选路切换其他账号，不能标为 local stop");
         assert!(missing_model.message.contains("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn classifies_quota_pool_exhausted_and_preserves_host_message() {
+        let raw_payload = json!({
+            "message": "⚠ Quota pool exhausted. Contact your administrator to enable overages."
+        });
+        for raw_status in [200, 502] {
+            let err = upstream(raw_status, &raw_payload);
+            assert_eq!(err.status, Some(429));
+            assert_eq!(err.code.as_deref(), Some("antigravity_quota"));
+            assert!(err.message.contains("组织共享额度池已耗尽"));
+
+            let classified = classify(raw_status, &raw_payload);
+            assert_eq!(classified["kind"].as_str(), Some("quota_limited"));
+            assert_eq!(classified["status"].as_u64(), Some(429));
+            assert!(classified["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("组织共享额度池已耗尽")));
+        }
+
+        let host_msg = "Antigravity 组织共享额度池已耗尽（未开启超额计费），请等待重置、联系管理员开启超额或切换账号";
+        let preserved = upstream(
+            429,
+            &json!({
+                "code": "antigravity_quota",
+                "message": host_msg
+            }),
+        );
+        assert_eq!(preserved.status, Some(429));
+        assert_eq!(preserved.code.as_deref(), Some("antigravity_quota"));
+        assert!(!local(&preserved));
+        assert_eq!(preserved.message, host_msg);
     }
 }

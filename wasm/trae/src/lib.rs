@@ -2,7 +2,10 @@
 //! 方式0消费宿主原监听/一次换码/身份见证，系统浏览器无手填；真实账号仍未验收。
 //! 手工导入与旧账号保持；claims没有新手端点证据。
 
+#![recursion_limit = "256"]
+
 mod account;
+mod agentv3;
 mod catalog;
 mod chat;
 mod checkin;

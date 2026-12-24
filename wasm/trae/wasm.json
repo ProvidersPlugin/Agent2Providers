@@ -16,7 +16,8 @@
     "https://trae-api-cn.mchost.guru",
     "https://api.trae.cn",
     "https://api.trae.com.cn",
-    "https://www.trae.cn"
+    "https://www.trae.cn",
+    "https://api5-normal.mchost.guru"
   ],
   "memory_mib": 128,
   "concurrency": 8

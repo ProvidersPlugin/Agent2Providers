@@ -3,6 +3,8 @@
 //! 未发现已确认的新手领取端点，只有每日 checkin；不由路径命名猜测活动接口。
 
 pub const AGENT: &str = "https://trae-api-cn.mchost.guru";
+/// agent-v3 任务通道（create_agent_task）走消费网关，不在模型网关。
+pub const AGENT_V3: &str = "https://api5-normal.mchost.guru";
 pub const CHAT: &str = "/api/agent/v3/llm_utils_chat";
 pub const SESSION_USAGE: &str = "/api/v1/commercial/get_session_usage";
 pub const MODELS: &str = "/api/ide/v1/get_detail_param";

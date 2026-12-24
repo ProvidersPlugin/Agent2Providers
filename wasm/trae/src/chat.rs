@@ -2,7 +2,7 @@
 //! 已输出后绝不重放；流后半正式quota错误返回主机，冷却记账能力未接，不私改账号状态。
 
 use super::{
-    account, client, credentials, device, endpoints, errors, events::Decoder, headers, models,
+    account, agentv3, client, credentials, device, endpoints, errors, events::Decoder, headers, models,
     payload, refresh,
     stream::{parse_session_usage, Output, SessionCacheUsage},
     util,
@@ -267,6 +267,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         };
         let mut try_shaped = false;
         let mut stored_4011: Option<Error> = None;
+        let mut v3_tried = false;
         loop {
             let secret = credentials::parse(&record["secret"])?;
             account::unchanged(&record["secret"])?;
@@ -312,6 +313,25 @@ pub fn forward(mut params: Value) -> Result<()> {
                     other => other,
                 }
             };
+            if let Err(error) = &result {
+                if error.upstream_code == Some(4011) && !v3_tried {
+                    v3_tried = true;
+                    // Trae CN 自 2026-12-21 起对部分账号的 llm_utils_chat 一律回 4011：改问 agent-v3 任务通道。
+                    // 该通道按登录设备的派生形态（15 位 deviceId + 64 位 machineId）判设备，与 chatDevice 一致。
+                    let shaped = derived.as_ref().unwrap_or(&secret);
+                    match agentv3::attempt(shaped, &route, &body, &session, &shown) {
+                        Ok(()) => {
+                            let _ = models::remember(&record["secret"], &model, &route);
+                            return Ok(());
+                        }
+                        Err((true, error)) => return Err(error),
+                        Err((false, error)) => {
+                            last = error;
+                            break;
+                        }
+                    }
+                }
+            }
             if output.started || output.observed_tools() {
                 if using_shaped && shape_mode != DeviceShapeMode::Shaped {
                     save_shape_mode(&secret, "shaped");

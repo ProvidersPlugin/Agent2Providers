@@ -57,6 +57,7 @@ pub fn token_request(
         return Err(Error::http(401, "Loomy 账号缺少 session"));
     }
     let headers = json!({ "token": session, "Authorization": format!("Bearer {session}"),
+        "X-Loomy-Client": super::CLIENT_IDENTITY,
         "Content-Type": "application/json", "Accept": "application/json" });
     let response = http::open(method, &format!("{INTEGRATION_BASE}{path}"), headers, body)
         .map_err(|mut error| {

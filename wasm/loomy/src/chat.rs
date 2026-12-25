@@ -192,7 +192,8 @@ pub fn forward(mut params: Value) -> Result<()> {
     body["stream"] = json!(true);
     let anthropic = models::protocol(&model, &session)? == "anthropic";
     super::history::adapt(&mut body, &model)?;
-    let mut headers = headers::build(&session, &client_headers, false, &conversation)?;
+    let account_key = account::identity(&record["secret"]);
+    let mut headers = headers::build(&session, &client_headers, false, &conversation, &account_key)?;
     let path = if anthropic {
         body = protocol::request("anthropic", &body, &model)?;
         headers["anthropic-version"] = json!("2023-06-01");
@@ -210,11 +211,18 @@ pub fn forward(mut params: Value) -> Result<()> {
     )?;
     if errors::is_error_response(response.status, &response.headers) {
         let status = response.status;
+        let retry_after_at = (status == 429)
+            .then(|| errors::parse_retry_after(&response.header_values("retry-after"), sdk::now()))
+            .flatten();
         let bytes = response.bytes(1024 * 1024)?;
         let payload: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| json!({ "message": String::from_utf8_lossy(&bytes) }));
         account::ensure_current(&record)?;
-        return Err(errors::http_error(status, &payload, &[&session]));
+        let mut error = errors::http_error(status, &payload, &[&session]);
+        if error.status == Some(429) && error.reset_at.is_none() {
+            error.reset_at = retry_after_at;
+        }
+        return Err(error);
     }
     let mut output = Output::default();
     let result = output.consume(

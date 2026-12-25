@@ -27,7 +27,9 @@ pub const ID: &str = "loomy";
 pub const ACCOUNT_BASE: &str = "https://account.xfinfr.com";
 pub const INTEGRATION_BASE: &str = "https://loomyad.xunfei.cn";
 pub const MODEL_BASE: &str = "https://loomyad.xunfei.cn/api/v1";
-pub const CLIENT_VERSION: &str = "0.9.39";
+pub const CLIENT_VERSION: &str = "2.0.0";
+pub const CLIENT_IDENTITY: &str = "loomy-desktop/2.0.0";
+pub const KERNEL_IDENTITY: &str = "pi/1.4.0";
 
 fn metadata() -> Value {
     use sdk::error_rules::{attach, class, rule};

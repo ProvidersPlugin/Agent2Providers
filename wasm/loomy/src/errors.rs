@@ -3,6 +3,23 @@
 use agent2api_wasm_sdk::{json, Error, Value};
 
 pub const SUCCESS: &str = "000000";
+const MAX_RETRY_AFTER_SECS: i64 = 7 * 86_400;
+
+pub fn parse_retry_after(values: &[&str], now_ms: i64) -> Option<i64> {
+    let raw = values.iter().map(|v| v.trim()).find(|v| !v.is_empty())?;
+    if let Ok(seconds) = raw.parse::<u64>() {
+        let seconds = i64::try_from(seconds).ok()?;
+        if !(1..=MAX_RETRY_AFTER_SECS).contains(&seconds) {
+            return None;
+        }
+        return now_ms.checked_add(seconds.checked_mul(1000)?);
+    }
+    let timestamp = chrono::DateTime::parse_from_rfc2822(raw)
+        .ok()?
+        .timestamp_millis();
+    let max_at = now_ms.checked_add(MAX_RETRY_AFTER_SECS * 1000)?;
+    (timestamp > now_ms && timestamp <= max_at).then_some(timestamp)
+}
 
 pub fn status(params: &Value) -> u16 {
     params["status"]
@@ -246,5 +263,36 @@ mod tests {
         let other = ensure_success(&json!({ "code": "999999", "desc": "服务繁忙" }), "模型目录查询", "").unwrap_err();
         assert_eq!(other.status, Some(502));
         assert_eq!(other.code.as_deref(), Some("loomy_upstream"));
+    }
+
+    #[test]
+    fn parses_retry_after_seconds_and_http_dates_with_bounds() {
+        let now_ms = chrono::DateTime::parse_from_rfc2822("Fri, 25 Dec 2026 08:00:00 GMT")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            parse_retry_after(&["  ", "120"], now_ms),
+            Some(now_ms + 120_000)
+        );
+        assert_eq!(
+            parse_retry_after(&["Fri, 25 Dec 2026 08:05:00 GMT"], now_ms),
+            Some(now_ms + 300_000)
+        );
+        assert_eq!(parse_retry_after(&[], now_ms), None);
+        assert_eq!(parse_retry_after(&["0"], now_ms), None);
+        assert_eq!(parse_retry_after(&["-5"], now_ms), None);
+        assert_eq!(
+            parse_retry_after(&["604801"], now_ms),
+            None
+        );
+        assert_eq!(
+            parse_retry_after(&["Fri, 25 Dec 2026 07:59:59 GMT"], now_ms),
+            None
+        );
+        assert_eq!(
+            parse_retry_after(&["Sat, 02 Jan 2027 08:00:00 GMT"], now_ms),
+            None
+        );
+        assert_eq!(parse_retry_after(&["not-a-date"], now_ms), None);
     }
 }

@@ -3,7 +3,7 @@
 use agent2api_wasm_sdk::{json, Result, Value};
 use sha2::{Digest, Sha256};
 
-use super::{sign, CLIENT_VERSION};
+use super::{sign, CLIENT_IDENTITY, KERNEL_IDENTITY};
 
 fn header(headers: &Value, name: &str) -> Option<String> {
     let value = headers
@@ -75,7 +75,34 @@ fn session_ids(
     Ok((chat_id, affinity))
 }
 
-pub fn build(session: &str, incoming: &Value, image: bool, gateway_session: &str) -> Result<Value> {
+pub fn device_id(account_key: &str) -> Option<String> {
+    let trimmed = account_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(format!("loomy-device:{trimmed}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!(
+        "desktop-{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+pub fn build(
+    session: &str,
+    incoming: &Value,
+    image: bool,
+    gateway_session: &str,
+    account_key: &str,
+) -> Result<Value> {
     let (chat_id, affinity) = session_ids(incoming, gateway_session, sign::uuid)?;
     let msg_id = match header(incoming, "msgid").or_else(|| header(incoming, "x-request-id")) {
         Some(value) => value,
@@ -91,11 +118,16 @@ pub fn build(session: &str, incoming: &Value, image: bool, gateway_session: &str
         "Content-Type": "application/json;charset=utf-8", "token": session, "Authorization": format!("Bearer {session}"),
         "traceparent": traceparent, "ChatId": chat_id, "MsgId": msg_id, "TurnId": turn_id,
         "x-session-affinity": affinity,
-        "InvokeOrigin": "user", "X-Loomy-Request-Purpose": if image { "image.generate" } else { "chat.message" },
+        "InvokeOrigin": "user",
+        "X-Loomy-Client": CLIENT_IDENTITY,
+        "X-Loomy-Request-Purpose": if image { "image_generate" } else { "chat.message" },
         "Accept": if image { "application/json" } else { "text/event-stream" }
     });
+    if let Some(device) = device_id(account_key) {
+        headers["X-Loomy-Device-ID"] = json!(device);
+    }
     if !image {
-        headers["loomy-version"] = json!(CLIENT_VERSION);
+        headers["X-Loomy-Kernel"] = json!(KERNEL_IDENTITY);
     }
     Ok(headers)
 }
@@ -110,10 +142,10 @@ mod tests {
 
     #[test]
     fn conversation_and_affinity_survive_message_changes() {
-        let first = build("test-session", &incoming(), false, "conversation-1").unwrap();
+        let first = build("test-session", &incoming(), false, "conversation-1", "loomy-1").unwrap();
         let mut next = incoming();
         next["MsgId"] = json!("msg-next");
-        let next = build("test-session", &next, false, "conversation-1").unwrap();
+        let next = build("test-session", &next, false, "conversation-1", "loomy-1").unwrap();
         assert_eq!(first["ChatId"], next["ChatId"]);
         assert_eq!(first["x-session-affinity"], next["x-session-affinity"]);
         assert_ne!(first["MsgId"], next["MsgId"]);
@@ -123,7 +155,7 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("ses_"));
-        let other = build("test-session", &incoming(), false, "conversation-2").unwrap();
+        let other = build("test-session", &incoming(), false, "conversation-2", "loomy-1").unwrap();
         assert_ne!(first["ChatId"], other["ChatId"]);
         assert_ne!(first["x-session-affinity"], other["x-session-affinity"]);
     }
@@ -138,8 +170,8 @@ mod tests {
         input["X-Loomy-Request-Purpose"] = json!("chat.title");
         input["Authorization"] = json!("Bearer downstream-key");
         input["token"] = json!("downstream-key");
-        for (image, purpose) in [(false, "chat.message"), (true, "image.generate")] {
-            let headers = build("test-session", &input, image, "gateway-thread").unwrap();
+        for (image, purpose) in [(false, "chat.message"), (true, "image_generate")] {
+            let headers = build("test-session", &input, image, "gateway-thread", "loomy-1").unwrap();
             assert_eq!(headers["ChatId"], "chat-parent");
             assert_eq!(headers["TurnId"], "msg-parent");
             assert_eq!(headers["x-session-affinity"], "ses_official");
@@ -155,8 +187,8 @@ mod tests {
         for name in ["x-opencode-session", "x-session-id", "x-session-affinity"] {
             let mut input = incoming();
             input[name] = json!("ses_client");
-            let first = build("test-session", &input, false, "").unwrap();
-            let next = build("test-session", &input, false, "ses_client").unwrap();
+            let first = build("test-session", &input, false, "", "loomy-1").unwrap();
+            let next = build("test-session", &input, false, "ses_client", "loomy-1").unwrap();
             assert_eq!(first["ChatId"], next["ChatId"]);
             assert_eq!(first["x-session-affinity"], next["x-session-affinity"]);
             if name == "x-session-affinity" {
@@ -171,7 +203,7 @@ mod tests {
         input["ChatId"] = json!("chat-test");
         input["TurnId"] = json!("bad\r\nheader");
         input["X-Session-Affinity"] = json!("bad\nheader");
-        let headers = build("test-session", &input, false, "").unwrap();
+        let headers = build("test-session", &input, false, "", "loomy-1").unwrap();
         assert_eq!(headers["TurnId"], "msg-test");
         assert!(headers["x-session-affinity"]
             .as_str()
@@ -192,20 +224,64 @@ mod tests {
 
     #[test]
     fn gateway_session_wins_over_conflicting_client_identifiers() {
-        let expected = build("test-session", &incoming(), false, "gateway-thread").unwrap();
+        let expected = build("test-session", &incoming(), false, "gateway-thread", "loomy-1").unwrap();
         let mut input = incoming();
         input["ah-thread-id"] = json!("gateway-thread");
         for alternative in ["client-a", "client-b"] {
             for name in ["x-opencode-session", "x-session-id", "x-session-affinity"] {
                 input[name] = json!(alternative);
             }
-            let actual = build("test-session", &input, false, "gateway-thread").unwrap();
+            let actual = build("test-session", &input, false, "gateway-thread", "loomy-1").unwrap();
             assert_eq!(actual["ChatId"], expected["ChatId"]);
             assert_eq!(actual["x-session-affinity"], expected["x-session-affinity"]);
         }
         input["ah-thread-id"] = json!("other-thread");
-        let other = build("test-session", &input, false, "other-thread").unwrap();
+        let other = build("test-session", &input, false, "other-thread", "loomy-1").unwrap();
         assert_ne!(other["ChatId"], expected["ChatId"]);
         assert_ne!(other["x-session-affinity"], expected["x-session-affinity"]);
+    }
+
+    #[test]
+    fn sends_v2_identity_without_legacy_version_or_risk_claims() {
+        let chat = build("test-session", &incoming(), false, "thread-1", "loomy-123").unwrap();
+        assert_eq!(chat["X-Loomy-Client"], CLIENT_IDENTITY);
+        assert_eq!(chat["X-Loomy-Kernel"], KERNEL_IDENTITY);
+        assert_eq!(chat["X-Loomy-Device-ID"], device_id("loomy-123").unwrap());
+        assert_eq!(chat["X-Loomy-Request-Purpose"], "chat.message");
+        assert!(chat.get("loomy-version").is_none());
+        assert!(chat.get("X-Loomy-Device-Token").is_none());
+        assert!(chat.get("X-Loomy-Risk-Authorized").is_none());
+
+        let image = build("test-session", &incoming(), true, "thread-1", "loomy-123").unwrap();
+        assert_eq!(image["X-Loomy-Client"], CLIENT_IDENTITY);
+        assert_eq!(image["X-Loomy-Device-ID"], device_id("loomy-123").unwrap());
+        assert_eq!(image["X-Loomy-Request-Purpose"], "image_generate");
+        assert!(image.get("X-Loomy-Kernel").is_none());
+        assert!(image.get("loomy-version").is_none());
+        assert!(image.get("X-Loomy-Device-Token").is_none());
+        assert!(image.get("X-Loomy-Risk-Authorized").is_none());
+
+        let no_device = build("test-session", &incoming(), false, "thread-1", "   ").unwrap();
+        assert!(no_device.get("X-Loomy-Device-ID").is_none());
+    }
+
+    #[test]
+    fn device_id_is_stable_per_account_and_v4_shaped() {
+        assert_eq!(device_id(""), None);
+        assert_eq!(device_id("   "), None);
+        let one = device_id("loomy-1001").unwrap();
+        let same = device_id(" loomy-1001 ").unwrap();
+        let other = device_id("loomy-1002").unwrap();
+        assert_eq!(one, same);
+        assert_ne!(one, other);
+        let uuid = one.strip_prefix("desktop-").unwrap();
+        let parts: Vec<&str> = uuid.split('-').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), vec![8, 4, 4, 4, 12]);
+        assert!(parts[2].starts_with('4'));
+        assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
+        assert!(parts
+            .iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))));
     }
 }

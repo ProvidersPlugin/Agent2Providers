@@ -81,10 +81,11 @@ pub fn generate(mut params: Value, editing: bool) -> Result<Value> {
         }
     }
     account::ensure_current(&record)?;
+    let account_key = account::identity(&record["secret"]);
     let response = http::open(
         "POST",
         &format!("{MODEL_BASE}/images/generations"),
-        headers::build(&session, &client_headers, true, &conversation)?,
+        headers::build(&session, &client_headers, true, &conversation, &account_key)?,
         Some(&body),
     )
     .map_err(|_| uncertain("请求传输失败"))?;

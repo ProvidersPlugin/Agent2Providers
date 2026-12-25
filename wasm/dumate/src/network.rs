@@ -2,6 +2,9 @@ use agent2api_wasm_sdk::{http, json, Error, Result, Value};
 
 use crate::{credentials::Cookies, endpoints, errors};
 
+const DESKTOP_VERSION: &str = "1.0.100";
+const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) qianfan-desktop-app/1.0.100 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36";
+
 pub fn web_headers(cookie: &Cookies, origin: &str) -> Value {
     let mut headers = json!({ "Cookie": cookie.header, "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9", "X-Dumate-Client-Type": "web",
@@ -12,6 +15,29 @@ pub fn web_headers(cookie: &Cookies, origin: &str) -> Value {
         headers["csrftoken"] = json!(csrf);
     }
     headers
+}
+
+// 活动写动作（目前仅签到）需整套桌面客户端形状头；单变量隔离实测缺一不可，
+// 只读端点与其它接口保持 web 形状（见 wearetheone777/dumate2api#30）。
+fn desktop_activity_headers(cookie: &Cookies, origin: &str) -> Value {
+    let mut headers = web_headers(cookie, origin);
+    headers["X-Dumate-Client-Type"] = json!("desktop");
+    headers["dumate-version"] = json!(DESKTOP_VERSION);
+    headers["User-Agent"] = json!(DESKTOP_UA);
+    headers["X-Requested-With"] = json!("XMLHttpRequest");
+    headers["X-Dumate-Device-Id"] = json!(format!(
+        "1|windows.{}",
+        crate::util::digest(&format!("dumate-desktop-device:{}", cookie.header))
+    ));
+    headers
+}
+
+fn request_headers(method: &str, path: &str, cookie: &Cookies, origin: &str) -> Value {
+    if method.eq_ignore_ascii_case("POST") && path == endpoints::BONUS {
+        desktop_activity_headers(cookie, origin)
+    } else {
+        web_headers(cookie, origin)
+    }
 }
 
 pub fn gateway_headers(token: &str, tools: bool) -> Value {
@@ -131,7 +157,7 @@ fn open_web(
     let response = http::open_timeout(
         method,
         &format!("{origin}{path}"),
-        web_headers(cookie, origin),
+        request_headers(method, path, cookie, origin),
         body,
         20_000,
     )?;
@@ -259,6 +285,72 @@ mod tests {
         assert_eq!(headers["Cookie"], json!(cookie.header));
         assert_eq!(headers["X-Dumate-Client-Type"], json!("web"));
         assert_eq!(headers["Content-Type"], json!("application/json"));
+        Ok(())
+    }
+
+    #[test]
+    fn bonus_post_uses_desktop_activity_headers() -> Result<()> {
+        let cookie = Cookies::parse(&json!({
+            "cookie": "BDUSS=1234567890abcdef; STOKEN=stoken123; bce-user-info=csrf123"
+        }))?;
+        let headers = request_headers("POST", endpoints::BONUS, &cookie, endpoints::CONSOLE);
+        assert_eq!(headers["X-Dumate-Client-Type"], json!("desktop"));
+        assert_eq!(headers["dumate-version"], json!(DESKTOP_VERSION));
+        assert_eq!(headers["User-Agent"], json!(DESKTOP_UA));
+        assert_eq!(headers["X-Requested-With"], json!("XMLHttpRequest"));
+        assert_eq!(headers["csrftoken"], json!("csrf123"));
+        assert_eq!(headers["Origin"], json!(endpoints::CONSOLE));
+        assert_eq!(headers["Referer"], json!(format!("{}/app", endpoints::CONSOLE)));
+        let device = match headers["X-Dumate-Device-Id"].as_str() {
+            Some(value) => value,
+            None => "",
+        };
+        assert!(device.starts_with("1|windows."));
+        let suffix = device.trim_start_matches("1|windows.");
+        assert_eq!(suffix.len(), 64);
+        assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        Ok(())
+    }
+
+    #[test]
+    fn only_bonus_post_uses_desktop_shape() -> Result<()> {
+        let cookie = Cookies::parse(&json!({
+            "cookie": "BDUSS=1234567890abcdef; STOKEN=stoken123"
+        }))?;
+        for (method, path) in [
+            ("GET", endpoints::BONUS_INFO),
+            ("GET", endpoints::QUOTA),
+            ("GET", endpoints::USER),
+            ("POST", "/api/dumate/activity/growth-plan/draw"),
+        ] {
+            let headers = request_headers(method, path, &cookie, endpoints::WEB_BAIDU);
+            assert_eq!(headers["X-Dumate-Client-Type"], json!("web"));
+            assert!(headers.get("dumate-version").is_none());
+            assert!(headers.get("X-Requested-With").is_none());
+            assert!(headers.get("X-Dumate-Device-Id").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_device_id_is_stable_per_account() -> Result<()> {
+        let first = Cookies::parse(&json!({
+            "cookie": "BDUSS=1234567890abcdef; STOKEN=stoken123"
+        }))?;
+        let second = Cookies::parse(&json!({
+            "cookie": "BDUSS=fedcba0987654321; STOKEN=stoken456"
+        }))?;
+        let one = request_headers("POST", endpoints::BONUS, &first, endpoints::WEB_BAIDU)
+            ["X-Dumate-Device-Id"]
+            .clone();
+        let again = request_headers("POST", endpoints::BONUS, &first, endpoints::WEB_BAIDU)
+            ["X-Dumate-Device-Id"]
+            .clone();
+        let other = request_headers("POST", endpoints::BONUS, &second, endpoints::WEB_BAIDU)
+            ["X-Dumate-Device-Id"]
+            .clone();
+        assert_eq!(one, again);
+        assert_ne!(one, other);
         Ok(())
     }
 

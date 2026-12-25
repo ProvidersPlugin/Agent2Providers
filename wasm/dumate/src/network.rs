@@ -2,8 +2,8 @@ use agent2api_wasm_sdk::{http, json, Error, Result, Value};
 
 use crate::{credentials::Cookies, endpoints, errors};
 
-const DESKTOP_VERSION: &str = "1.0.100";
-const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) qianfan-desktop-app/1.0.100 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36";
+const DESKTOP_VERSION: &str = "1.1.0";
+const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) qianfan-desktop-app/1.1.0 Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36";
 
 pub fn web_headers(cookie: &Cookies, origin: &str) -> Value {
     let mut headers = json!({ "Cookie": cookie.header, "Accept": "application/json, text/plain, */*",

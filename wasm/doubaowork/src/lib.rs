@@ -30,7 +30,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 agent2api_wasm_sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_NO_USAGE_RETRY,
+        SEMANTIC_QUOTA_EXHAUSTED, SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_VERIFICATION_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::PROVIDER, "label": "豆包工作", "order": 30,
         "capabilities": {
             "chat": true, "stateful": true, "refresh": false, "model_refresh": true,
@@ -47,7 +50,7 @@ fn metadata() -> Value {
         "default_models": [], "readiness": gates::status(), "migration_status": gates::status(),
         "checkin": {"description": "豆包工作每日签到已锁定官方桌面端安全校验，仅支持只读查询今日签到状态，请打开豆包工作桌面端手动签到。其他已完成任务可在活动福利逐项领取。",
             "daily": false, "modes": [], "onboarding": false, "plans": false} });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("quota", &[429], &["doubaowork_quota_limited", "doubaowork_request_limited"]),
@@ -59,6 +62,18 @@ fn metadata() -> Value {
         vec![
             rule("doubao_verify", "账号需人机验证", "上游要求在官方页面完成人机验证时，冷却该账号并切换其他账号。", "auth", &[429], "doubaowork_verification_required", "switch_account", "fixed", 1800, true, 7200, "account"),
             rule("doubao_sub_403", "账号未开通模型权限（403）", "当前账号不支持所选订阅专属模型时，将该账号此模型优先级调到最低并换号尝试。", "unsupported", &[403], "", "switch_account", "deprioritize", 1800, true, 7200, "model"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["doubaowork_auth_expired"]),
+            semantic(
+                SEMANTIC_VERIFICATION_REQUIRED,
+                &["doubaowork_verification_required"],
+            ),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["doubaowork_quota_limited"]),
+            semantic(SEMANTIC_NO_USAGE_RETRY, &["usage_unavailable"]),
         ],
     )
 }

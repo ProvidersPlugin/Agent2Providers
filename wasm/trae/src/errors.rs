@@ -256,6 +256,14 @@ pub fn upstream(status: u16, body: &Value) -> Error {
             "trae_rate_limited",
             Cow::Borrowed("Trae 当前参与人数过多或临时拒绝本次请求（9074），请稍后重试"),
         )
+    } else if marker == "trae_access_rejected"
+        || (c == Some(4011) && (status == 403 || text.contains("access_rejected")))
+    {
+        (
+            403,
+            "trae_access_rejected",
+            Cow::Borrowed("Trae 上游拒绝访问（HTTP 403，业务码 4011），可能是网关校验未通过或账号受限"),
+        )
     } else if c == Some(4011) {
         (
             429,
@@ -515,5 +523,54 @@ mod tests {
             &json!({ "code": "eyJhbGciOiJIUzI1NiJ9.payload.sig" }),
         );
         assert_eq!(unsafe_code.message, "Trae 上游未接受本次请求（HTTP 500）");
+    }
+
+    #[test]
+    fn distinguishes_http_403_access_rejected_4011_from_rate_limit_4011() {
+        let rejected = upstream(
+            403,
+            &json!({ "code": 4011, "message": "access_rejected [U002] Bearer secret-token" }),
+        );
+        assert_eq!(rejected.status, Some(403));
+        assert_eq!(rejected.code.as_deref(), Some("trae_access_rejected"));
+        assert_eq!(rejected.upstream_code, Some(4011));
+        assert!(rejected.message.contains("403") && rejected.message.contains("4011"));
+        assert!(!rejected.message.contains("secret-token"));
+        assert!(!rejected.message.contains("U002"));
+
+        let rate = upstream(200, &json!({ "code": 4011, "message": "rate limit" }));
+        assert_eq!(rate.status, Some(429));
+        assert_eq!(rate.code.as_deref(), Some("trae_rate_limited"));
+        assert_eq!(rate.upstream_code, Some(4011));
+        assert_ne!(rejected.message, rate.message);
+
+        // HTTP 200 SSE 中明确带有 access_rejected 时同样区分，不误判成普通限流。
+        let sse_rejected = upstream(
+            200,
+            &json!({ "code": 4011, "message": "access_rejected [U002]" }),
+        );
+        assert_eq!(sse_rejected.status, Some(403));
+        assert_eq!(sse_rejected.code.as_deref(), Some("trae_access_rejected"));
+        assert_eq!(sse_rejected.upstream_code, Some(4011));
+
+        // 宿主 classify 与二次 classify 保持幂等且保留 upstream_code。
+        let classified = classify(
+            403,
+            &json!({ "code": 4011, "message": "access_rejected [U002]" }),
+        );
+        assert_eq!(classified["kind"], json!("fatal"));
+        assert_eq!(classified["status"], json!(403));
+        assert_eq!(classified["upstream_code"], json!(4011));
+        assert_eq!(classified["message"], json!(rejected.message));
+
+        let reclassified = classify(
+            403,
+            &json!({
+                "providerCode": "trae_access_rejected",
+                "upstreamCode": 4011,
+                "message": rejected.message
+            }),
+        );
+        assert_eq!(reclassified, classified);
     }
 }

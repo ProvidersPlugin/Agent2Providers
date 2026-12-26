@@ -62,8 +62,31 @@ pub fn start(params: &Value) -> Result<Value> {
     Ok(started)
 }
 
+fn normalize_callback(params: &Value) -> Result<Value> {
+    let raw_payload = &params["source"]["payload"];
+    if let Some(cap) = sdk::webview_capture::try_parse(raw_payload) {
+        if !matches!(
+            cap.origin.as_str(),
+            "https://console.bce.baidu.com" | "https://www.dumate.cn"
+        ) {
+            return Err(Error::http(400, "百度搭子登录回调来源不匹配"));
+        }
+        return account::normalize(&json!({
+            "provider": endpoints::PROVIDER,
+            "source": {
+                "kind": "manual",
+                "payload": {
+                    "cookies": raw_payload["cookies"],
+                    "webOrigin": endpoints::CONSOLE
+                }
+            }
+        }));
+    }
+    account::normalize(params)
+}
+
 pub fn callback(params: &Value) -> Result<Value> {
-    sdk::cookie_login::callback(endpoints::PROVIDER, params, account::normalize)
+    sdk::cookie_login::callback(endpoints::PROVIDER, params, normalize_callback)
 }
 
 pub fn poll(params: &Value) -> Result<Value> {

@@ -31,7 +31,10 @@ use agent2api_wasm_sdk::{json, Error, Result, Value};
 agent2api_wasm_sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use agent2api_wasm_sdk::error_rules::{attach, class, rule};
+    use agent2api_wasm_sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_REFRESH_UNCONFIRMED,
+        SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::ID, "label": "WorkBuddy 国内版", "order": 15,
         "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": true, "usage": true,
             "checkin": true, "claims": true, "web_login": true, "sse_model_rewrite": false, "sse_strip_newline_chunks": true,
@@ -43,7 +46,7 @@ fn metadata() -> Value {
         "admin_panels": ["growth_tasks"], "default_models": catalog::fallback()["models"],
         "account_features": { "usage": true, "credit_detail": true, "credit_expiry": true, "edition": true, "identifier": ["uid"], "expiry": ["expiresAt"] },
         "checkin": { "description": "国内个人账号每日签到；成长活跃和连登奖励独立核对", "daily": true, "modes": ["checkin"], "growth": true } });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("transient", &[], &["14003", "6001", "6002", "6005", "6006"]),
@@ -55,6 +58,13 @@ fn metadata() -> Value {
         vec![
             rule("wb_restricted", "账号受限（11140）", "上游标记账号存在异常行为时，将该账号长期冷却并立即切换其他可用账号。", "auth", &[], "11140", "switch_account", "fixed", 3600, true, 86400, "account"),
             rule("wb_content_11128", "敏感词拦截（11128）", "提示词触发上游敏感词检查时，将当前对象降级并切换可用候选。", "content", &[], "11128", "switch_provider", "deprioritize", 600, false, 600, "model"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["refresh_token_expired"]),
+            semantic(SEMANTIC_REFRESH_UNCONFIRMED, &["refresh_outcome_uncertain"]),
         ],
     )
 }

@@ -44,7 +44,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_REFRESH_UNCONFIRMED, SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::ID, "label": endpoints::LABEL, "order": 27,
         "capabilities": { "chat": true, "stateful": true, "refresh": true, "model_refresh": true,
             "usage": true, "web_login": true, "checkin": false, "claims": false,
@@ -59,7 +62,7 @@ fn metadata() -> Value {
         "account_features": { "usage": true, "credit_detail": false, "edition": true,
             "identifier": ["userId"], "expiry": ["expiresAt"], "email_as_name": true },
         "default_models": catalog::fallback()["models"] });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("balance", &[402], &["accio_balance"]),
@@ -68,6 +71,14 @@ fn metadata() -> Value {
             class("content", &[], &["accio_content_blocked"]),
         ],
         vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["accio_auth"]),
+            semantic(SEMANTIC_REFRESH_UNCONFIRMED, &["accio_refresh_unconfirmed"]),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["accio_balance"]),
+        ],
     )
 }
 

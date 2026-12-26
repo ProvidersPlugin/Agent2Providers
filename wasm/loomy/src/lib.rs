@@ -32,7 +32,10 @@ pub const CLIENT_IDENTITY: &str = "loomy-desktop/2.0.0";
 pub const KERNEL_IDENTITY: &str = "pi/1.4.0";
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_SERVICE_RESTRICTED,
+    };
     let meta = json!({
         "id": ID, "label": "Loomy", "order": 5,
         "capabilities": {
@@ -48,7 +51,7 @@ fn metadata() -> Value {
             "daily": true, "modes": ["checkin"], "onboarding": true },
         "default_models": []
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("balance", &[402], &["loomy_balance"]),
@@ -71,6 +74,14 @@ fn metadata() -> Value {
             86400,
             "account",
         )],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["loomy_authentication"]),
+            semantic(SEMANTIC_SERVICE_RESTRICTED, &["loomy_account_disabled"]),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["loomy_balance"]),
+        ],
     )
 }
 

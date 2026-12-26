@@ -32,7 +32,10 @@ pub const PROVIDER_ID: &str = "cline-free";
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_REFRESH_UNCONFIRMED,
+        SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": PROVIDER_ID, "label": "Cline 免费池", "order": 17,
         "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": false, "claims": false, "web_login": true, "sse_model_rewrite": true,
@@ -40,12 +43,41 @@ fn metadata() -> Value {
         "login_methods": [{ "kind": "browser", "button": "浏览器登录" }],
         "account_features": { "usage": true, "identifier": ["uid", "account"], "expiry": ["expiresAt"], "default_limiters": [] },
         "admin_panels": ["upstream_headers"], "default_models": models::defaults() });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("rate_limit", &[429], &[]),
         ],
         vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(
+                SEMANTIC_RELOGIN_REQUIRED,
+                &[
+                    "refresh_token_expired",
+                    "cline_desktop_relogin_required",
+                    "cline_refresh_denied",
+                    "cline_refresh_identity_unconfirmed",
+                ],
+            ),
+            semantic(
+                SEMANTIC_REFRESH_UNCONFIRMED,
+                &[
+                    "cline_refresh_result_unconfirmed",
+                    "cline_refresh_source_changed",
+                    "cline_refresh_source_unconfirmed",
+                    "cline_refresh_save_unconfirmed",
+                    "cline_refresh_invalid_response",
+                    "cline_refresh_missing_field",
+                    "cline_refresh_field_type",
+                    "cline_refresh_empty_field",
+                    "cline_refresh_alias_conflict",
+                    "cline_refresh_rejected",
+                ],
+            ),
+        ],
     )
 }
 

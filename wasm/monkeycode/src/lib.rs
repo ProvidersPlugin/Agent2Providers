@@ -23,7 +23,9 @@ use agent2api_wasm_sdk::{json, Error, Result, Value};
 agent2api_wasm_sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use agent2api_wasm_sdk::error_rules::{attach, class, rule};
+    use agent2api_wasm_sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({
         "id": endpoints::ID, "label": "MonkeyCode 国内版", "order": 20,
         "capabilities": {
@@ -48,7 +50,7 @@ fn metadata() -> Value {
             "modes": [], "daily": true, "onboarding": false, "plans": false, "growth": false },
         "default_models": [], "readiness": gates::status()
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("rate_limit", &[409], &["10811", "monkeycode_task_busy"]),
@@ -57,6 +59,13 @@ fn metadata() -> Value {
         vec![
             rule("mc_task_busy", "任务并发名额已满（409）", "账号当前后台任务名额占满时，短冷却该账号并切换其他可用账号。", "rate_limit", &[409], "monkeycode_task_busy", "switch_account", "fixed", 60, true, 300, "account"),
         ],
+    );
+    attach_semantics(
+        meta,
+        vec![semantic(
+            SEMANTIC_RELOGIN_REQUIRED,
+            &["monkeycode_session_expired"],
+        )],
     )
 }
 

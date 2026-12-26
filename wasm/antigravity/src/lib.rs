@@ -31,7 +31,11 @@ pub const PROVIDER_ID: &str = "antigravity";
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_ACCOUNT_INELIGIBLE,
+        SEMANTIC_NO_USAGE_RETRY, SEMANTIC_QUOTA_EXHAUSTED, SEMANTIC_RELOGIN_REQUIRED,
+        SEMANTIC_SERVICE_RESTRICTED, SEMANTIC_VERIFICATION_REQUIRED,
+    };
     let meta = json!({
         "id": PROVIDER_ID,
         "label": "Antigravity",
@@ -63,7 +67,7 @@ fn metadata() -> Value {
         "desktop_launch": desktop_launch::summary(),
         "default_models": catalog_shape::fallback()
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("quota", &[429], &["antigravity_quota"]),
@@ -125,6 +129,30 @@ fn metadata() -> Value {
                 7200,
                 "account",
             ),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(
+                SEMANTIC_RELOGIN_REQUIRED,
+                &["antigravity_credentials", "antigravity_scope_relogin"],
+            ),
+            semantic(
+                SEMANTIC_VERIFICATION_REQUIRED,
+                &[
+                    "antigravity_verification_required",
+                    "antigravity_account_action",
+                    "usage_verification_required",
+                ],
+            ),
+            semantic(
+                SEMANTIC_SERVICE_RESTRICTED,
+                &["antigravity_service_restricted"],
+            ),
+            semantic(SEMANTIC_ACCOUNT_INELIGIBLE, &["antigravity_eligibility"]),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["antigravity_quota"]),
+            semantic(SEMANTIC_NO_USAGE_RETRY, &["usage_unavailable"]),
         ],
     )
 }

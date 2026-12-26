@@ -2,6 +2,27 @@
 
 use serde_json::{json, Value};
 
+pub const SEMANTIC_RELOGIN_REQUIRED: &str = "relogin_required";
+pub const SEMANTIC_REFRESH_UNCONFIRMED: &str = "refresh_unconfirmed";
+pub const SEMANTIC_VERIFICATION_REQUIRED: &str = "verification_required";
+pub const SEMANTIC_SERVICE_RESTRICTED: &str = "service_restricted";
+pub const SEMANTIC_ACCOUNT_INELIGIBLE: &str = "account_ineligible";
+pub const SEMANTIC_QUOTA_EXHAUSTED: &str = "quota_exhausted";
+pub const SEMANTIC_NO_USAGE_RETRY: &str = "no_usage_retry";
+
+pub fn semantic(name: &str, codes: &[&str]) -> Value {
+    json!({ "semantic": name, "codes": codes })
+}
+
+pub fn attach_semantics(mut meta: Value, semantics: Vec<Value>) -> Value {
+    if !semantics.is_empty() {
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("error_semantics".to_string(), Value::Array(semantics));
+        }
+    }
+    meta
+}
+
 pub fn class(kind: &str, statuses: &[u16], codes: &[&str]) -> Value {
     json!({ "kind": kind, "statuses": statuses, "codes": codes })
 }

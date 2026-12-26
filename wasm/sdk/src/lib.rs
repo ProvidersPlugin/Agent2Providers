@@ -3,12 +3,14 @@ pub mod antigravity_acp;
 pub mod aws_oidc;
 pub mod catalog;
 pub mod client_device;
+pub mod desktop_credentials;
 pub mod desktop_launch;
 pub mod desktop_refresh;
 pub mod error_rules;
 pub mod http;
 pub mod images;
 pub mod login;
+pub mod pow;
 pub mod protocol;
 pub mod request;
 pub mod refresh_guard;
@@ -21,6 +23,7 @@ pub mod cookie_login;
 pub mod monkeycode_checkin;
 pub mod verification;
 pub mod websocket;
+pub mod webview_capture;
 
 pub use abi::{allocate, dispatch, message_limit, MAX_MESSAGE};
 pub use serde_json::{json, Value};
@@ -43,11 +46,16 @@ pub struct Error {
     pub reset_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_scope: Option<String>,
+    /// 标准账户错误语义（可选）。
+    /// 旧版主程序（<= v3.7.5）解码单次调用返回的 `Error` JSON 时启用了 `deny_unknown_fields`，
+    /// 仅在目标主程序确认支持时才可显式赋值；日常跨版本兼容应优先在 `provider.info` 中声明 `error_semantics`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_semantic: Option<String>,
 }
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), code: None, status: None, upstream_code: None, reset_at: None, credential_scope: None }
+        Self { message: message.into(), code: None, status: None, upstream_code: None, reset_at: None, credential_scope: None, account_semantic: None }
     }
     pub fn coded(message: impl Into<String>, code: impl Into<String>) -> Self {
         Self { code: Some(code.into()), ..Self::new(message) }

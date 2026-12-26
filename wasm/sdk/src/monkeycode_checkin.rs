@@ -155,11 +155,15 @@ pub fn claim(provider: &str) -> Result<Value> {
         return Ok(outcome("failed","上次签到结果仍未确认，本次只查询、不重复提交",None));
     }
     let challenge = request(provider, session,"POST","/api/v1/public/captcha/challenge",Some(&json!({})),false)?;
-    let solved = host("crypto.monkeycode.cap.solve", json!({"challenge": challenge}))?;
-    let solutions = solved["solutions"].as_array().filter(|rows| !rows.is_empty() && rows.len() <= 100
-        && rows.len() as u64 == challenge["challenge"]["c"].as_u64().unwrap_or(0)
-        && rows.iter().all(|row| row.as_u64().is_some())).ok_or_else(pow_error)?;
+    let count = challenge["challenge"]["c"].as_u64().filter(|v| (1..=100).contains(v)).ok_or_else(pow_error)?;
+    let size = challenge["challenge"]["s"].as_u64().filter(|v| (1..=64).contains(v)).ok_or_else(pow_error)?;
+    let difficulty = challenge["challenge"]["d"].as_u64().filter(|v| (1..=4).contains(v)).ok_or_else(pow_error)?;
     let token = challenge["token"].as_str().filter(|token| !token.is_empty() && token.len() <= 256).ok_or_else(pow_error)?;
+    let expires = challenge["expires"].as_i64();
+    let solutions = crate::pow::solve_cap_sha256(token, count, size, difficulty, expires).map_err(|_| pow_error())?;
+    if solutions.len() as u64 != count {
+        return Err(pow_error());
+    }
     let redeemed = request(provider, session,"POST","/api/v1/public/captcha/redeem",Some(&json!({"token":token,"solutions":solutions})),false)?;
     let token = redeemed["token"].as_str().filter(|token| redeemed["success"] == true && !token.is_empty() && token.len() <= 256).ok_or_else(pow_error)?;
     unchanged(&account)?;

@@ -38,7 +38,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_REFRESH_UNCONFIRMED,
+        SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::ID, "label": "Kiro", "order": 31,
         "capabilities": { "chat": true, "stateful": true, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": false, "claims": false, "web_login": true,
@@ -53,7 +56,7 @@ fn metadata() -> Value {
             "usage_detail": false, "edition": false, "identifier": ["accountId", "uid"], "expiry": ["expiresAt"],
             "long_lived": false, "claim": false, "plan_channel": false, "email_as_name": true },
         "default_models": models::fallback() });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("quota", &[429], &["kiro_quota"]),
@@ -64,6 +67,13 @@ fn metadata() -> Value {
         ],
         vec![
             rule("kiro_capacity", "模型容量暂时不足（503）", "上游提示模型容量不足时短保护冷却当前模型并切换账号或提供商。", "transient", &[503], "kiro_model_capacity", "switch_account", "fixed", 60, true, 600, "model"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["kiro_auth"]),
+            semantic(SEMANTIC_REFRESH_UNCONFIRMED, &["refresh_result_unconfirmed"]),
         ],
     )
 }

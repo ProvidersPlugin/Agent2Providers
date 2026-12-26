@@ -6,10 +6,10 @@
 //! helper须拒绝符号链接/非普通文件/空文件/>256KiB；不接受路径参数。
 //! 明文JSON可投影；客户端加密信封明确拒绝，不新增系统解密或进程执行。
 use super::endpoints;
-use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, Error, Result, Value};
 
 pub fn read() -> Result<Value> {
-    let value = sdk::native_call(endpoints::HELPER, "read", json!({})).map_err(|mut error| {
+    let value = sdk::desktop_credentials::read(None).map_err(|mut error| {
         error.status = Some(503);
         error.message =
             "WorkBuddy 本机登录态不可读，请先在官方客户端登录，或改用网页登录和 JSON 导入".into();

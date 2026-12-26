@@ -1,9 +1,9 @@
-//! 客户端声明沿用 1.2.9 常量；OS 族来自受限 runtime.platform，不探测环境/注册表/文件。
+//! 客户端声明沿用 1.3.0 常量；OS 族来自受限 runtime.platform，不探测环境/注册表/文件。
 //! 原外部头文件改为宿主保存的窄设置，只可改客户端身份，不允许覆盖账号认证或组织。
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
-pub const DEFAULT_CLIENT_VERSION: &str = "v1.2.9";
+pub const DEFAULT_CLIENT_VERSION: &str = "v1.3.0";
 
 pub fn schema() -> Value {
     json!({ "version": 1, "title": "小浣熊客户端兼容设置", "runtime_overrides": false,

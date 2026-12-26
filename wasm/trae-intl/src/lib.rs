@@ -39,7 +39,10 @@ pub const PROVIDER_ID: &str = "trae-intl";
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({
         "id": PROVIDER_ID,
         "label": "TRAE 国际版",
@@ -75,7 +78,7 @@ fn metadata() -> Value {
         "refusal_markers": [],
         "default_models": []
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("quota", &[429], &["trae_plan_limit"]),
@@ -113,6 +116,16 @@ fn metadata() -> Value {
                 60,
                 "model",
             ),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(
+                SEMANTIC_RELOGIN_REQUIRED,
+                &["trae_session_expired", "trae_device_rejected"],
+            ),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["trae_plan_limit"]),
         ],
     )
 }

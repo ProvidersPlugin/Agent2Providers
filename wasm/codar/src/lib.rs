@@ -26,7 +26,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_SERVICE_RESTRICTED,
+    };
     let meta = json!({ "id": endpoints::PROVIDER, "label": "科搭 Codar", "order": 35,
         "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": true, "claims": true, "web_login": true,
@@ -41,7 +44,7 @@ fn metadata() -> Value {
             "claim": true, "concurrency_default": 3, "default_limiters": [] },
         "checkin": { "daily": true, "modes": ["checkin"], "description": "滚动24小时签到，先查询状态再领取；已领取或结果未确认时不重复提交。" },
         "default_models": models::defaults() });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("balance", &[402], &["codar_balance"]),
@@ -51,6 +54,14 @@ fn metadata() -> Value {
         vec![
             rule("codar_restricted", "账号状态受限", "上游标记当前账号受限时冷却该账号并切换其他账号。", "auth", &[], "account_restricted", "switch_account", "fixed", 1800, true, 7200, "account"),
             rule("codar_client_not_supported", "客户端凭证受限", "科搭限制登录凭证用于多轮对话或工具调用（仅单轮无工具可通过）；跳过科搭并尝试其他提供商，避免同家账号无效轮询。", "unsupported", &[403, 501], "client_not_supported", "switch_provider", "deprioritize", 1800, true, 7200, "provider"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["codar_token_expired"]),
+            semantic(SEMANTIC_SERVICE_RESTRICTED, &["account_restricted"]),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["codar_balance"]),
         ],
     )
 }

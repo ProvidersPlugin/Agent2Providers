@@ -4,6 +4,7 @@
 
 pub const AGENT: &str = "https://trae-api-cn.mchost.guru";
 pub const CHAT: &str = "/api/agent/v3/llm_utils_chat";
+pub const AGENT_TASK: &str = "/api/agent/v3/create_agent_task";
 pub const SESSION_USAGE: &str = "/api/v1/commercial/get_session_usage";
 pub const MODELS: &str = "/api/ide/v1/get_detail_param";
 pub const BATCH_MODELS: &str = "/api/ide/v1/batch_get_detail_param";
@@ -22,6 +23,8 @@ pub const IDE_VERSION: &str = "0.1.69";
 pub const VERSION_CODE: &str = "20260917";
 pub const IDE_CLIENT_VERSION: &str = "3.4.30";
 pub const IDE_CLIENT_VERSION_CODE: &str = "20261201";
+pub const V3_CLIENT_VERSION: &str = "3.4.38";
+pub const V3_CLIENT_VERSION_CODE: &str = "20261124";
 pub const APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
 pub const SOLO_CLIENT: &str = "en1oxy7wnw8j9n";
 pub const IDE_CLIENT: &str = "ono9krqynydwx5";

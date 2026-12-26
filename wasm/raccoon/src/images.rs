@@ -125,12 +125,16 @@ pub fn generate(params: &Value, edit: bool) -> Result<Value> {
             errors::image_uncertain("请求传输失败")
         }
     })?;
-    let reply = network::read(response, 8 * 1024 * 1024)
-        .map_err(|error| errors::image_uncertain(&error.message))?;
+    let reply = network::read(response, 8 * 1024 * 1024).map_err(|error| {
+        if error.status == Some(403) && error.code.as_deref() == Some(errors::CODE_EDGE_403) {
+            error
+        } else {
+            errors::image_uncertain(&error.message)
+        }
+    })?;
     if errors::failed(reply.status, &reply.value) {
-        return Err(errors::upstream(
-            reply.status,
-            &reply.value,
+        return Err(network::reply_error(
+            &reply,
             &[&credential.token, &credential.refresh],
         ));
     }

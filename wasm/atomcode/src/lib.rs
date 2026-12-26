@@ -14,7 +14,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_ACCOUNT_INELIGIBLE,
+        SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({
         "id": "atomcode", "label": "AtomCode", "order": 14,
         "capabilities": {
@@ -32,12 +35,19 @@ fn metadata() -> Value {
         },
         "default_models": []
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("bad_request", &[400, 413, 422], &["atomcode_client_rejected", "atomcode_parameter_rejected", "atomcode_request_policy"]),
         ],
         vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["atomcode_refresh_expired"]),
+            semantic(SEMANTIC_ACCOUNT_INELIGIBLE, &["codingplan"]),
+        ],
     )
 }
 

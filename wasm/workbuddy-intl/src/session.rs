@@ -64,9 +64,11 @@ pub fn ensure(force: bool) -> Result<Session> {
     }
     let result = refresh_locked(latest, &lock);
     match result {
-        // 兼容原临期失败仍可尝试未过期的accessToken，但未知刷新状态不再重发旧refresh。
-        Err(_)
+        // 兼容原临期失败仍可尝试未过期的accessToken，但未知刷新状态不再重发旧refresh；
+        // 若续期明确被上游吊销/失效（refresh_token_expired），立即上抛以标记需重登。
+        Err(ref err)
             if !force
+                && err.code.as_deref() != Some("refresh_token_expired")
                 && util::integer(&current.secret["expiresAt"])
                     .is_some_and(|at| at > sdk::now()) =>
         {
@@ -85,9 +87,10 @@ pub fn ensure_locked(lock: &AccountLock) -> Result<Session> {
     if expiring(&current.secret) && !current.refresh().is_empty() {
         let previous = current.clone();
         match refresh_locked(current, lock) {
-            Err(_)
-                if util::integer(&previous.secret["expiresAt"])
-                    .is_some_and(|at| at > sdk::now()) =>
+            Err(ref err)
+                if err.code.as_deref() != Some("refresh_token_expired")
+                    && util::integer(&previous.secret["expiresAt"])
+                        .is_some_and(|at| at > sdk::now()) =>
             {
                 let latest = snapshot()?;
                 if account::same_auth(&previous.secret, &latest.secret) {
@@ -150,6 +153,9 @@ fn should_release_journal(raw_status: Option<u16>, error: &Error) -> bool {
     if matches!(status, 408 | 504) || matches!(error.code.as_deref(), Some("timeout" | "aborted")) {
         return false;
     }
+    if error.code.as_deref() == Some("refresh_token_expired") {
+        return true;
+    }
     if matches!(status, 400 | 401 | 403 | 404 | 405 | 429 | 503) {
         return true;
     }
@@ -203,7 +209,8 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
             }
         };
         let raw_status = http_response.status;
-        let response = match network::read(http_response, 4 * 1024 * 1024) {
+        let response = match network::read_refresh(http_response, 4 * 1024 * 1024, &current.secrets())
+        {
             Ok(reply) => reply,
             Err(error) => {
                 if should_release_journal(Some(raw_status), &error) {
@@ -219,7 +226,7 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
                 "WorkBuddy国际版续期接口不存在，请检查国际账号端点，而不是反复重登录",
             ));
         }
-        let data = match response.checked(&current.secrets()) {
+        let data = match response.checked_refresh(&current.secrets()) {
             Ok(data) => data,
             Err(error) => {
                 if should_release_journal(Some(raw_status), &error) {
@@ -433,5 +440,11 @@ mod tests {
         let mut biz_500 = Error::http(500, "内部错").with_code("workbuddy_upstream");
         biz_500.upstream_code = Some(6001);
         assert!(should_release_journal(Some(500), &biz_500));
+
+        // 明确被上游吊销/失效的刷新错误必须释放 submitted 台账，避免后续被 refresh_outcome_uncertain 盖掉。
+        let revoked_401 = Error::http(401, "revoked").with_code("refresh_token_expired");
+        assert!(should_release_journal(Some(401), &revoked_401));
+        assert!(should_release_journal(Some(200), &revoked_401));
+        assert!(should_release_journal(Some(500), &revoked_401));
     }
 }

@@ -75,20 +75,23 @@ pub fn read(response: http::Response, limit: usize) -> Result<Reply> {
         error
     })?;
     let value = serde_json::from_slice(&bytes).map_err(|_| {
-        let mut error = Error::http(
+        if status == 403 {
+            let empty = bytes.iter().all(u8::is_ascii_whitespace);
+            return errors::edge_403_non_json(empty);
+        }
+        Error::http(
             if (400..600).contains(&status) {
                 status
             } else {
                 502
             },
             format!("小浣熊未返回有效JSON（HTTP {status}）"),
-        );
-        if status == 403 {
-            error = error.with_code("raccoon_edge_403");
-        }
-        error
+        )
     })?;
     Ok(Reply { status, value, edge_403 })
+}
+pub fn reply_error(reply: &Reply, secrets: &[&str]) -> Error {
+    errors::upstream_reply(reply.status, &reply.value, reply.edge_403, secrets)
 }
 pub fn raw(
     method: &str,
@@ -107,11 +110,7 @@ pub fn data(reply: Reply, secrets: &[&str], require_code: bool) -> Result<Value>
     if errors::failed(reply.status, &reply.value)
         || require_code && errors::code(&reply.value) != Some(0)
     {
-        let mut error = errors::upstream(reply.status, &reply.value, secrets);
-        if reply.status == 403 && reply.edge_403 {
-            error = error.with_code("raccoon_edge_403");
-        }
-        return Err(error);
+        return Err(reply_error(&reply, secrets));
     }
     let data = reply
         .value
@@ -164,4 +163,41 @@ pub fn request(
         20_000
     };
     request_timeout(method, path, token, org, extra, body, timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_error_preserves_edge_403_and_200114_consistently() {
+        let edge_reply = Reply {
+            status: 403,
+            value: json!({ "error": { "message": "edge denied" } }),
+            edge_403: true,
+        };
+        let edge_err = reply_error(&edge_reply, &["token-secret"]);
+        assert_eq!(edge_err.status, Some(403));
+        assert_eq!(edge_err.code.as_deref(), Some(errors::CODE_EDGE_403));
+        assert!(edge_err.message.contains("防火墙拦截"));
+
+        let denied_reply = Reply {
+            status: 403,
+            value: json!({
+                "error": {
+                    "code": 200114,
+                    "message": "当前请求无权访问模型服务",
+                    "type": "invalid_request_error"
+                }
+            }),
+            edge_403: false,
+        };
+        let denied_err = reply_error(&denied_reply, &["token-secret"]);
+        assert_eq!(denied_err.status, Some(403));
+        assert_eq!(
+            denied_err.code.as_deref(),
+            Some(errors::CODE_MODEL_SERVICE_DENIED)
+        );
+        assert_eq!(denied_err.upstream_code, Some(200_114));
+    }
 }

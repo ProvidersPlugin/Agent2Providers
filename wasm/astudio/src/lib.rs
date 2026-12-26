@@ -23,7 +23,10 @@ pub const PROVIDER_ID: &str = "astudio";
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_NO_USAGE_RETRY,
+        SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_SERVICE_RESTRICTED,
+    };
     let meta = json!({ "id": PROVIDER_ID, "label": "AStudio", "order": 32,
         "capabilities": { "chat": true, "stateful": true, "refresh": false, "model_refresh": true,
             "usage": true, "checkin": true, "claims": false, "web_login": true,
@@ -34,7 +37,7 @@ fn metadata() -> Value {
         "refusal_finishes": ["content_filter", "safety"], "refusal_markers": [],
         "checkin": { "daily": true, "description": "每日登录积分：执行账号初始化并领取待领每日奖励，分别核对通用积分与星火积分到账", "modes": ["checkin"] },
         "default_models": models::defaults() });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("quota", &[429], &["astudio_quota"]),
@@ -43,6 +46,17 @@ fn metadata() -> Value {
         ],
         vec![
             rule("astudio_banned", "账号受限（403）", "账号被封禁时长期冷却该账号并切换其他可用账号。", "auth", &[403], "astudio_banned", "switch_account", "fixed", 3600, true, 86400, "account"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(
+                SEMANTIC_RELOGIN_REQUIRED,
+                &["astudio_model_expired", "astudio_session_expired"],
+            ),
+            semantic(SEMANTIC_SERVICE_RESTRICTED, &["astudio_banned"]),
+            semantic(SEMANTIC_NO_USAGE_RETRY, &["astudio_no_session"]),
         ],
     )
 }

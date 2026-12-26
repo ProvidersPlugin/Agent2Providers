@@ -157,8 +157,7 @@ pub fn normalize(params: &Value) -> Result<Value> {
         }
         Some("file_text") => from_text(source["content"].as_str().unwrap_or(""), 0)?,
         Some("desktop") => {
-            let snapshot =
-                sdk::native_call("desktop.credentials.commandcode.v1", "read", json!({}))?;
+            let snapshot = sdk::desktop_credentials::read(None)?;
             from_text(
                 snapshot["content"]
                     .as_str()

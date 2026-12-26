@@ -18,8 +18,21 @@
     "chat.stream.v1",
     "request.context.v1",
     "http.managed-task.v1",
-    "crypto.monkeycode-cap.v1"
+    "crypto.pow.v1",
+    "login.webview-capture.v1"
   ],
+  "webview_capture": {
+    "version": 1,
+    "rules": [{
+      "method": 1,
+      "target_origins": ["https://monkeycode-ai.net"],
+      "allowed_hosts": ["github.com", "accounts.google.com"],
+      "cookie_domains": ["monkeycode-ai.net"],
+      "cookie_names": ["monkeycode_ai_session"],
+      "required_cookies": ["monkeycode_ai_session"],
+      "allow_https_popups": true
+    }]
+  },
   "managed_task": { "profiles": [{ "profile": "monkeycode.intl.task.v1" }] },
   "origins": ["https://monkeycode-ai.net"],
   "memory_mib": 128,

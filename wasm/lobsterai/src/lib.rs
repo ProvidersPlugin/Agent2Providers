@@ -15,7 +15,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({
         "id": "lobsterai", "label": "LobsterAI", "order": 6,
         "capabilities": {
@@ -30,7 +33,7 @@ fn metadata() -> Value {
         "checkin": { "description": "每日活动签到（先查询是否可领，领取后复核，不重复提交未知结果）", "daily": true, "modes": ["checkin"] },
         "default_models": models::defaults()
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("balance", &[402], &["lobsterai_credit"]),
@@ -39,6 +42,13 @@ fn metadata() -> Value {
             class("unsupported", &[403], &["40300"]),
         ],
         vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["lobsterai_session"]),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["lobsterai_credit"]),
+        ],
     )
 }
 

@@ -35,7 +35,10 @@ use agent2api_wasm_sdk::{json, Error, Result, Value};
 agent2api_wasm_sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use agent2api_wasm_sdk::error_rules::{attach, class};
+    use agent2api_wasm_sdk::error_rules::{
+        attach, attach_semantics, class, class_scoped, rule, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_REFRESH_UNCONFIRMED, SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_SERVICE_RESTRICTED,
+    };
     let meta = json!({ "id": "raccoon", "label": "小浣熊", "order": 7,
         "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": true, "usage": true,
             "checkin": true, "claims": true, "web_login": true, "sse_model_rewrite": true, "sse_strip_newline_chunks": false,
@@ -50,15 +53,66 @@ fn metadata() -> Value {
         "checkin": { "description": "每日积分领取：支持新版人机验证领取，并在账单核对到账", "daily": true, "modes": ["checkin"], "onboarding": true },
         "usage_query": { "concurrency": 1, "min_interval_ms": 1000 },
         "default_models": fallback::models(), "settings_schema": config::schema(), "settings_group": { "label": "小浣熊" } });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("balance", &[402], &["raccoon_balance", "1000007"]),
             class("rate_limit", &[429], &["raccoon_rate_limited"]),
             class("auth", &[401], &["raccoon_auth"]),
             class("content", &[], &["raccoon_content_blocked"]),
+            class_scoped(
+                "unsupported",
+                &[403],
+                &[errors::CODE_MODEL_SERVICE_DENIED, "200114"],
+                "account",
+            ),
+            class_scoped("unsupported", &[403], &[errors::CODE_EDGE_403], "account"),
         ],
-        vec![],
+        vec![
+            rule(
+                errors::CODE_MODEL_SERVICE_DENIED,
+                "账号模型服务受限（200114）",
+                "上游拒绝当前账号访问模型服务（200114），并非登录过期、刷新凭据无法解除；冷却该账号并立即切换其他可用账号。",
+                "unsupported",
+                &[403],
+                errors::CODE_MODEL_SERVICE_DENIED,
+                "switch_account",
+                "fixed",
+                300,
+                true,
+                1800,
+                "account",
+            ),
+            rule(
+                errors::CODE_EDGE_403,
+                "边缘防火墙或出口 IP 拦截（403）",
+                "出口 IP 或请求触发上游防火墙拦截（HTTP 403），并非登录过期；短时冷却当前账号并自动切换其他可用账号。",
+                "unsupported",
+                &[403],
+                errors::CODE_EDGE_403,
+                "switch_account",
+                "fixed",
+                60,
+                true,
+                600,
+                "account",
+            ),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["raccoon_iam_relogin"]),
+            semantic(
+                SEMANTIC_REFRESH_UNCONFIRMED,
+                &["raccoon_refresh_unconfirmed"],
+            ),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["raccoon_balance"]),
+            semantic(
+                SEMANTIC_SERVICE_RESTRICTED,
+                &[errors::CODE_MODEL_SERVICE_DENIED],
+            ),
+        ],
     )
 }
 fn handle(method: &str, params: Value) -> Result<Value> {
@@ -140,5 +194,94 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "retry.decision" => Ok(json!({ "action": "default" })),
         "cooldown_models" => Ok(json!({ "models": [] })),
         _ => Err(Error::unsupported()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_info_declares_403_classifications_rules_and_semantics() {
+        let info = handle("provider.info", json!({})).expect("provider.info 应返回元数据");
+
+        let classes = info["error_classifications"]
+            .as_array()
+            .expect("应声明 error_classifications");
+        let denied_class = classes
+            .iter()
+            .find(|item| {
+                item["codes"].as_array().is_some_and(|codes| {
+                    codes.iter().any(|c| c == errors::CODE_MODEL_SERVICE_DENIED)
+                        && codes.iter().any(|c| c == "200114")
+                })
+            })
+            .expect("应声明 200114 / raccoon_model_service_denied 分类");
+        assert_eq!(denied_class["kind"], json!("unsupported"));
+        assert_eq!(denied_class["statuses"], json!([403]));
+        assert_eq!(denied_class["scope"], json!("account"));
+
+        let edge_class = classes
+            .iter()
+            .find(|item| {
+                item["codes"]
+                    .as_array()
+                    .is_some_and(|codes| codes.iter().any(|c| c == errors::CODE_EDGE_403))
+            })
+            .expect("应声明 raccoon_edge_403 分类");
+        assert_eq!(edge_class["kind"], json!("unsupported"));
+        assert_eq!(edge_class["statuses"], json!([403]));
+        assert_eq!(edge_class["scope"], json!("account"));
+
+        let rules = info["error_rules"]
+            .as_array()
+            .expect("应声明 error_rules");
+        let denied_rule = rules
+            .iter()
+            .find(|item| item["id"] == errors::CODE_MODEL_SERVICE_DENIED)
+            .expect("应声明 raccoon_model_service_denied 规则");
+        assert_eq!(denied_rule["kind"], json!("unsupported"));
+        assert_eq!(denied_rule["statuses"], json!([403]));
+        assert_eq!(denied_rule["code"], json!(errors::CODE_MODEL_SERVICE_DENIED));
+        assert_eq!(denied_rule["action"], json!("switch_account"));
+        assert_eq!(denied_rule["cooldown"], json!("fixed"));
+        assert_eq!(denied_rule["fallbackSeconds"], json!(300));
+        assert_eq!(denied_rule["exponential"], json!(true));
+        assert_eq!(denied_rule["fallbackCapSeconds"], json!(1800));
+        assert_eq!(denied_rule["scope"], json!("account"));
+
+        let edge_rule = rules
+            .iter()
+            .find(|item| item["id"] == errors::CODE_EDGE_403)
+            .expect("应声明 raccoon_edge_403 规则");
+        assert_eq!(edge_rule["kind"], json!("unsupported"));
+        assert_eq!(edge_rule["statuses"], json!([403]));
+        assert_eq!(edge_rule["code"], json!(errors::CODE_EDGE_403));
+        assert_eq!(edge_rule["action"], json!("switch_account"));
+        assert_eq!(edge_rule["cooldown"], json!("fixed"));
+        assert_eq!(edge_rule["fallbackSeconds"], json!(60));
+        assert_eq!(edge_rule["exponential"], json!(true));
+        assert_eq!(edge_rule["fallbackCapSeconds"], json!(600));
+        assert_eq!(edge_rule["scope"], json!("account"));
+
+        let semantics = info["error_semantics"]
+            .as_array()
+            .expect("应声明 error_semantics");
+        let restricted = semantics
+            .iter()
+            .find(|item| item["semantic"] == "service_restricted")
+            .expect("应声明 service_restricted 语义");
+        assert_eq!(
+            restricted["codes"],
+            json!([errors::CODE_MODEL_SERVICE_DENIED])
+        );
+
+        let relogin = semantics
+            .iter()
+            .find(|item| item["semantic"] == "relogin_required")
+            .expect("应保留 relogin_required 语义");
+        let relogin_codes = relogin["codes"].as_array().expect("relogin codes");
+        assert!(!relogin_codes.iter().any(|c| c == errors::CODE_MODEL_SERVICE_DENIED));
+        assert!(!relogin_codes.iter().any(|c| c == errors::CODE_EDGE_403));
     }
 }

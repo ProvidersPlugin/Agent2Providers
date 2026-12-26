@@ -34,7 +34,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_REFRESH_UNCONFIRMED, SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::PROVIDER, "label": endpoints::LABEL, "order": 23,
         "capabilities": { "chat": true, "stateful": true, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": true, "claims": true, "web_login": true,
@@ -47,7 +50,7 @@ fn metadata() -> Value {
         "checkin": { "daily": true, "description": "国际每日活动北京时间 10:00 开窗；需要在插件设置中授权官方设备验证组件。手动福利另行点名，资格及设备每日限领以上游为准。", "modes": ["checkin"] },
         "default_models": catalog::public(&catalog::fallback()),
         "settings_schema": config::schema(), "settings_group": { "label": endpoints::LABEL } });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("rate_limit", &[429], &["qoder_rate_limited"]),
@@ -61,6 +64,17 @@ fn metadata() -> Value {
         vec![
             rule("qoder_busy", "模型排队拥塞（10605）", "模型排队繁忙时优先按上游等待时间短冷却并切换其他账号或提供商。", "rate_limit", &[], "qoder_model_busy", "switch_account", "upstream", 30, true, 300, "model"),
             rule("qoder_forbidden_403", "地区或模型无权限（403）", "账号地区或权限不满足时，将该账号当前模型优先级调到最低并换号尝试。", "unsupported", &[403], "qoder_forbidden", "switch_account", "deprioritize", 1800, true, 7200, "account"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["qoder_auth_expired"]),
+            semantic(
+                SEMANTIC_REFRESH_UNCONFIRMED,
+                &["qoder_refresh_unconfirmed", "refresh_result_unconfirmed"],
+            ),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["qoder_quota_limited"]),
         ],
     )
 }

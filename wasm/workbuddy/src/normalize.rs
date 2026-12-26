@@ -56,6 +56,8 @@ pub struct NormalizeReport {
     pub image_urls_wrapped: usize,
     /// 是否把 max_completion_tokens 译成了 max_tokens
     pub max_tokens_translated: bool,
+    /// 是否改写了 stop（单字符串包装为数组，或清理空串/空数组）
+    pub stop_normalized: bool,
     /// 缓存键是否**缺少账号隔离段**（取不到账号 UID）——
     /// 这一条会让跨账号前缀缓存隔离失效，需要显式警告（见 `inject_prompt_cache_key`）
     pub cache_key_unscoped: bool,
@@ -68,6 +70,7 @@ impl NormalizeReport {
             || self.tool_choice_rewritten
             || self.image_urls_wrapped > 0
             || self.max_tokens_translated
+            || self.stop_normalized
             || self.cache_key_unscoped
     }
 
@@ -88,6 +91,9 @@ impl NormalizeReport {
         }
         if self.max_tokens_translated {
             parts.push("max_completion_tokens→max_tokens".to_string());
+        }
+        if self.stop_normalized {
+            parts.push("stop 归一为上游数组形态".to_string());
         }
         if self.cache_key_unscoped {
             parts.push("警告：缓存键缺少账号隔离段（未取到账号 UID）".to_string());
@@ -113,6 +119,7 @@ pub fn normalize_outbound(body: &mut Value, account: &Value) -> NormalizeReport 
     normalize_tool_choice(object, &mut report);
     normalize_image_url(object, &mut report);
     translate_max_completion_tokens(object, &mut report);
+    normalize_stop(object, &mut report);
     ensure_stream_options(object);
     // tool 配对（重排 + 孤儿裁剪）**不在这里**：它已提升为所有上游共用的
     // 转发入口 sanitize（`protocol::history`），跑在本管线之前；两处都做
@@ -296,6 +303,53 @@ fn translate_max_completion_tokens(object: &mut Map<String, Value>, report: &mut
     }
 }
 
+/// 按上游 Go struct（`Request.Stop []string`）归一顶层 `stop` 字段。
+///
+/// OpenAI 规范允许 `stop` 为单个字符串或字符串数组，但腾讯 WorkBuddy 上游只认
+/// `[]string`，收到单字符串会直接 400（业务码 11101）。
+/// - 非空字符串（保留空白字符，不做 trim，如 `"\n\n"`）→ 单元素数组 `[s]`；
+/// - 空字符串 `""` 或空数组 `[]` → 移除 `stop`；
+/// - 含空字符串的数组 → 过滤空串，若过滤后为空则移除 `stop`；
+/// - 非空且不含空串的数组、`null` 或缺失 → 原样保留。
+fn normalize_stop(object: &mut Map<String, Value>, report: &mut NormalizeReport) {
+    let Some(stop) = object.get("stop") else {
+        return;
+    };
+    match stop {
+        Value::String(text) if text.is_empty() => {
+            object.remove("stop");
+            report.stop_normalized = true;
+        }
+        Value::String(text) => {
+            let single = Value::String(text.clone());
+            object.insert("stop".to_string(), Value::Array(vec![single]));
+            report.stop_normalized = true;
+        }
+        Value::Array(items) if items.is_empty() => {
+            object.remove("stop");
+            report.stop_normalized = true;
+        }
+        Value::Array(items)
+            if items
+                .iter()
+                .any(|item| matches!(item, Value::String(text) if text.is_empty())) =>
+        {
+            let filtered: Vec<Value> = items
+                .iter()
+                .filter(|item| !matches!(item, Value::String(text) if text.is_empty()))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                object.remove("stop");
+            } else {
+                object.insert("stop".to_string(), Value::Array(filtered));
+            }
+            report.stop_normalized = true;
+        }
+        _ => {}
+    }
+}
+
 /// 仅在 body 未显式携带时补 `stream_options.include_usage = true`。
 ///
 /// 官方 CLI 流式必发该字段，上游据此在**末帧**返回 usage 用量（OpenAI 流的
@@ -430,4 +484,53 @@ fn non_empty_str(value: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_string_wraps_into_single_element_array_and_is_idempotent() {
+        let mut body = json!({
+            "model": "kimi-k3.2-flash",
+            "stop": "\n\n",
+            "messages": [{"role": "user", "content": "Reply OK"}]
+        });
+        let report = normalize_outbound(&mut body, &json!({ "uid": "u12345678" }));
+        assert!(report.stop_normalized);
+        assert_eq!(body["stop"], json!(["\n\n"]));
+
+        let second = normalize_outbound(&mut body, &json!({ "uid": "u12345678" }));
+        assert!(!second.stop_normalized);
+        assert_eq!(body["stop"], json!(["\n\n"]));
+    }
+
+    #[test]
+    fn empty_stop_values_are_removed_and_mixed_arrays_filter_empty_strings() {
+        for raw in [json!(""), json!([]), json!(["", ""])] {
+            let mut body = json!({ "stop": raw, "messages": [] });
+            let report = normalize_outbound(&mut body, &json!({ "uid": "u12345678" }));
+            assert!(report.stop_normalized);
+            assert!(body.get("stop").is_none());
+        }
+
+        let mut mixed = json!({ "stop": ["\n\n", "", "END"], "messages": [] });
+        let report = normalize_outbound(&mut mixed, &json!({ "uid": "u12345678" }));
+        assert!(report.stop_normalized);
+        assert_eq!(mixed["stop"], json!(["\n\n", "END"]));
+    }
+
+    #[test]
+    fn valid_stop_array_and_null_remain_untouched() {
+        let mut arr = json!({ "stop": ["\n\n", "END"], "messages": [] });
+        let report = normalize_outbound(&mut arr, &json!({ "uid": "u12345678" }));
+        assert!(!report.stop_normalized);
+        assert_eq!(arr["stop"], json!(["\n\n", "END"]));
+
+        let mut null_stop = json!({ "stop": null, "messages": [] });
+        let report = normalize_outbound(&mut null_stop, &json!({ "uid": "u12345678" }));
+        assert!(!report.stop_normalized);
+        assert_eq!(null_stop["stop"], Value::Null);
+    }
 }

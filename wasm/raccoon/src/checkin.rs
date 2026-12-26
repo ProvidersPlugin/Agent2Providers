@@ -662,11 +662,7 @@ fn submit_daily_claim(
             ))
         }
         _ => {
-            let upstream = errors::upstream(
-                reply.status,
-                &reply.value,
-                &[credential.token.as_str()],
-            );
+            let upstream = network::reply_error(&reply, &[credential.token.as_str()]);
             Ok(ClaimSubmit::Done(
                 build_report(
                     "failed",

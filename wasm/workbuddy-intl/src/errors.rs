@@ -33,10 +33,11 @@ fn business(value: &Value, depth: usize) -> Option<&Value> {
     .find_map(|v| business(v, depth - 1))
 }
 fn node_message(value: &Value) -> Option<&str> {
-    ["message", "msg", "displayMsg"]
+    ["message", "msg", "displayMsg", "error_description"]
         .iter()
         .find_map(|key| value[*key].as_str().filter(|s| !s.trim().is_empty()))
         .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
+        .or_else(|| value["error"].as_str().filter(|s| !s.trim().is_empty()))
 }
 pub fn message(value: &Value) -> &str {
     business(value, 6)
@@ -198,6 +199,103 @@ pub fn upstream(status: u16, body: &Value, secrets: &[&str]) -> Error {
     error.reset_at = class["reset_at"].as_i64();
     error
 }
+pub fn is_refresh_revoked_text(status: u16, code: Option<i64>, text: &str) -> bool {
+    if !(matches!(status, 400 | 401 | 403) || code == Some(12153)) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "invalid_grant",
+        "revoked",
+        "offline user session not found",
+        "session not found",
+        "session expired",
+        "session is not active",
+        "session inactive",
+        "invalid session",
+        "refresh token expired",
+        "refresh_token_expired",
+        "refresh token is expired",
+        "refresh token invalid",
+        "invalid refresh token",
+        "refresh token not found",
+        "token expired",
+        "token is expired",
+        "expired token",
+        "token invalid",
+        "invalid token",
+        "token is not active",
+        "token not active",
+        "刷新令牌已失效",
+        "刷新令牌已过期",
+        "刷新令牌无效",
+        "刷新凭据已失效",
+        "刷新凭据已过期",
+        "登录已失效",
+        "登录状态已失效",
+        "会话已过期",
+        "会话已失效",
+        "会话不存在",
+        "已被吊销",
+        "已被撤销",
+        "请重新登录",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+fn refresh_error_text(body: &Value) -> String {
+    let mut parts = Vec::new();
+    let primary = message(body);
+    if !primary.is_empty() && primary != "上游未返回错误说明" {
+        parts.push(primary);
+    }
+    for node in business(body, 6).into_iter().chain(std::iter::once(body)) {
+        for key in ["message", "msg", "displayMsg", "error_description", "detail"] {
+            if let Some(text) = node
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !parts.contains(&text) {
+                    parts.push(text);
+                }
+            }
+        }
+        if let Some(text) = node
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !parts.contains(&text) {
+                parts.push(text);
+            }
+        }
+        if let Some(text) = node
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !parts.contains(&text) {
+                parts.push(text);
+            }
+        }
+    }
+    parts.join(" ")
+}
+pub fn is_refresh_token_revoked(status: u16, body: &Value) -> bool {
+    is_refresh_revoked_text(status, code(body), &refresh_error_text(body))
+}
+pub fn refresh_upstream(status: u16, body: &Value, secrets: &[&str]) -> Error {
+    let mut error = upstream(status, body, secrets);
+    if is_refresh_token_revoked(status, body) {
+        error.status = Some(401);
+        error.code = Some("refresh_token_expired".into());
+    }
+    error
+}
 pub fn policy(status: u16, body: &Value) -> Value {
     let code = code(body);
     if restricted(body) {
@@ -237,5 +335,64 @@ mod tests {
         let fatal_class = classify(400, &rejected_body);
         assert_eq!(fatal_class["kind"], "fatal");
         assert_eq!(fatal_class["upstream_code"], 11_128);
+    }
+
+    #[test]
+    fn refresh_upstream_marks_confirmed_revocation_as_refresh_token_expired() {
+        let revoked = json!({
+            "code": 12153,
+            "message": "12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)"
+        });
+        let err = refresh_upstream(401, &revoked, &[]);
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.code.as_deref(), Some("refresh_token_expired"));
+        assert_eq!(err.upstream_code, Some(12153));
+
+        let offline = json!({
+            "code": 12153,
+            "msg": "refresh token failed:idsvc token: invalid_grant: Offline user session not found"
+        });
+        let err = refresh_upstream(200, &offline, &[]);
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.code.as_deref(), Some("refresh_token_expired"));
+        assert_eq!(err.upstream_code, Some(12153));
+
+        let oauth = json!({
+            "error": "invalid_grant",
+            "error_description": "refresh token revoked"
+        });
+        let err = refresh_upstream(401, &oauth, &[]);
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.code.as_deref(), Some("refresh_token_expired"));
+        assert!(err.message.contains("refresh token revoked"));
+    }
+
+    #[test]
+    fn refresh_upstream_keeps_transient_12153_and_ordinary_401_as_workbuddy_upstream() {
+        let transient = json!({
+            "code": 12153,
+            "message": "refresh token failed: upstream gateway timeout"
+        });
+        let err = refresh_upstream(401, &transient, &[]);
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.code.as_deref(), Some("workbuddy_upstream"));
+        assert_eq!(err.upstream_code, Some(12153));
+
+        let bare = json!({ "code": 12153, "message": "refresh token failed" });
+        assert_eq!(
+            refresh_upstream(401, &bare, &[]).code.as_deref(),
+            Some("workbuddy_upstream")
+        );
+
+        let gateway_503 = json!({ "message": "token expired" });
+        assert_eq!(
+            refresh_upstream(503, &gateway_503, &[]).code.as_deref(),
+            Some("workbuddy_upstream")
+        );
+
+        let ordinary_401 = json!({ "code": 12153, "message": "token expired" });
+        let err = upstream(401, &ordinary_401, &[]);
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.code.as_deref(), Some("workbuddy_upstream"));
     }
 }

@@ -153,6 +153,11 @@ fn has_at_least_chars(text: &str, min: usize) -> bool {
     text.len() >= min && text.chars().nth(min - 1).is_some()
 }
 
+#[allow(dead_code)]
+pub(crate) fn normalize_usage(value: &Value) -> Option<Value> {
+    usage(value)
+}
+
 fn usage(value: &Value) -> Option<Value> {
     let value = value
         .get("usage")
@@ -807,7 +812,8 @@ pub struct SessionCacheUsage {
     pub cache_write_tokens: Option<i64>,
 }
 
-fn zero_cache_read_tokens(usage: &Value) -> Option<(i64, i64)> {
+#[allow(dead_code)]
+pub(crate) fn zero_cache_read_tokens(usage: &Value) -> Option<(i64, i64)> {
     let input = usage.get("prompt_tokens").and_then(util::integer).filter(|n| *n > 0)?;
     let output = usage.get("completion_tokens").and_then(util::integer).filter(|n| *n >= 0)?;
     let cached = [

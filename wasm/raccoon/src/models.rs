@@ -1,7 +1,7 @@
 //! 目录按账号及组织state缓存10分钟；宿主展示目录可聚合，不把展示可见性当模型权限。
 //! 不声明catalog.accounts.v1，避免它把隐式自定义映射变成目录强权限闸门。
 
-use super::{config, endpoints, fallback, images, model_shape, network, session, util};
+use super::{config, endpoints, errors, fallback, images, model_shape, network, session, util};
 use agent2api_wasm_sdk::{
     self as sdk, json,
     state::{self, Scope, Snapshot},
@@ -110,6 +110,32 @@ pub fn list(params: &Value) -> Result<Value> {
         Ok(fallback())
     }
 }
+fn refresh_fallback_message(error: &Error, had_remote_cache: bool, secrets: &[&str]) -> String {
+    let base = errors::clean(&error.message, secrets);
+    let target = if had_remote_cache {
+        "已继续使用缓存模型列表"
+    } else {
+        "已回退使用内置模型列表"
+    };
+    match error.code.as_deref() {
+        Some(errors::CODE_MODEL_SERVICE_DENIED) => {
+            if base.contains("模型列表") {
+                base
+            } else {
+                format!("{base}；{target}")
+            }
+        }
+        Some(errors::CODE_EDGE_403) => {
+            if base.contains("模型列表") {
+                base
+            } else {
+                format!("{base}；{target}")
+            }
+        }
+        _ => base,
+    }
+}
+
 pub fn refresh(params: &Value) -> Result<Value> {
     let session = match session::ensure(false) {
         Ok(session) => session,
@@ -190,10 +216,39 @@ pub fn refresh(params: &Value) -> Result<Value> {
         }
         Err(error) => {
             let mut previous = previous;
+            let had_remote_cache = previous["meta"]["remote"] == true;
             previous["refreshed"] = json!(false);
             previous["count"] = json!(previous["models"].as_array().map(Vec::len).unwrap_or(0));
-            previous["message"] = json!(error.message);
+            previous["message"] = json!(refresh_fallback_message(
+                &error,
+                had_remote_cache,
+                &[&session.credential.token, &session.credential.refresh],
+            ));
             Ok(previous)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_fallback_messages_distinguish_200114_and_edge_403() {
+        let denied = errors::upstream(
+            403,
+            &json!({ "error": { "code": 200114, "message": "当前请求无权访问模型服务" } }),
+            &[],
+        );
+        let msg_builtin = refresh_fallback_message(&denied, false, &[]);
+        assert!(msg_builtin.contains("200114"));
+        assert!(msg_builtin.contains("模型服务"));
+        assert!(msg_builtin.contains("已回退使用内置模型列表"));
+
+        let edge = errors::edge_403_non_json(true);
+        let msg_cached = refresh_fallback_message(&edge, true, &[]);
+        assert!(msg_cached.contains("防火墙拦截"));
+        assert!(msg_cached.contains("空响应"));
+        assert!(msg_cached.contains("已继续使用缓存模型列表"));
     }
 }

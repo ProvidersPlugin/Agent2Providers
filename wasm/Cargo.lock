@@ -405,6 +405,7 @@ dependencies = [
 name = "agent2api-wasm-trae"
 version = "0.1.9"
 dependencies = [
+ "aes",
  "agent2api-wasm-sdk",
  "base64",
  "p256",

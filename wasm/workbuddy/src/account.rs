@@ -195,10 +195,16 @@ pub fn parse(payload: &Value, name: Option<&str>) -> Result<Value> {
     Ok(secret)
 }
 pub fn view(secret: &Value) -> Value {
+    view_at(secret, sdk::now())
+}
+fn view_at(secret: &Value, now: i64) -> Value {
+    let has_refresh = !util::text(secret, &["refreshToken"]).is_empty();
+    let can_refresh = has_refresh
+        && util::integer(&secret["refreshExpiresAt"]).is_none_or(|at| at <= 0 || at > now);
     let mut value = json!({ "uid": util::text(secret, &["uid"]), "name": util::text(secret, &["name", "nickname"]),
         "nickname": util::text(secret, &["nickname"]), "type": util::text(secret, &["type"]),
         "enterpriseId": util::text(secret, &["enterpriseId"]), "enterpriseName": util::text(secret, &["enterpriseName"]),
-        "tokenTail": util::tail(&util::text(secret, &["accessToken"])), "hasRefreshToken": !util::text(secret, &["refreshToken"]).is_empty(),
+        "tokenTail": util::tail(&util::text(secret, &["accessToken"])), "hasRefreshToken": has_refresh, "canRefresh": can_refresh,
         "edition": "cn", "editionLabel": "国内版", "endpoint": secret["endpoint"], "prefixPath": "/plugin",
         "available": !util::text(secret, &["accessToken"]).is_empty(), "expiresAt": secret["expiresAt"], "refreshTokenExpiresAt": secret["refreshExpiresAt"] });
     if value["name"] == "" {
@@ -295,4 +301,39 @@ pub fn same_auth(a: &Value, b: &Value) -> bool {
 }
 pub fn personal(secret: &Value) -> bool {
     util::text(secret, &["enterpriseId"]).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_reports_can_refresh_from_refresh_token_and_expiry() {
+        let base = json!({
+            "uid": "u-1",
+            "name": "测试账号",
+            "accessToken": "access-12345678",
+            "refreshToken": "refresh-12345678",
+            "endpoint": "https://copilot.tencent.com",
+            "expiresAt": 2_000_000_i64,
+            "refreshExpiresAt": 5_000_000_i64,
+        });
+        let active = view_at(&base, 1_000_000);
+        assert_eq!(active["hasRefreshToken"], json!(true));
+        assert_eq!(active["canRefresh"], json!(true));
+
+        let expired = view_at(&base, 5_000_000);
+        assert_eq!(expired["hasRefreshToken"], json!(true));
+        assert_eq!(expired["canRefresh"], json!(false));
+
+        let mut no_expiry = base.clone();
+        no_expiry.as_object_mut().unwrap().remove("refreshExpiresAt");
+        assert_eq!(view_at(&no_expiry, 9_000_000)["canRefresh"], json!(true));
+
+        let mut no_refresh = base;
+        no_refresh.as_object_mut().unwrap().remove("refreshToken");
+        let view_without_refresh = view_at(&no_refresh, 1_000_000);
+        assert_eq!(view_without_refresh["hasRefreshToken"], json!(false));
+        assert_eq!(view_without_refresh["canRefresh"], json!(false));
+    }
 }

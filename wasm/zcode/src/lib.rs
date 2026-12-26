@@ -35,7 +35,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_NO_USAGE_RETRY,
+        SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_SERVICE_RESTRICTED,
+    };
     let meta = json!({ "id": "zcode", "label": "ZCode 国内版", "order": 13,
         "capabilities": { "chat": true, "stateful": false, "refresh": true,
             "model_refresh": true, "usage": true, "checkin": false, "claims": true,
@@ -51,7 +54,7 @@ fn metadata() -> Value {
         "default_models": models::list(), "settings_schema": config::schema(),
         "settings_group": { "label": "ZCode 国内版" }
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("rate_limit", &[429], &["1302", "1305", "3008", "3009", "3010"]),
@@ -65,6 +68,14 @@ fn metadata() -> Value {
             rule("zcode_captcha_3007", "上游人机验证（3007）", "触发官方人机验证时先冷却当前账号并切换其他可用账号。", "auth", &[428], "3007", "switch_account", "fixed", 900, true, 3600, "account"),
             rule("zcode_risk_3012", "上游风控拒绝（3012）", "触发风控提示时冷却当前账号并切换其他账号，不反复重试同一账号。", "auth", &[], "3012", "switch_account", "fixed", 1800, true, 7200, "account"),
             rule("zcode_plan_unsupported", "套餐或模型权限受限", "当前套餐不支持该模型或订阅已到期时，将该账号优先级调到最低并切换其他账号。", "unsupported", &[], "", "switch_account", "deprioritize", 1800, true, 7200, "account"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["refresh_token_expired"]),
+            semantic(SEMANTIC_SERVICE_RESTRICTED, &["zcode_pat_disabled"]),
+            semantic(SEMANTIC_NO_USAGE_RETRY, &["usage_not_configured"]),
         ],
     )
 }

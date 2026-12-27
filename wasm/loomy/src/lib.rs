@@ -26,6 +26,7 @@ sdk::export_provider!(handle);
 pub const ID: &str = "loomy";
 pub const ACCOUNT_BASE: &str = "https://account.xfinfr.com";
 pub const INTEGRATION_BASE: &str = "https://loomyad.xunfei.cn";
+pub const WORKSPACE_BASE: &str = "https://loomy.xunfei.cn";
 pub const MODEL_BASE: &str = "https://loomyad.xunfei.cn/api/v1";
 pub const CLIENT_VERSION: &str = "2.0.0";
 pub const CLIENT_IDENTITY: &str = "loomy-desktop/2.0.0";
@@ -47,7 +48,7 @@ fn metadata() -> Value {
         },
         "login_methods": [{ "kind": "sms", "hint": "填写手机号，再输入 6 位短信验证码" }],
         "account_features": { "usage": true, "credit_detail": true, "identifier": ["uid"], "expiry": [] },
-        "checkin": { "description": "每天替账号刷新首次登录积分，不在查询时自动领取",
+        "checkin": { "description": "每天检查并领取 Loomy 每日签到积分，不在查询时自动领取",
             "daily": true, "modes": ["checkin"], "onboarding": true },
         "default_models": []
     });

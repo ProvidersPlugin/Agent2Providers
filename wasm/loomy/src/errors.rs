@@ -48,6 +48,19 @@ pub fn is_auth(code: &str) -> bool {
     matches!(code, "020002" | "100002" | "20002")
 }
 
+pub fn is_workspace_auth(code: &str) -> bool {
+    is_auth(code)
+        || matches!(
+            code.trim().to_ascii_uppercase().as_str(),
+            "UNAUTHENTICATED"
+                | "UNAUTHORIZED"
+                | "AUTH_UNAUTHORIZED"
+                | "AUTH_TOKEN_EXPIRED"
+                | "TOKEN_EXPIRED"
+                | "SESSION_EXPIRED"
+        )
+}
+
 pub fn is_disabled(code: &str) -> bool {
     code == "100003"
 }

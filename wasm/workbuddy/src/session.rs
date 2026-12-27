@@ -170,7 +170,7 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
                     .with_code("refresh_token_expired"),
             );
         }
-        let mut request_headers = headers::framework(&current.secret)?;
+        let mut request_headers = headers::refresh(&current.secret)?;
         let endpoint = current.endpoint()?;
         request_headers["X-Refresh-Token"] = json!(current.refresh());
         save_journal(
@@ -225,11 +225,24 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
             return Err(Error::http(502, "WorkBuddy续期未返回新的访问凭据"));
         }
         next["accessToken"] = json!(token);
-        let parsed = account::parse(
-            &json!({ "account": current.secret, "auth": next, "endpoint": current.secret["endpoint"] }),
-            current.secret["name"].as_str(),
-        )?;
-        for key in ["accessToken", "refreshToken", "domain", "tokenType"] {
+        let mut parse_input = json!({
+            "account": current.secret,
+            "auth": next,
+            "endpoint": current.secret["endpoint"],
+            "platform": current.secret["platform"]
+        });
+        if let Some(channel) = current.secret.get("channel") {
+            parse_input["channel"] = channel.clone();
+        }
+        let parsed = account::parse(&parse_input, current.secret["name"].as_str())?;
+        for key in [
+            "accessToken",
+            "refreshToken",
+            "domain",
+            "tokenType",
+            "expiresAt",
+            "refreshExpiresAt",
+        ] {
             if let Some(value) = parsed.get(key) {
                 next[key] = value.clone();
             }

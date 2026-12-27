@@ -158,7 +158,7 @@ pub fn callback(_params: &Value) -> Result<Value> {
         secret[key] = value.clone();
     }
 
-    let parsed_secret = credentials::parse(&secret)?;
+    let parsed_secret = credentials::parse_strict(&secret)?;
     let fetched = profile::fetch_checked(&parsed_secret, || Ok(()))?;
     let mut final_secret = parsed_secret;
     for key in ["uid", "nickname", "enterpriseId"] {

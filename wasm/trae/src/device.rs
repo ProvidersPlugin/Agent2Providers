@@ -102,6 +102,32 @@ pub fn validate(public: &str, private: &str) -> Result<()> {
     Ok(())
 }
 
+/// 轻量校验设备密钥形态（长度、PEM 头尾与非空 Base64 DER），不做 P-256 椭圆曲线点乘。
+/// 用于高频读取路径；导入/登录/绑定刷新仍必须走 `validate` 做严格成对校验。
+#[allow(dead_code)]
+pub fn validate_shape(public: &str, private: &str) -> Result<()> {
+    if public.is_empty() && private.is_empty() {
+        return Ok(());
+    }
+    if public.is_empty() || private.is_empty() {
+        return Err(Error::http(
+            400,
+            "Trae 设备公钥与私钥必须成对提供；不能补一把新密钥冒充旧绑定",
+        ));
+    }
+    let mut private_der = der("PRIVATE KEY", private)?;
+    let private_ok = !private_der.is_empty();
+    private_der.fill(0);
+    if !private_ok {
+        return Err(Error::http(400, "Trae 设备私钥不是有效 P-256 PKCS#8"));
+    }
+    let public_der = der("PUBLIC KEY", public)?;
+    if public_der.is_empty() {
+        return Err(Error::http(400, "Trae 设备公钥无法校验"));
+    }
+    Ok(())
+}
+
 pub fn is_15_digits(value: &str) -> bool {
     value.len() == 15
         && value.bytes().all(|b| b.is_ascii_digit())
@@ -165,4 +191,58 @@ pub fn chat_device_secret(secret: &Value) -> Option<Value> {
     derived["deviceId"] = json!(next_device);
     derived["machineId"] = json!(next_machine);
     Some(derived)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keypair_from_seed(seed: u8) -> (String, String) {
+        let scalar = [seed; 32];
+        let key = SigningKey::from_slice(&scalar).expect("valid p256 scalar");
+        let public = key.verifying_key().to_public_key_der().expect("spki der");
+        let private = key.to_pkcs8_der().expect("pkcs8 der");
+        (
+            pem("PUBLIC KEY", public.as_bytes()),
+            pem("PRIVATE KEY", private.as_bytes()),
+        )
+    }
+
+    #[test]
+    fn validate_shape_vs_validate() {
+        // 空对：均放行
+        assert!(validate_shape("", "").is_ok());
+        assert!(validate("", "").is_ok());
+
+        let (pub_a, priv_a) = keypair_from_seed(3);
+        let (pub_b, _) = keypair_from_seed(4);
+
+        // 单边缺省：错误信息与状态码完全一致
+        let shape_err = validate_shape(&pub_a, "").unwrap_err();
+        let strict_err = validate(&pub_a, "").unwrap_err();
+        assert_eq!(shape_err.status, strict_err.status);
+        assert_eq!(shape_err.message, strict_err.message);
+        let shape_err = validate_shape("", &priv_a).unwrap_err();
+        let strict_err = validate("", &priv_a).unwrap_err();
+        assert_eq!(shape_err.status, strict_err.status);
+        assert_eq!(shape_err.message, strict_err.message);
+
+        // 非法 PEM 或超长：均拦截
+        assert!(validate_shape("bad", &priv_a).is_err());
+        assert!(validate("bad", &priv_a).is_err());
+        assert!(validate_shape(&pub_a, "bad").is_err());
+        assert!(validate(&pub_a, "bad").is_err());
+        let empty_der_priv = pem("PRIVATE KEY", &[]);
+        let empty_der_pub = pem("PUBLIC KEY", &[]);
+        assert!(validate_shape(&pub_a, &empty_der_priv).is_err());
+        assert!(validate_shape(&empty_der_pub, &priv_a).is_err());
+
+        // 格式合法但不匹配的密钥对：shape 放行，strict 拦截
+        assert!(validate_shape(&pub_b, &priv_a).is_ok());
+        assert!(validate(&pub_b, &priv_a).is_err());
+
+        // 合法成对密钥：均放行
+        assert!(validate_shape(&pub_a, &priv_a).is_ok());
+        assert!(validate(&pub_a, &priv_a).is_ok());
+    }
 }

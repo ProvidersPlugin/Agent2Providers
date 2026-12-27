@@ -32,34 +32,96 @@ fn save(snapshot: &Snapshot, value: Value) -> Result<bool> {
 pub fn methods(locale: &str) -> Value {
     let labels = match locale {
         "en" => [
-            "Browser sign-in",
+            "CLI Browser Sign-in (Recommended)",
+            "Desktop Browser Sign-in",
             "Import credentials JSON",
             "Credentials JSON",
         ],
-        "zh-Hant" => ["網頁登入", "匯入登入態JSON", "登入態JSON"],
-        "ja" => ["ブラウザーでログイン", "認証JSONを取り込む", "認証JSON"],
-        "ko" => ["브라우저 로그인", "인증JSON 가져오기", "인증JSON"],
+        "zh-Hant" => [
+            "CLI 網頁登入（推薦）",
+            "桌面端網頁登入",
+            "匯入登入態 JSON",
+            "登入態 JSON",
+        ],
+        "ja" => [
+            "CLI ブラウザーログイン（推奨）",
+            "デスクトップ版ブラウザーログイン",
+            "認証 JSON を取り込む",
+            "認証 JSON",
+        ],
+        "ko" => [
+            "CLI 브라우저 로그인 (권장)",
+            "데스크톱 브라우저 로그인",
+            "인증 JSON 가져오기",
+            "인증 JSON",
+        ],
         "pt-BR" => [
-            "Entrar pelo navegador",
+            "Login pelo navegador CLI (Recomendado)",
+            "Login pelo navegador Desktop",
             "Importar JSON de login",
             "JSON de credenciais",
         ],
-        _ => ["网页登录", "导入登录态JSON", "登录态JSON"],
+        _ => [
+            "CLI 网页登录（推荐）",
+            "桌面端网页登录",
+            "导入登录态 JSON",
+            "登录态 JSON",
+        ],
     };
-    let (browser_hint, file_hint) = match locale {
-        "en" => ("Complete sign-in on the official page. The gateway continues automatically; no callback needs to be pasted.", "Select or paste a WorkBuddy credential file to import the account; encrypted WorkBuddy 5.6+ files require browser sign-in."),
-        "zh-Hant" => ("在官方頁面完成登入後會自動繼續，不需貼上回呼。", "選擇或貼上 WorkBuddy 憑據檔案即可匯入帳號；5.6 及以後的加密登入檔案請改用網頁登入。"),
-        "ja" => ("公式ページでログインすると自動的に続行します。コールバックの貼り付けは不要です。", "WorkBuddy の認証ファイルを選択または貼り付けてアカウントを取り込めます。5.6 以降の暗号化ファイルはブラウザーでログインしてください。"),
-        "ko" => ("공식 페이지에서 로그인하면 자동으로 계속됩니다. 콜백 주소를 붙여 넣을 필요가 없습니다.", "WorkBuddy 인증 파일을 선택하거나 붙여넣어 계정을 가져올 수 있습니다. 5.6 이후 암호화된 파일은 브라우저 로그인을 사용하세요."),
-        "pt-BR" => ("Conclua o login na página oficial. O gateway continua automaticamente; não é preciso colar um retorno.", "Selecione ou cole um arquivo de credenciais do WorkBuddy para importar a conta; arquivos criptografados do WorkBuddy 5.6+ exigem login pelo navegador."),
-        _ => ("在官方页面完成登录后会自动继续，不需要粘贴回调。", "选择或粘贴 WorkBuddy 凭据文件即可导入账号；5.6 及以后的加密登录文件请改用网页登录。"),
+    let (cli_hint, desktop_hint, file_hint) = match locale {
+        "en" => (
+            "Sign in via the official CLI channel to avoid desktop 401 session revocations. Re-signing in with an existing account switches it in place.",
+            "Sign in via the legacy desktop channel on the official page; continues automatically without pasting a callback.",
+            "Select or paste a WorkBuddy credential file to import the account; encrypted WorkBuddy 5.6+ files require browser sign-in.",
+        ),
+        "zh-Hant" => (
+            "使用官方 CLI 通道登入，可避免桌面端裝置校驗造成的 401 掉線；既有帳號用此方式重登即可原地切換通道。",
+            "沿用桌面端通道在官方頁面完成登入，完成後會自動繼續，不需貼上回呼。",
+            "選擇或貼上 WorkBuddy 憑據檔案即可匯入帳號；5.6 及以後的加密登入檔案請改用網頁登入。",
+        ),
+        "ja" => (
+            "公式 CLI チャネルでログインし、デスクトップ版の 401 セッション失効を回避します。既存アカウントで再ログインするとそのまま切り替わります。",
+            "従来のデスクトップチャネルで公式ページからログインします。コールバックの貼り付けは不要です。",
+            "WorkBuddy の認証ファイルを選択または貼り付けてアカウントを取り込めます。5.6 以降の暗号化ファイルはブラウザーでログインしてください。",
+        ),
+        "ko" => (
+            "공식 CLI 채널로 로그인해 데스크톱 401 세션 만료를 방지합니다. 기존 계정으로 다시 로그인하면 그대로 전환됩니다.",
+            "기존 데스크톱 채널로 공식 페이지에서 로그인합니다. 콜백 주소를 붙여 넣을 필요가 없습니다.",
+            "WorkBuddy 인증 파일을 선택하거나 붙여넣어 계정을 가져올 수 있습니다. 5.6 이후 암호화된 파일은 브라우저 로그인을 사용하세요.",
+        ),
+        "pt-BR" => (
+            "Entre pelo canal oficial CLI para evitar revogações 401 do cliente desktop. Entrar novamente com uma conta existente faz a troca no local.",
+            "Entre pelo canal desktop tradicional na página oficial; continua automaticamente sem colar retorno.",
+            "Selecione ou cole um arquivo de credenciais do WorkBuddy para importar a conta; arquivos criptografados do WorkBuddy 5.6+ exigem login pelo navegador.",
+        ),
+        _ => (
+            "使用官方 CLI 通道登录，避免桌面端设备校验导致的 401 掉登录；已有账号用此方式重登可原地切换通道。",
+            "沿用桌面端通道在官方页面完成登录，完成后会自动继续，不需要粘贴回调。",
+            "选择或粘贴 WorkBuddy 凭据文件即可导入账号；5.6 及以后的加密登录文件请改用网页登录。",
+        ),
     };
     let desktop = sdk::login::desktop_method(2, "WorkBuddy", locale);
     json!({ "methods": [
-        { "methodIndex": 0, "type": "oauth", "label": labels[0], "prompts": [], "browserMode": "choice", "manualCallback": false, "instructions": browser_hint },
-        { "methodIndex": 1, "type": "api", "label": labels[1], "instructions": file_hint, "prompts": [{ "key": "credentialJson", "label": labels[2], "type": "text", "secret": true }] },
+        { "methodIndex": 3, "type": "oauth", "label": labels[0], "prompts": [], "browserMode": "choice", "manualCallback": false, "instructions": cli_hint },
+        { "methodIndex": 0, "type": "oauth", "label": labels[1], "prompts": [], "browserMode": "choice", "manualCallback": false, "instructions": desktop_hint },
+        { "methodIndex": 1, "type": "api", "label": labels[2], "instructions": file_hint, "prompts": [{ "key": "credentialJson", "label": labels[3], "type": "text", "secret": true }] },
         desktop
     ] })
+}
+fn ensure_cli_auth_url_version(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let has_version = parsed
+        .query_pairs()
+        .any(|(key, value)| key == "version" && !value.is_empty());
+    if has_version {
+        return raw.to_string();
+    }
+    parsed
+        .query_pairs_mut()
+        .append_pair("version", endpoints::CLI_VERSION);
+    parsed.into()
 }
 fn allowed(url: &str) -> bool {
     url::Url::parse(url).ok().is_some_and(|url| {
@@ -86,10 +148,20 @@ pub fn start(params: &Value) -> Result<Value> {
     if params["method"]
         .as_str()
         .is_some_and(|s| !matches!(s, "" | "browser" | "web"))
-        || params["payload"]["methodIndex"].as_u64().unwrap_or(0) != 0
     {
         return Err(Error::http(400, "请选择WorkBuddy网页登录入口"));
     }
+    let method_index = match params["payload"].get("methodIndex") {
+        None | Some(Value::Null) => 3,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| Error::http(400, "请选择WorkBuddy网页登录入口"))?,
+    };
+    let is_cli = match method_index {
+        3 => true,
+        0 => false,
+        _ => return Err(Error::http(400, "请选择WorkBuddy网页登录入口")),
+    };
     let previous = load()?;
     if previous.value.is_object() {
         return Err(Error::http(409, "WorkBuddy登录已发起，请使用当前页面"));
@@ -102,16 +174,35 @@ pub fn start(params: &Value) -> Result<Value> {
     if reserved.value["phase"] != "starting" || reserved.value["until"] != until {
         return Err(Error::http(409, "WorkBuddy登录已取消或更新"));
     }
+    let (origin, state_path, state_headers) = if is_cli {
+        let device_id = util::uuid()?;
+        (
+            endpoints::CLI_ORIGIN,
+            "/v2/plugin/auth/state?platform=CLI",
+            headers::login_cli(true, Some(&device_id))?,
+        )
+    } else {
+        (
+            endpoints::ORIGIN,
+            "/v2/plugin/auth/state?platform=workbuddy",
+            headers::login(true)?,
+        )
+    };
     let data = network::request(
         "POST",
-        endpoints::ORIGIN,
-        "/v2/plugin/auth/state?platform=workbuddy",
-        headers::login(true)?,
+        origin,
+        state_path,
+        state_headers,
         Some(&json!({})),
         &[],
     )?;
     let state = util::text(&data, &["state", "authState"]);
-    let url = util::text(&data, &["authUrl"]);
+    let raw_url = util::text(&data, &["authUrl"]);
+    let url = if is_cli {
+        ensure_cli_auth_url_version(&raw_url)
+    } else {
+        raw_url
+    };
     if state.is_empty()
         || state.len() > 4096
         || state.chars().any(char::is_control)
@@ -119,9 +210,14 @@ pub fn start(params: &Value) -> Result<Value> {
     {
         return Err(Error::http(502, "WorkBuddy未返回有效的官方授权地址"));
     }
+    let channel = if is_cli {
+        account::CHANNEL_CLI
+    } else {
+        account::CHANNEL_DESKTOP
+    };
     if !save(
         &reserved,
-        json!({ "phase": "waiting", "state": state, "until": until, "nextPoll": sdk::now() }),
+        json!({ "phase": "waiting", "channel": channel, "state": state, "until": until, "nextPoll": sdk::now() }),
     )? {
         return Err(Error::http(409, "登录已取消或更新"));
     }
@@ -178,13 +274,24 @@ pub fn poll(params: &Value) -> Result<Value> {
         return Ok(visible(&previous.value));
     }
     let mut next = previous.value.clone();
+    let is_cli = next["channel"] == account::CHANNEL_CLI;
+    let origin = if is_cli {
+        endpoints::CLI_ORIGIN
+    } else {
+        endpoints::ORIGIN
+    };
     if !next["auth"].is_object() {
         let state = util::text(&next, &["state"]);
+        let poll_headers = if is_cli {
+            headers::login_cli(false, None)?
+        } else {
+            headers::login(false)?
+        };
         let reply = match network::raw(
             "GET",
-            endpoints::ORIGIN,
+            origin,
             &format!("/v2/plugin/auth/token?state={}", endpoints::encode(&state)),
-            headers::login(false)?,
+            poll_headers,
             None,
         ) {
             Ok(reply) => reply,
@@ -232,16 +339,36 @@ pub fn poll(params: &Value) -> Result<Value> {
     if previous.value["phase"] != "profile" || previous.value["pollReservation"] != reservation {
         return Ok(visible(&previous.value));
     }
+    let is_cli = previous.value["channel"] == account::CHANNEL_CLI;
+    let origin = if is_cli {
+        endpoints::CLI_ORIGIN
+    } else {
+        endpoints::ORIGIN
+    };
     let auth = &previous.value["auth"];
+    let mut profile_auth = auth.clone();
+    if is_cli {
+        profile_auth["channel"] = json!(account::CHANNEL_CLI);
+        profile_auth["platform"] = json!("CLI");
+    }
     let token = util::text(auth, &["accessToken"]);
     let expected = util::claims(&token)
         .map(|claims| util::text(&claims, &["sub", "userId", "uid"]))
         .unwrap_or_default();
+    let state_param = util::text(&previous.value, &["state"]);
+    let primary_path = if is_cli && !state_param.is_empty() {
+        format!(
+            "/v2/plugin/login/account?state={}",
+            endpoints::encode(&state_param)
+        )
+    } else {
+        "/v2/plugin/account".to_string()
+    };
     let profile = network::raw_timeout(
         "GET",
-        endpoints::ORIGIN,
-        "/v2/plugin/account",
-        headers::login_account(auth)?,
+        origin,
+        &primary_path,
+        headers::login_account(&profile_auth)?,
         None,
         4000,
     );
@@ -256,13 +383,25 @@ pub fn poll(params: &Value) -> Result<Value> {
         Ok(reply) => reply.checked(&[&token]).unwrap_or(Value::Null),
         Err(_) => Value::Null,
     };
+    if is_cli && util::text(&profile, &["uid"]).is_empty() {
+        profile = network::raw_timeout(
+            "GET",
+            origin,
+            "/v2/plugin/account",
+            headers::login_account(&profile_auth)?,
+            None,
+            4000,
+        )
+        .and_then(|reply| reply.checked(&[&token]))
+        .unwrap_or(Value::Null);
+    }
     let mut list = Value::Null;
     if util::text(&profile, &["uid"]).is_empty() {
         list = network::raw_timeout(
             "GET",
-            endpoints::ORIGIN,
+            origin,
             "/v2/plugin/accounts",
-            headers::login_account(auth)?,
+            headers::login_account(&profile_auth)?,
             None,
             4000,
         )
@@ -306,9 +445,9 @@ pub fn poll(params: &Value) -> Result<Value> {
         if list.is_null() {
             list = network::raw_timeout(
                 "GET",
-                endpoints::ORIGIN,
+                origin,
                 "/v2/plugin/accounts",
-                headers::login_account(auth)?,
+                headers::login_account(&profile_auth)?,
                 None,
                 4000,
             )
@@ -365,9 +504,13 @@ pub fn poll(params: &Value) -> Result<Value> {
     let result = if uid.is_empty() || !expected.is_empty() && uid != expected {
         json!({ "phase": "failed", "until": previous.value["until"], "message": "官方登录成功但账号身份无法确认，请重新发起" })
     } else {
-        match account::parse(&json!({ "account": profile, "auth": auth }), None)
-            .and_then(account::bundle)
-        {
+        let mut parse_payload = json!({ "account": profile, "auth": auth });
+        if is_cli {
+            parse_payload["channel"] = json!(account::CHANNEL_CLI);
+            parse_payload["platform"] = json!("CLI");
+            parse_payload["endpoint"] = json!(endpoints::CLI_ORIGIN);
+        }
+        match account::parse(&parse_payload, None).and_then(account::bundle) {
             Ok(account) => {
                 json!({ "phase": "done", "until": previous.value["until"], "account": account })
             }
@@ -393,4 +536,39 @@ pub fn cancel(params: &Value) -> Result<Value> {
         }
     }
     Err(Error::http(409, "登录状态正在变化，请重试取消"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_login_method_is_default_first_and_keeps_legacy_indices() {
+        let declared = methods("zh-CN");
+        let rows = declared["methods"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["methodIndex"], 3);
+        assert_eq!(rows[0]["type"], "oauth");
+        assert_eq!(rows[1]["methodIndex"], 0);
+        assert_eq!(rows[1]["type"], "oauth");
+        assert_eq!(rows[2]["methodIndex"], 1);
+        assert_eq!(rows[2]["type"], "api");
+        assert_eq!(rows[3]["methodIndex"], 2);
+        assert_eq!(rows[3]["type"], "desktop");
+    }
+
+    #[test]
+    fn cli_auth_url_appends_version_only_when_absent() {
+        let added = ensure_cli_auth_url_version("https://www.codebuddy.cn/login?state=abc");
+        assert!(added.contains("state=abc"));
+        assert!(added.contains(&format!("version={}", endpoints::CLI_VERSION)));
+
+        let kept = ensure_cli_auth_url_version(
+            "https://www.codebuddy.cn/login?state=abc&version=9.9.9",
+        );
+        assert_eq!(
+            kept,
+            "https://www.codebuddy.cn/login?state=abc&version=9.9.9"
+        );
+    }
 }

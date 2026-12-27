@@ -375,9 +375,17 @@ fn try_agent_v3(
         else {
             return Ok(V3Attempt::Skipped);
         };
+        let agent_v3::TaskRequest {
+            body,
+            session_id,
+            offered,
+            declared,
+        } = task;
         let plain =
-            serde_json::to_vec(&task.body).map_err(|_| Error::http(500, "Trae 请求体序列化失败"))?;
+            serde_json::to_vec(&body).map_err(|_| Error::http(500, "Trae 请求体序列化失败"))?;
+        drop(body);
         let sealed = agent_v3_crypto::seal(&plain)?;
+        drop(plain);
         let req_headers = agent_v3::v3_headers(active_secret, &sealed)?;
         let response = http::open_raw(
             "POST",
@@ -386,6 +394,7 @@ fn try_agent_v3(
             Some(sealed.body.as_bytes()),
         )
         .map_err(errors::transport);
+        drop(sealed);
 
         let response = match response {
             Ok(resp) => resp,
@@ -409,13 +418,7 @@ fn try_agent_v3(
                 Err(error) => Err(error),
             }
         } else {
-            let mut stream = V3Stream::new(
-                SdkSink,
-                shown,
-                &task.session_id,
-                &task.declared,
-                &task.offered,
-            )?;
+            let mut stream = V3Stream::new(SdkSink, shown, &session_id, &declared, &offered)?;
             let res = consume_v3(response, &mut stream, active_secret, route.ide_client);
             started = stream.started;
             res

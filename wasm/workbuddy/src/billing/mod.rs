@@ -6,7 +6,7 @@ pub mod rewards;
 mod usage;
 
 use crate::{
-    headers, network,
+    endpoints, headers, network,
     session::{self, Session},
 };
 use agent2api_wasm_sdk::{json, Result, Value};
@@ -17,11 +17,10 @@ pub fn request(current: &Session, method: &str, path: &str, body: Option<&Value>
     } else {
         Some(body.unwrap_or(&empty))
     };
-    let mut headers = headers::framework(&current.secret)?;
-    headers["Accept-Language"] = json!("zh-CN");
+    let headers = headers::billing(&current.secret, true)?;
     network::request(
         method,
-        &current.endpoint()?,
+        &endpoints::billing_origin(&current.secret)?,
         path,
         headers,
         body,

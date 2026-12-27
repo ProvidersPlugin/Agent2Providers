@@ -3,6 +3,46 @@
 use super::{desktop, endpoints, util};
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
+pub const CHANNEL_DESKTOP: &str = "desktop";
+pub const CHANNEL_CLI: &str = "cli";
+
+pub fn is_cli(secret: &Value) -> bool {
+    match secret
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(channel) if channel.eq_ignore_ascii_case(CHANNEL_CLI) => true,
+        Some(_) => false,
+        None => secret
+            .get("platform")
+            .and_then(Value::as_str)
+            .is_some_and(|platform| platform.trim().eq_ignore_ascii_case(CHANNEL_CLI)),
+    }
+}
+
+fn parse_channel(payload: &Value) -> Result<bool> {
+    if let Some(raw) = payload
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw.eq_ignore_ascii_case(CHANNEL_CLI) {
+            return Ok(true);
+        }
+        if raw.eq_ignore_ascii_case(CHANNEL_DESKTOP) {
+            return Ok(false);
+        }
+        return Err(Error::http(400, "WorkBuddy 国内版通道类型无效"));
+    }
+    Ok(payload
+        .get("platform")
+        .and_then(Value::as_str)
+        .is_some_and(|platform| platform.trim().eq_ignore_ascii_case(CHANNEL_CLI)))
+}
+
 pub fn identity(secret: &Value) -> String {
     let uid = util::text(secret, &["uid"]);
     if uid.is_empty() {
@@ -117,8 +157,12 @@ pub fn parse(payload: &Value, name: Option<&str>) -> Result<Value> {
             "WorkBuddy令牌身份与账号uid不一致，未导入另一账号的凭据",
         ));
     }
+    let cli = parse_channel(payload)?;
     let mut secret = json!({ "uid": uid, "accessToken": token, "endpoint": endpoints::endpoint(payload)?,
-        "edition": "cn", "prefixPath": "/plugin", "platform": "workbuddy" });
+        "edition": "cn", "prefixPath": "/plugin", "platform": if cli { "CLI" } else { "workbuddy" } });
+    if cli {
+        secret["channel"] = json!(CHANNEL_CLI);
+    }
     if !refresh.is_empty() {
         secret["refreshToken"] = json!(refresh);
     }
@@ -198,6 +242,7 @@ pub fn view(secret: &Value) -> Value {
     view_at(secret, sdk::now())
 }
 fn view_at(secret: &Value, now: i64) -> Value {
+    let cli = is_cli(secret);
     let has_refresh = !util::text(secret, &["refreshToken"]).is_empty();
     let can_refresh = has_refresh
         && util::integer(&secret["refreshExpiresAt"]).is_none_or(|at| at <= 0 || at > now);
@@ -205,7 +250,8 @@ fn view_at(secret: &Value, now: i64) -> Value {
         "nickname": util::text(secret, &["nickname"]), "type": util::text(secret, &["type"]),
         "enterpriseId": util::text(secret, &["enterpriseId"]), "enterpriseName": util::text(secret, &["enterpriseName"]),
         "tokenTail": util::tail(&util::text(secret, &["accessToken"])), "hasRefreshToken": has_refresh, "canRefresh": can_refresh,
-        "edition": "cn", "editionLabel": "国内版", "endpoint": secret["endpoint"], "prefixPath": "/plugin",
+        "edition": "cn", "editionLabel": if cli { "CLI" } else { "国内版" }, "channel": if cli { CHANNEL_CLI } else { CHANNEL_DESKTOP },
+        "endpoint": secret["endpoint"], "prefixPath": "/plugin",
         "available": !util::text(secret, &["accessToken"]).is_empty(), "expiresAt": secret["expiresAt"], "refreshTokenExpiresAt": secret["refreshExpiresAt"] });
     if value["name"] == "" {
         value["name"] = json!("WorkBuddy国内账号");
@@ -287,6 +333,9 @@ pub fn authority(secret: &Value) -> Value {
             value[key] = field.clone();
         }
     }
+    if is_cli(secret) {
+        value["channel"] = json!(CHANNEL_CLI);
+    }
     value
 }
 pub fn fingerprint(secret: &Value) -> String {
@@ -335,5 +384,62 @@ mod tests {
         let view_without_refresh = view_at(&no_refresh, 1_000_000);
         assert_eq!(view_without_refresh["hasRefreshToken"], json!(false));
         assert_eq!(view_without_refresh["canRefresh"], json!(false));
+    }
+
+    #[test]
+    fn cli_and_desktop_channels_preserve_identity_and_separate_endpoints() {
+        let desktop = parse(
+            &json!({
+                "uid": "u-42",
+                "accessToken": "tok-desktop-1234",
+                "refreshToken": "ref-desktop-1234"
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(!is_cli(&desktop));
+        assert_eq!(desktop["endpoint"], endpoints::ORIGIN);
+        assert_eq!(desktop["platform"], "workbuddy");
+        assert!(desktop.get("channel").is_none());
+        assert_eq!(endpoints::billing_origin(&desktop).unwrap(), endpoints::ORIGIN);
+        let desktop_view = view_at(&desktop, 1_000);
+        assert_eq!(desktop_view["editionLabel"], "国内版");
+        assert_eq!(desktop_view["channel"], CHANNEL_DESKTOP);
+
+        let cli = parse(
+            &json!({
+                "uid": "u-42",
+                "accessToken": "tok-cli-1234",
+                "refreshToken": "ref-cli-1234",
+                "channel": "cli"
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(is_cli(&cli));
+        assert_eq!(cli["endpoint"], endpoints::CLI_ORIGIN);
+        assert_eq!(cli["platform"], "CLI");
+        assert_eq!(cli["channel"], CHANNEL_CLI);
+        assert_eq!(endpoints::billing_origin(&cli).unwrap(), endpoints::BILL);
+        let cli_view = view_at(&cli, 1_000);
+        assert_eq!(cli_view["editionLabel"], "CLI");
+        assert_eq!(cli_view["channel"], CHANNEL_CLI);
+
+        // 同 uid 切换通道时身份保持一致（支持原地覆盖），但 authority 不同以免旧会话串写。
+        assert_eq!(identity(&desktop), identity(&cli));
+        assert_ne!(authority(&desktop), authority(&cli));
+
+        // 第三方 CLI 导出带 platform="CLI" 也能自动识别为 CLI 通道。
+        let imported_cli = parse(
+            &json!({
+                "uid": "u-43",
+                "accessToken": "tok-cli-5678",
+                "platform": "CLI"
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(is_cli(&imported_cli));
+        assert_eq!(imported_cli["endpoint"], endpoints::CLI_ORIGIN);
     }
 }

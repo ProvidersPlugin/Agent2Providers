@@ -28,6 +28,14 @@ pub fn check_variant(value: &str) -> Result<&'static str> {
 }
 
 pub fn parse(payload: &Value) -> Result<Value> {
+    parse_inner(payload, false)
+}
+
+pub fn parse_strict(payload: &Value) -> Result<Value> {
+    parse_inner(payload, true)
+}
+
+fn parse_inner(payload: &Value, verify_device_keys: bool) -> Result<Value> {
     let mut payload = payload;
     for key in ["pluginSecret", "secret"] {
         if payload[key].is_object() {
@@ -127,7 +135,11 @@ pub fn parse(payload: &Value) -> Result<Value> {
     }
     let public = pick(&["devicePublicKey"]);
     let private = pick(&["devicePrivateKey"]);
-    device::validate(&public, &private)?;
+    if verify_device_keys {
+        device::validate(&public, &private)?;
+    } else {
+        device::validate_shape(&public, &private)?;
+    }
     if !public.is_empty() {
         out["devicePublicKey"] = json!(public);
         out["devicePrivateKey"] = json!(private);
@@ -213,4 +225,72 @@ pub fn binding(secret: &Value) -> String {
         .to_string()
         .as_bytes(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use p256::{
+        ecdsa::SigningKey,
+        pkcs8::{EncodePrivateKey, EncodePublicKey},
+    };
+
+    fn pem(label: &str, bytes: &[u8]) -> String {
+        let encoded = STANDARD.encode(bytes);
+        format!("-----BEGIN {label}-----\n{encoded}\n-----END {label}-----\n")
+    }
+
+    fn keypair_from_seed(seed: u8) -> (String, String) {
+        let scalar = [seed; 32];
+        let key = SigningKey::from_slice(&scalar).expect("valid p256 scalar");
+        let public = key.verifying_key().to_public_key_der().expect("spki der");
+        let private = key.to_pkcs8_der().expect("pkcs8 der");
+        (
+            pem("PUBLIC KEY", public.as_bytes()),
+            pem("PRIVATE KEY", private.as_bytes()),
+        )
+    }
+
+    #[test]
+    fn parse_uses_shape_check_while_parse_strict_verifies_keypair() {
+        let (pub_a, priv_a) = keypair_from_seed(1);
+        let (pub_b, _priv_b) = keypair_from_seed(2);
+
+        let valid = json!({
+            "accessToken": "tok-valid",
+            "devicePublicKey": pub_a,
+            "devicePrivateKey": priv_a,
+        });
+        assert!(parse(&valid).is_ok());
+        assert!(parse_strict(&valid).is_ok());
+
+        let mismatched = json!({
+            "accessToken": "tok-mismatch",
+            "devicePublicKey": pub_b,
+            "devicePrivateKey": priv_a,
+        });
+        // 轻校验只验证形态与非空 DER；严格校验拦截不匹配密钥对。
+        assert!(parse(&mismatched).is_ok());
+        assert!(parse_strict(&mismatched).is_err());
+
+        let missing_one = json!({
+            "accessToken": "tok-one",
+            "devicePublicKey": pub_a,
+        });
+        assert!(parse(&missing_one).is_err());
+        assert!(parse_strict(&missing_one).is_err());
+
+        let bad_pem = json!({
+            "accessToken": "tok-bad-pem",
+            "devicePublicKey": "not-a-pem",
+            "devicePrivateKey": priv_a,
+        });
+        assert!(parse(&bad_pem).is_err());
+        assert!(parse_strict(&bad_pem).is_err());
+
+        let no_keys = json!({ "accessToken": "tok-no-keys" });
+        assert!(parse(&no_keys).is_ok());
+        assert!(parse_strict(&no_keys).is_ok());
+    }
 }

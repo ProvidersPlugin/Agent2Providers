@@ -40,7 +40,7 @@ fn metadata() -> Value {
             "checkin": true, "claims": true, "web_login": true, "sse_model_rewrite": false, "sse_strip_newline_chunks": true,
             "anonymous_default_session": false, "system_proxy_when_unset": false, "refresh_uses_account": true,
             "supports_default_model": true, "env_credentials": false },
-        "login_methods": [{ "kind": "browser", "button": "网页登录", "hint": "官方页面授权后自动轮询，不需要回调" },
+        "login_methods": [{ "kind": "browser", "button": "CLI / 桌面端网页登录", "hint": "推荐选 CLI 通道登录，避免桌面端 401 掉登录；已有账号重登可原地切换" },
             { "kind": "token", "label": "登录态JSON", "placeholder": "粘贴官方.info文件的JSON内容", "extra_fields": [] },
             { "kind": "desktop", "button": "导入本机登录快照", "hint": "只读本家固定登录文件，不需额外授权；加密文件请改用网页登录，导入后不依赖客户端文件" }],
         "admin_panels": ["growth_tasks"], "default_models": catalog::fallback()["models"],

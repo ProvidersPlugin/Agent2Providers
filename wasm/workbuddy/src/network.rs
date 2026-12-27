@@ -104,6 +104,7 @@ fn chat_transport_error(mut error: Error) -> Error {
         Some(
             "plugin_request_too_large"
                 | "bad_params"
+                | "account_request_invalid"
                 | "forbidden"
                 | "request_replay_blocked"
                 | "plugin_resource_limit"

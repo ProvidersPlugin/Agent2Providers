@@ -60,8 +60,7 @@ pub fn search(payload: &Value) -> Result<Value> {
     Err(Error::http(401, "WorkBuddy搜索认证失败"))
 }
 fn search_once(current: &session::Session, query: &str, max_results: usize, timeout_ms: u64) -> Result<Value> {
-    let mut headers = headers::chat(&current.secret)?;
-    headers["Accept"] = json!("application/json");
+    let headers = headers::agent_tool(&current.secret)?;
     let reply = network::raw_timeout(
         "POST",
         &current.endpoint()?,

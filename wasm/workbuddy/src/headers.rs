@@ -34,14 +34,89 @@ pub fn auth(secret: &Value) -> Value {
     headers
 }
 pub fn framework(secret: &Value) -> Result<Value> {
+    framework_with(secret, &mut util::message_id)
+}
+fn framework_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) -> Result<Value> {
     let mut headers = auth(secret);
+    if account::is_cli(secret) {
+        merge(
+            &mut headers,
+            json!({
+                "Accept": "application/json, text/plain, */*",
+                "X-Requested-With": "XMLHttpRequest",
+                "X-Request-ID": next_id()?,
+                "X-Product": "SaaS",
+                "User-Agent": endpoints::CLI_UA,
+                "X-Client-Version": endpoints::CLI_VERSION,
+                "X-Client-Platform": "linux",
+                "X-Client-Product": "CodeBuddy"
+            }),
+        );
+        if headers["X-Domain"].is_null() {
+            headers["X-Domain"] = json!(endpoints::CLI_DOMAIN);
+        }
+        return Ok(headers);
+    }
     merge(
         &mut headers,
         json!({ "Accept": "application/json, text/plain, */*", "X-Requested-With": "XMLHttpRequest",
-        "X-Request-ID": util::message_id()?, "X-Product": "SaaS", "User-Agent": endpoints::UA }),
+        "X-Request-ID": next_id()?, "X-Product": "SaaS", "User-Agent": endpoints::UA }),
     );
     if !util::text(secret, &["accessToken"]).is_empty() && headers["X-Domain"].is_null() {
         headers["X-Domain"] = json!("www.workbuddy.cn");
+    }
+    Ok(headers)
+}
+pub fn refresh(secret: &Value) -> Result<Value> {
+    refresh_with(secret, &mut util::message_id)
+}
+fn refresh_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) -> Result<Value> {
+    if account::is_cli(secret) {
+        let mut headers = json!({
+            "Accept": "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+            "User-Agent": endpoints::CLI_UA,
+            "X-Product": "SaaS",
+            "X-Client-Version": endpoints::CLI_VERSION,
+            "X-Client-Platform": "linux",
+            "X-Client-Product": "CodeBuddy",
+            "X-Request-ID": next_id()?,
+            "X-Auth-Refresh-Source": "plugin"
+        });
+        let domain = util::text(secret, &["domain"]);
+        headers["X-Domain"] = json!(if domain.is_empty() {
+            endpoints::CLI_DOMAIN
+        } else {
+            &domain
+        });
+        let enterprise = util::text(secret, &["enterpriseId"]);
+        if !enterprise.is_empty() {
+            headers["X-Enterprise-Id"] = json!(enterprise);
+            headers["X-Tenant-Id"] = json!(enterprise);
+        }
+        return Ok(headers);
+    }
+    let mut headers = framework_with(secret, next_id)?;
+    headers["X-Auth-Refresh-Source"] = json!("plugin");
+    if headers["X-Domain"].is_null() {
+        headers["X-Domain"] = json!("www.workbuddy.cn");
+    }
+    Ok(headers)
+}
+pub fn billing(secret: &Value, accept_language: bool) -> Result<Value> {
+    billing_with(secret, accept_language, &mut util::message_id)
+}
+fn billing_with(
+    secret: &Value,
+    accept_language: bool,
+    next_id: &mut impl FnMut() -> Result<String>,
+) -> Result<Value> {
+    let mut headers = framework_with(secret, next_id)?;
+    if account::is_cli(secret) {
+        headers["X-Client-Platform"] = json!("web");
+    }
+    if accept_language {
+        headers["Accept-Language"] = json!("zh-CN");
     }
     Ok(headers)
 }
@@ -61,11 +136,82 @@ pub fn login(state: bool) -> Result<Value> {
     }
     Ok(headers)
 }
+pub fn login_cli(state: bool, device_id: Option<&str>) -> Result<Value> {
+    login_cli_with(state, device_id, &mut util::message_id)
+}
+fn login_cli_with(
+    state: bool,
+    device_id: Option<&str>,
+    next_id: &mut impl FnMut() -> Result<String>,
+) -> Result<Value> {
+    let mut headers = json!({
+        "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
+        "User-Agent": endpoints::CLI_UA,
+        "X-Product": "SaaS",
+        "X-Client-Version": endpoints::CLI_VERSION,
+        "X-Client-Platform": "linux",
+        "X-Client-Product": "CodeBuddy",
+        "X-Domain": endpoints::CLI_DOMAIN,
+        "X-Request-ID": next_id()?,
+        "X-No-Authorization": "true",
+        "X-No-User-Id": "true",
+        "X-No-Enterprise-Id": "true",
+        "X-No-Department-Info": "true"
+    });
+    if state {
+        if let Some(id) = device_id.filter(|s| !s.is_empty()) {
+            let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+            headers["X-Device-Id"] = json!(id);
+            headers["X-Channel-Device-Id"] = json!(id);
+            headers["X-Device-Name"] = json!(if short.is_empty() {
+                "codebuddy-cli".to_string()
+            } else {
+                format!("linux-{short}")
+            });
+        }
+    }
+    Ok(headers)
+}
 pub fn login_account(secret: &Value) -> Result<Value> {
     let mut headers = framework(secret)?;
     if headers["X-Domain"].is_null() {
-        headers["X-Domain"] = json!("www.workbuddy.cn");
+        headers["X-Domain"] = json!(if account::is_cli(secret) {
+            endpoints::CLI_DOMAIN
+        } else {
+            "www.workbuddy.cn"
+        });
     }
+    Ok(headers)
+}
+pub fn agent_tool(secret: &Value) -> Result<Value> {
+    agent_tool_with(secret, &mut util::message_id)
+}
+fn agent_tool_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) -> Result<Value> {
+    if account::is_cli(secret) {
+        let mut headers = framework_with(secret, next_id)?;
+        merge(
+            &mut headers,
+            json!({
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-IDE-Type": "CLI",
+                "X-IDE-Name": "CLI",
+                "X-IDE-Version": endpoints::CLI_VERSION,
+                "X-Private-Data": "false",
+                "X-Codebuddy-Request": "1",
+                "X-Agent-Intent": "craft",
+                "X-Agent-Runtime": "other",
+                "X-Agent-Type": "main",
+                "X-Agent-Core": "agent-cli",
+                "X-Feature-Module": "cli_local",
+                "X-Agent-Purpose": "conversation"
+            }),
+        );
+        return Ok(headers);
+    }
+    let mut headers = chat_with(secret, next_id)?;
+    headers["Accept"] = json!("application/json");
     Ok(headers)
 }
 pub fn chat(secret: &Value) -> Result<Value> {
@@ -78,6 +224,30 @@ fn chat_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) -> Re
     let span = next_id()?[..16].to_string();
     let conversation = util::uuid_of(&next_id()?);
     let mut headers = auth(secret);
+    if account::is_cli(secret) {
+        merge(
+            &mut headers,
+            json!({ "Content-Type": "application/json", "Accept": "text/event-stream",
+            "User-Agent": endpoints::CLI_UA, "X-Client-Version": endpoints::CLI_VERSION,
+            "X-Client-Platform": "linux", "X-Client-Product": "CodeBuddy",
+            "X-IDE-Type": "CLI", "X-IDE-Name": "CLI", "X-IDE-Version": endpoints::CLI_VERSION,
+            "X-Product": "SaaS", "X-Codebuddy-Request": "1", "X-Agent-Intent": "craft",
+            "X-Agent-Purpose": "conversation", "X-Agent-Type": "main", "X-Agent-Runtime": "other",
+            "X-Agent-Core": "agent-cli", "X-Feature-Module": "cli_local",
+            "X-Private-Data": "false", "X-Requested-With": "XMLHttpRequest",
+            "X-Stainless-Retry-Count": "0", "X-Stainless-Timeout": "1200", "X-Stainless-Lang": "js",
+            "X-Stainless-Package-Version": "7.39.0", "X-Stainless-OS": "Linux", "X-Stainless-Arch": "x64",
+            "X-Stainless-Runtime": "node", "X-Stainless-Runtime-Version": "v24.21.0",
+            "X-Conversation-ID": conversation, "X-Conversation-Request-ID": request, "X-Root-Request-ID": request,
+            "X-Conversation-Message-ID": message, "X-Request-ID": message, "X-Trace-ID": trace,
+            "traceparent": format!("00-{trace}-{span}-01"), "b3": format!("{trace}-{span}-1"),
+            "X-B3-TraceId": trace, "X-B3-SpanId": span, "X-B3-Sampled": "1" }),
+        );
+        if headers["X-Domain"].is_null() {
+            headers["X-Domain"] = json!(endpoints::CLI_DOMAIN);
+        }
+        return Ok(headers);
+    }
     merge(
         &mut headers,
         json!({ "Content-Type": "application/json", "Accept": "text/event-stream",
@@ -363,6 +533,81 @@ mod tests {
         let custom_h =
             chat_with(&cn_secret(Some("copilot.tencent.com")), &mut || store.next_id()).unwrap();
         assert_eq!(custom_h["X-Domain"], "copilot.tencent.com");
+    }
+
+    #[test]
+    fn desktop_refresh_includes_auth_refresh_source_and_cli_headers_align_with_codebuddy_cli() {
+        let store = MockStore::new(1_000_000);
+        let desktop_refresh =
+            refresh_with(&cn_secret(None), &mut || store.next_id()).unwrap();
+        assert_eq!(desktop_refresh["X-Auth-Refresh-Source"], "plugin");
+        assert_eq!(desktop_refresh["User-Agent"], endpoints::UA);
+        assert_eq!(desktop_refresh["X-Domain"], "www.workbuddy.cn");
+        assert_eq!(desktop_refresh["Authorization"], "Bearer tok-secret-123456");
+
+        let cli_secret = json!({
+            "uid": "u-2002",
+            "accessToken": "tok-cli-999",
+            "channel": "cli",
+            "platform": "CLI",
+            "endpoint": "https://copilot.tencent.com",
+            "enterpriseId": "ent-9"
+        });
+        let cli_refresh = refresh_with(&cli_secret, &mut || store.next_id()).unwrap();
+        assert_eq!(cli_refresh["X-Auth-Refresh-Source"], "plugin");
+        assert_eq!(cli_refresh["User-Agent"], endpoints::CLI_UA);
+        assert_eq!(cli_refresh["X-Client-Version"], endpoints::CLI_VERSION);
+        assert_eq!(cli_refresh["X-Client-Platform"], "linux");
+        assert_eq!(cli_refresh["X-Client-Product"], "CodeBuddy");
+        assert_eq!(cli_refresh["X-Domain"], endpoints::CLI_DOMAIN);
+        assert_eq!(cli_refresh["X-Enterprise-Id"], "ent-9");
+        assert!(cli_refresh.get("Authorization").is_none());
+        assert!(cli_refresh.get("Origin").is_none());
+
+        let cli_chat = chat_with(&cli_secret, &mut || store.next_id()).unwrap();
+        assert_eq!(cli_chat["User-Agent"], endpoints::CLI_UA);
+        assert_eq!(cli_chat["Accept"], "text/event-stream");
+        assert_eq!(cli_chat["Content-Type"], "application/json");
+        assert_eq!(cli_chat["X-IDE-Type"], "CLI");
+        assert_eq!(cli_chat["X-IDE-Name"], "CLI");
+        assert_eq!(cli_chat["X-IDE-Version"], endpoints::CLI_VERSION);
+        assert_eq!(cli_chat["X-Client-Platform"], "linux");
+        assert_eq!(cli_chat["X-Client-Product"], "CodeBuddy");
+        assert_eq!(cli_chat["X-Stainless-OS"], "Linux");
+        assert_eq!(cli_chat["X-Private-Data"], "false");
+        assert_eq!(cli_chat["X-Codebuddy-Request"], "1");
+        assert_eq!(cli_chat["X-Agent-Runtime"], "other");
+        assert_eq!(cli_chat["X-Agent-Core"], "agent-cli");
+        assert_eq!(cli_chat["X-Feature-Module"], "cli_local");
+        assert_eq!(cli_chat["X-Domain"], endpoints::CLI_DOMAIN);
+
+        let cli_tool = agent_tool_with(&cli_secret, &mut || store.next_id()).unwrap();
+        assert_eq!(cli_tool["X-IDE-Type"], "CLI");
+        assert_eq!(cli_tool["X-Client-Platform"], "linux");
+        assert_eq!(cli_tool["X-Agent-Core"], "agent-cli");
+
+        let cli_bill = billing_with(&cli_secret, true, &mut || store.next_id()).unwrap();
+        assert_eq!(cli_bill["X-Client-Platform"], "web");
+        assert_eq!(cli_bill["Accept-Language"], "zh-CN");
+
+        let state_h =
+            login_cli_with(true, Some("12345678-1234-4123-8123-1234567890ab"), &mut || {
+                store.next_id()
+            })
+            .unwrap();
+        assert_eq!(state_h["X-Device-Id"], "12345678-1234-4123-8123-1234567890ab");
+        assert_eq!(
+            state_h["X-Channel-Device-Id"],
+            "12345678-1234-4123-8123-1234567890ab"
+        );
+        assert_eq!(state_h["X-Device-Name"], "linux-12345678");
+        assert_eq!(state_h["X-No-Authorization"], "true");
+
+        let poll_h = login_cli_with(false, None, &mut || store.next_id()).unwrap();
+        assert!(poll_h.get("X-Device-Id").is_none());
+        assert!(poll_h.get("X-Channel-Device-Id").is_none());
+        assert!(poll_h.get("X-Device-Name").is_none());
+        assert_eq!(poll_h["X-Client-Platform"], "linux");
     }
 
     #[test]

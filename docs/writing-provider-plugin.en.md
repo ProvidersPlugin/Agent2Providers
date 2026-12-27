@@ -92,6 +92,7 @@ my-provider-plugin/
 ```
 
 - `protocol` must be `1`, and `providers` must contain exactly **1** entry.
+- Optional `min_app_version` / `minAppVersion` (valid semver string) declares the minimum Agent2API host version required by this release. **Never add unsupported top-level fields to `wasm.json`** (older hosts reject unknown top-level keys during strict validation).
 - Do not add a `ui` field or include a `ui/` folder.
 
 ### `wasm.json`
@@ -211,6 +212,12 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 ---
 
 ## 8. Protocol Change Log
+
+### `3.7.7` / Later Releases — Optional `min_app_version` / `minAppVersion` in `pack.json` & Release-Level Compatibility Metadata
+
+- **What changed**: Added optional `min_app_version` / `minAppVersion` (valid semver string) in `pack.json`. The admin backend, website `/api/plugins/catalog` fallback, and community feed (`community-plugins.json`) now expose release-level `abi`, `requires`, and `minAppVersion` (taking the semver max of the explicit declaration and feature-derived minimums) so clients can run pre-download compatibility checks and skip incompatible auto-updates. Release batch validation also verifies that declared values are valid semver. **Never add unsupported top-level fields to `wasm.json`** (older hosts reject them as an invalid WASM permission manifest).
+- **Effective from**: Client pre-download gating and auto-update skipping take effect in Agent2API `3.7.7` and later releases (admin catalog feeds support it immediately).
+- **Compatibility & migration**: 100% backward-compatible with existing plugins (all new fields are optional; existing plugins need no changes and older clients ignore new catalog fields).
 
 ### After `3.7.5` — Optional Account-Based Web Fetch (`web-search.capabilities` / `web-fetch.fetch`)
 

@@ -16,7 +16,7 @@ use super::{
     agent_v3_crypto::SealedBody,
     agent_v3_tools::OfferedTool,
     catalog::Route,
-    credentials, endpoints, headers,
+    credentials, endpoints, headers, media,
     payload::Prepared,
     util,
 };
@@ -31,7 +31,7 @@ pub struct TaskRequest {
 fn build_v3_headers_inner(
     token: &str, uid: &str, device_id: &str, machine_id: &str, os_family: &str,
     trace: &str, span: &str, req_id: &str, trae_req_id: &str,
-    sealed: &SealedBody, helios: &str, medusa: &str,
+    sealed: Option<&SealedBody>, helios: Option<&str>, medusa: Option<&str>,
 ) -> Value {
     let (os_version, cpu) = match os_family {
         "mac" => ("macOS", "Apple"),
@@ -39,8 +39,13 @@ fn build_v3_headers_inner(
         _ => ("Windows 11 Pro", "Intel"),
     };
     let mut map = serde_json::Map::with_capacity(40);
+    let accept = if sealed.is_some() {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
     for (k, v) in [
-        ("content-type", "application/json"), ("accept", "text/event-stream"),
+        ("content-type", "application/json"), ("accept", accept),
         ("user-agent", "TraeClient/TTNet"), ("x-cloudide-token", token), ("x-ide-token", token),
         ("x-uid", uid), ("x-app-id", endpoints::APP_ID),
         ("app-version", endpoints::V3_CLIENT_VERSION), ("x-app-version", endpoints::V3_CLIENT_VERSION),
@@ -53,10 +58,19 @@ fn build_v3_headers_inner(
         ("x-harness", "1"), ("x-bridge-transport", "aha"), ("x-agent-host-type", "0"),
         ("x-lgw-req-sdk-type", "3"), ("x-custom-trace-id", trace),
         ("x-request-id", req_id), ("x-trae-request-id", trae_req_id),
-        ("x-request-pin", sealed.pin.as_str()), ("x-requested-at", sealed.at.as_str()),
-        ("x-requested-at-ms", sealed.at_ms.as_str()), ("x-helios", helios), ("x-medusa", medusa),
     ] {
         map.insert(k.to_string(), Value::String(v.to_string()));
+    }
+    if let Some(sealed) = sealed {
+        map.insert("x-request-pin".to_string(), Value::String(sealed.pin.clone()));
+        map.insert("x-requested-at".to_string(), Value::String(sealed.at.clone()));
+        map.insert("x-requested-at-ms".to_string(), Value::String(sealed.at_ms.clone()));
+    }
+    if let Some(helios) = helios {
+        map.insert("x-helios".to_string(), Value::String(helios.to_string()));
+    }
+    if let Some(medusa) = medusa {
+        map.insert("x-medusa".to_string(), Value::String(medusa.to_string()));
     }
     map.insert("authorization".to_string(), Value::String(format!("Cloud-IDE-JWT {token}")));
     map.insert("traceparent".to_string(), Value::String(format!("00-{trace}-{span}-01")));
@@ -90,9 +104,37 @@ pub fn v3_headers(secret: &Value, sealed: &SealedBody) -> Result<Value> {
         &span,
         &req_id,
         &trae_req_id,
-        sealed,
-        &helios,
-        &medusa,
+        Some(sealed),
+        Some(&helios),
+        Some(&medusa),
+    ))
+}
+
+/// 构造非流式 JSON 接口（如图片上传申请/提交）使用的官方客户端请求头。
+pub fn v3_json_headers(secret: &Value) -> Result<Value> {
+    let token = credentials::token(secret)?;
+    let trace = util::random_hex(16)?;
+    let span = util::random_hex(8)?;
+    let req_id = format!("req_{}", util::uuid()?);
+    let trae_req_id = util::uuid()?;
+    let os_family = headers::platform()?;
+    let uid = util::header(&util::text(secret, &["uid"]), 480)?;
+    let device_id = util::header(&util::text(secret, &["deviceId"]), 480)?;
+    let machine_id = util::header(&util::text(secret, &["machineId"]), 480)?;
+
+    Ok(build_v3_headers_inner(
+        &token,
+        &uid,
+        &device_id,
+        &machine_id,
+        os_family,
+        &trace,
+        &span,
+        &req_id,
+        &trae_req_id,
+        None,
+        None,
+        None,
     ))
 }
 
@@ -101,161 +143,6 @@ pub fn v3_headers(secret: &Value, sealed: &SealedBody) -> Result<Value> {
 /// 而原名自带 `-max` 的模型如 `qwen3-max` 保持原样）。
 pub fn base_model_name(route: &Route) -> &str {
     route.config_name.trim()
-}
-
-fn part_text(part: &Value) -> &str {
-    if let Some(s) = part.as_str() {
-        return s;
-    }
-    let Some(obj) = part.as_object() else {
-        return "";
-    };
-    let kind = obj.get("type").and_then(Value::as_str);
-    if matches!(kind, Some("text" | "input_text" | "output_text"))
-        || (kind.is_none() && obj.contains_key("text"))
-    {
-        return obj
-            .get("text")
-            .or_else(|| obj.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-    }
-    ""
-}
-
-fn content_text(content: Option<&Value>) -> String {
-    let Some(content) = content else {
-        return String::new();
-    };
-    match content {
-        Value::Null => String::new(),
-        Value::String(s) => s.trim().to_string(),
-        Value::Array(parts) => parts
-            .iter()
-            .map(part_text)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string(),
-        other => part_text(other).trim().to_string(),
-    }
-}
-
-pub struct FlattenedChat {
-    pub prompt: String,
-    pub system: String,
-}
-
-/// 将 OpenAI 消息列表（或经 `payload::Prepared` 归一后的消息列表）扁平化为单一 prompt 与 system 文本。
-pub fn flatten_messages(messages: &[Value]) -> Option<FlattenedChat> {
-    let mut call_names: HashMap<String, String> = HashMap::new();
-    for msg in messages {
-        for call in msg
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-            let name = call
-                .pointer("/function/name")
-                .or_else(|| call.pointer("/function_call/name"))
-                .or_else(|| call.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !id.is_empty() && !name.is_empty() {
-                call_names.insert(id.to_string(), name.to_string());
-            }
-        }
-    }
-
-    let mut blocks: Vec<String> = Vec::new();
-    let mut system: Vec<String> = Vec::new();
-    for msg in messages {
-        if !msg.is_object() {
-            continue;
-        }
-        let role = msg
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("user")
-            .to_ascii_lowercase();
-        let text = content_text(msg.get("content"));
-        match role.as_str() {
-            "system" | "developer" => {
-                if !text.is_empty() {
-                    system.push(text);
-                }
-            }
-            "user" => {
-                blocks.push(format!("User: {text}"));
-            }
-            "assistant" => {
-                let mut out = if text.is_empty() {
-                    "Assistant:".to_string()
-                } else {
-                    format!("Assistant: {text}")
-                };
-                for call in msg
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let fn_obj = call
-                        .get("function")
-                        .or_else(|| call.get("function_call"))
-                        .unwrap_or(call);
-                    let name = fn_obj
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    let id = call.get("id").and_then(Value::as_str).unwrap_or("");
-                    let args = match fn_obj.get("arguments") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(v) if !v.is_null() => v.to_string(),
-                        _ => String::new(),
-                    };
-                    out.push_str(&format!(
-                        "\n[Assistant called tool {name} (call_id={id}) with arguments: {args}]"
-                    ));
-                }
-                blocks.push(out);
-            }
-            "tool" | "function" => {
-                let id = msg
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let name = msg
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| call_names.get(id).cloned())
-                    .unwrap_or_default();
-                let name_part = if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(", name={name}")
-                };
-                blocks.push(format!("Tool result (call_id={id}{name_part}):\n{text}"));
-            }
-            other => {
-                blocks.push(format!("{other}: {text}"));
-            }
-        }
-    }
-    if blocks.is_empty() {
-        return None;
-    }
-    Some(FlattenedChat {
-        prompt: blocks.join("\n\n"),
-        system: system.join("\n\n"),
-    })
 }
 
 /// 根据 `tools` 与 `tool_choice` 提取允许模型调用的客户端工具清单。
@@ -476,23 +363,32 @@ fn build_variables(
     Value::Object(map)
 }
 
-/// 构造 `create_agent_task` 明文 JSON 体及本次工具解包上下文。
+/// 构造 `create_agent_task` 明文 JSON 体及本次工具解包上下文（支持本轮内联图片上传绑定）。
 pub fn build_task_request(
     prepared: &Prepared,
     secret: &Value,
     route: &Route,
     conversation_id: &str,
+    uploaded_images: &HashMap<String, String>,
 ) -> Result<Option<TaskRequest>> {
-    if prepared.has_images() {
-        return Ok(None);
-    }
     let model = base_model_name(route);
     if model.is_empty() {
         return Ok(None);
     }
-    let Some(flat) = flatten_messages(prepared.messages()) else {
+    let sees = route.supports_images != Some(false);
+    let Some(flat) = media::flatten_messages(prepared.messages(), sees) else {
         return Ok(None);
     };
+    if flat.has_unuploadable {
+        return Ok(None);
+    }
+    let mut image_ids = Vec::with_capacity(flat.images.len());
+    for img in &flat.images {
+        let Some(id) = uploaded_images.get(&img.sha256) else {
+            return Ok(None);
+        };
+        image_ids.push(id.as_str());
+    }
     let token = credentials::token(secret)?;
     let now_ms = util::now()?;
     let os_family = headers::platform()?;
@@ -524,7 +420,13 @@ pub fn build_task_request(
     } else {
         format!("{}\n\n{note}", flat.prompt)
     };
-    let query = json!([{ "type": "text", "data": { "content": prompt } }]).to_string();
+    let mut query_items = vec![json!({ "type": "text", "data": { "content": prompt } })];
+    let mut input_messages = vec![json!({ "type": "text", "text_content": prompt })];
+    for id in &image_ids {
+        query_items.push(json!({ "type": "image", "image_id": id }));
+        input_messages.push(json!({ "type": "image", "image_id": id }));
+    }
+    let query = Value::Array(query_items).to_string();
     let variables = build_variables(secret, model, &prompt, &flat.system, now_ms, os_family);
     let raw_rules = if flat.system.is_empty() {
         json!([])
@@ -567,7 +469,7 @@ pub fn build_task_request(
             "user_input",
             json!({
                 "id": input_id,
-                "messages": [{ "type": "text", "text_content": prompt }],
+                "messages": input_messages,
                 "query": query,
             }),
         ),
@@ -646,9 +548,9 @@ mod tests {
             "0123456789abcdef",
             "req_uuid",
             "trae_uuid",
-            &sealed,
-            "1:1766724000:abcdef0123456789",
-            "mAbCdEf123456",
+            Some(&sealed),
+            Some("1:1766724000:abcdef0123456789"),
+            Some("mAbCdEf123456"),
         );
         assert_eq!(h["user-agent"], json!("TraeClient/TTNet"));
         assert_eq!(h["content-type"], json!("application/json"));
@@ -710,7 +612,7 @@ mod tests {
         .expect("prepared ok");
 
         assert!(!prepared.has_images());
-        let flat = flatten_messages(prepared.messages()).expect("flatten ok");
+        let flat = media::flatten_messages(prepared.messages(), true).expect("flatten ok");
         assert_eq!(flat.system, "Be concise.");
         assert!(flat.prompt.contains("User: Check file"));
         assert!(flat

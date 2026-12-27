@@ -379,6 +379,12 @@ fn is_selectable(entry: &Value) -> bool {
                 | "title_generation"
                 | "input_optimization"
                 | "laziness_detection"
+                | "glm-4.6-auto"
+                | "minimax-m2-auto"
+                | "minimax-m2.1-auto"
+                | "browser_use_subagent"
+                | "explore_sub_agent_v2"
+                | "sagitta"
         )
     {
         return false;

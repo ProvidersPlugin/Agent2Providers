@@ -834,19 +834,45 @@ pub fn parse_session_usage(document: &Value, expected_session_id: &str) -> Optio
     if expected_session_id.is_empty() {
         return None;
     }
-    let session = document.get("user_usage_group_by_session")?.as_object()?;
-    if session.get("session_id").and_then(Value::as_str) != Some(expected_session_id) {
-        return None;
+    let root = document
+        .get("data")
+        .filter(|v| v.is_object())
+        .unwrap_or(document);
+    let session = root
+        .get("user_usage_group_by_session")
+        .or_else(|| root.get("userUsageGroupBySession"))?
+        .as_object()?;
+    if let Some(actual_id) = session
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if actual_id != expected_session_id {
+            return None;
+        }
     }
-    let extra = session.get("extra_info")?.as_object()?;
-    let input_tokens = extra.get("input_token").and_then(util::integer).filter(|n| *n > 0)?;
-    let output_tokens = extra.get("output_token").and_then(util::integer).filter(|n| *n >= 0)?;
+    let extra = session
+        .get("extra_info")
+        .or_else(|| session.get("extraInfo"))?
+        .as_object()?;
+    let input_tokens = extra
+        .get("input_token")
+        .or_else(|| extra.get("inputToken"))
+        .and_then(util::integer)
+        .filter(|n| *n > 0)?;
+    let output_tokens = extra
+        .get("output_token")
+        .or_else(|| extra.get("outputToken"))
+        .and_then(util::integer)
+        .filter(|n| *n >= 0)?;
     let cache_read_tokens = extra
         .get("cache_read_token")
+        .or_else(|| extra.get("cacheReadToken"))
         .and_then(util::integer)
         .filter(|n| *n >= 0 && *n <= input_tokens)?;
     let cache_write_tokens = extra
         .get("cache_write_token")
+        .or_else(|| extra.get("cacheWriteToken"))
         .and_then(util::integer)
         .filter(|n| *n >= 0);
     Some(SessionCacheUsage {

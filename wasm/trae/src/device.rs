@@ -141,21 +141,33 @@ pub fn is_64_hex(value: &str) -> bool {
 pub fn is_old_shape(secret: &Value) -> bool {
     let device_id = util::text(secret, &["deviceId"]);
     let machine_id = util::text(secret, &["machineId"]);
-    !device_id.is_empty() && !is_15_digits(&device_id)
-        || (!machine_id.is_empty() && !is_64_hex(&machine_id))
+    !is_15_digits(&device_id) || !is_64_hex(&machine_id)
+}
+
+fn fallback_seed(secret: &Value) -> String {
+    let uid = util::text(secret, &["uid"]);
+    if !uid.is_empty() {
+        return uid;
+    }
+    let token = util::text(secret, &["accessToken", "refreshToken"]);
+    if token.is_empty() {
+        return String::new();
+    }
+    util::digest(format!("trae-cn-seed\0{token}").as_bytes())
 }
 
 /// 由账号原设备标识确定性派生 15 位数字 deviceId（首位非 0），与 Trae CN 官方客户端形态一致。
+/// 当手动仅贴入令牌导入且 deviceId/uid 均为空时，回退使用令牌本地哈希作为稳定种子。
 pub fn ug_device_id(secret: &Value) -> String {
     let id = util::text(secret, &["deviceId"]);
     if is_15_digits(&id) {
         return id;
     }
-    let uid = util::text(secret, &["uid"]);
-    if id.is_empty() && uid.is_empty() {
+    let seed = fallback_seed(secret);
+    if id.is_empty() && seed.is_empty() {
         return id;
     }
-    let hash = util::digest(format!("trae-cn-device\0{id}\0{uid}").as_bytes());
+    let hash = util::digest(format!("trae-cn-device\0{id}\0{seed}").as_bytes());
     let mut rem: u128 = 0;
     for byte in hash.as_bytes().iter().take(30) {
         let nibble = match *byte {
@@ -170,19 +182,21 @@ pub fn ug_device_id(secret: &Value) -> String {
 }
 
 /// 由账号原设备标识确定性派生聊天用 15 位 deviceId + 64 位十六进制 machineId。
-/// 不修改持久化凭据（刷新令牌仍绑定原设备），仅用于旧形态账号触发 4011 时的聊天请求头。
+/// 不修改持久化凭据（刷新令牌仍绑定原设备），用于旧形态或缺失设备字段的账号出站聊天请求头。
 pub fn chat_device_secret(secret: &Value) -> Option<Value> {
     let current_device = util::text(secret, &["deviceId"]);
     let current_machine = util::text(secret, &["machineId"]);
-    let uid = util::text(secret, &["uid"]);
+    let seed = fallback_seed(secret);
     let next_device = ug_device_id(secret);
     if !is_15_digits(&next_device) {
         return None;
     }
     let next_machine = if is_64_hex(&current_machine) {
         current_machine.clone()
+    } else if current_machine.is_empty() && seed.is_empty() {
+        return None;
     } else {
-        util::digest(format!("trae-cn-machine\0{current_machine}\0{uid}").as_bytes())
+        util::digest(format!("trae-cn-machine\0{current_machine}\0{seed}").as_bytes())
     };
     if next_device == current_device && next_machine == current_machine {
         return None;
@@ -244,5 +258,37 @@ mod tests {
         // 合法成对密钥：均放行
         assert!(validate_shape(&pub_a, &priv_a).is_ok());
         assert!(validate(&pub_a, &priv_a).is_ok());
+    }
+
+    #[test]
+    fn derives_stable_15_digit_and_64_hex_for_missing_or_old_shape_credentials() {
+        let bare_token = json!({ "accessToken": "eyJ.bare.token" });
+        assert!(is_old_shape(&bare_token));
+        let derived_bare = chat_device_secret(&bare_token).expect("bare token must derive device");
+        assert!(is_15_digits(derived_bare["deviceId"].as_str().unwrap()));
+        assert!(is_64_hex(derived_bare["machineId"].as_str().unwrap()));
+        assert_eq!(
+            chat_device_secret(&bare_token).unwrap()["deviceId"],
+            derived_bare["deviceId"]
+        );
+
+        let missing_machine = json!({
+            "uid": "12345",
+            "deviceId": "123456789012345",
+            "accessToken": "tok"
+        });
+        assert!(is_old_shape(&missing_machine));
+        let derived_mid = chat_device_secret(&missing_machine).expect("missing machineId must derive");
+        assert_eq!(derived_mid["deviceId"], json!("123456789012345"));
+        assert!(is_64_hex(derived_mid["machineId"].as_str().unwrap()));
+
+        let valid = json!({
+            "uid": "12345",
+            "deviceId": "123456789012345",
+            "machineId": "a".repeat(64),
+            "accessToken": "tok"
+        });
+        assert!(!is_old_shape(&valid));
+        assert!(chat_device_secret(&valid).is_none());
     }
 }

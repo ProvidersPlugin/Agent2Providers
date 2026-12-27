@@ -216,11 +216,21 @@ pub fn upstream(status: u16, body: &Value) -> Error {
             _ => "Trae 当前账号目录不支持本次请求所需的模型能力",
         };
         (400, "trae_route_capability", Cow::Borrowed(detail))
-    } else if status == 413 || marker == "trae_input_too_large" || input_too_large(&text) {
+    } else if status == 413
+        || matches!(c, Some(4026 | 4000104))
+        || marker == "trae_input_too_large"
+        || input_too_large(&text)
+    {
         (
             413,
             "trae_input_too_large",
             Cow::Borrowed("Trae 请求超出模型上下文或输入长度限制"),
+        )
+    } else if marker == "trae_v5_stall" {
+        (
+            400,
+            "trae_v5_stall",
+            Cow::Borrowed("Trae 新通道长时间未返回进展，当前模型可能暂不可用"),
         )
     } else if matches!(c, Some(20401 | 20405)) || marker == "trae_device_rejected" {
         (

@@ -2,6 +2,9 @@
 
 [English](README.md) · **简体中文** · [开发提供商插件](./docs/writing-provider-plugin.md)
 
+> [!NOTE]
+> 本仓库已关闭 Issues 且仅限协作者提交 PR。所有 Bug 反馈、插件异常与功能建议请统一前往主程序仓库提交：[aimod-cc/Agent2API Issues](https://github.com/aimod-cc/Agent2API/issues)。
+
 **提供商增强**是 [Agent2API](https://github.com/aimod-cc/Agent2API) 的官方提供商插件，扩展账号登录与导入、模型调用、
 凭证续期、模型目录、余额查询和签到等能力，具体功能以各提供商的支持情况为准。
 网关把插件作为独立进程加载，因此某个提供商出故障只会让那个进程挂掉，

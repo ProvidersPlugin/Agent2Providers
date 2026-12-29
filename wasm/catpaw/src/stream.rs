@@ -175,6 +175,17 @@ impl Stream {
         error
     }
 
+    pub(super) fn should_hold_output(&self) -> bool {
+        match &self.state.last {
+            None => true,
+            Some(last) => crate::balance_notice::should_hold(
+                &last.text,
+                &last.reasoning,
+                !last.calls.is_empty(),
+            ),
+        }
+    }
+
     fn available(&self) -> Result<()> {
         if let Some(error) = &self.failure {
             return Err(error.clone());

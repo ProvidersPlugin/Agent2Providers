@@ -5,6 +5,7 @@
 
 mod account;
 mod balance;
+mod balance_notice;
 mod blocks;
 mod catalog;
 mod conversation;
@@ -37,7 +38,7 @@ sdk::export_provider!(handle);
 fn metadata() -> Value {
     use sdk::error_rules::{
         attach, attach_semantics, class, semantic, SEMANTIC_NO_USAGE_RETRY,
-        SEMANTIC_RELOGIN_REQUIRED,
+        SEMANTIC_QUOTA_EXHAUSTED, SEMANTIC_RELOGIN_REQUIRED,
     };
     let meta = json!({ "id": endpoints::PROVIDER, "label": "CatPaw", "order": 25,
         "capabilities": {
@@ -61,6 +62,7 @@ fn metadata() -> Value {
     let meta = attach(
         meta,
         vec![
+            class("balance", &[402], &[errors::BALANCE]),
             class("auth", &[401], &["catpaw_auth"]),
             class("bad_request", &[400], &["catpaw_invalid_request"]),
         ],
@@ -73,6 +75,7 @@ fn metadata() -> Value {
                 SEMANTIC_RELOGIN_REQUIRED,
                 &["catpaw_auth", "catpaw_account_credentials"],
             ),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &[errors::BALANCE]),
             semantic(SEMANTIC_NO_USAGE_RETRY, &["catpaw_credentials_missing"]),
         ],
     )

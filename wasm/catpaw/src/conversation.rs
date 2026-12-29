@@ -5,8 +5,8 @@
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
 use crate::{
-    catalog, errors, gates, models,
-    stream::{ParsedTurn, Stream},
+    balance_notice, catalog, errors, gates, models,
+    stream::{Material, ParsedTurn, Stream},
     turn_host::{Cleanup, PreparedCall, Settlement},
     turn_output::Output,
     turn_request,
@@ -104,7 +104,9 @@ fn run(
         request.history_json,
         request.request_context_json,
     )?;
-    output.begin()?;
+    // 延迟到首段确认非 CatPaw 余额不足提示后再发送 HTTP 200 头，避免假成功文案流出或锁死换号。
+    let mut buffered: Vec<Material> = Vec::new();
+    let mut started = false;
     loop {
         let chunk = match call.read(&mut active) {
             Ok(chunk) => chunk,
@@ -114,7 +116,18 @@ fn run(
             }
         };
         for material in stream.push(&chunk.bytes)? {
-            output.material(material)?;
+            if started {
+                output.material(material)?;
+            } else {
+                buffered.push(material);
+            }
+        }
+        if !started && !stream.should_hold_output() {
+            output.begin()?;
+            started = true;
+            for material in buffered.drain(..) {
+                output.material(material)?;
+            }
         }
         // 完整 DONE 仍不能停止 read；宿主 eof 只能是真实正常HTTP EOF。
         if chunk.eof {
@@ -122,6 +135,15 @@ fn run(
         }
     }
     let parsed = stream.finish()?;
+    if balance_notice::is_notice_turn(&parsed) {
+        return Err(balance_notice::error());
+    }
+    if !started {
+        output.begin()?;
+        for material in buffered.drain(..) {
+            output.material(material)?;
+        }
+    }
     let settlement = call.settle(&mut active, &parsed)?;
     // settle 只报真实解析材料，不传 completed；宿主必须核 EOF、消息与工具才可提交状态。
     // close 由外层所有普通分支唯一消费，成功终帧也必须等关闭结果。

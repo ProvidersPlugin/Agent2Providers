@@ -43,11 +43,87 @@ pub struct AliyunCaptcha {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+pub struct Tcaptcha {
+    pub engine: String,
+    #[serde(rename = "appId")]
+    pub app_id: String,
+    #[serde(default, rename = "aidEncrypted", skip_serializing_if = "Option::is_none")]
+    pub aid_encrypted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Geetest4 {
+    pub engine: String,
+    #[serde(rename = "captchaId")]
+    pub captcha_id: String,
+    #[serde(default, rename = "riskType", skip_serializing_if = "Option::is_none")]
+    pub risk_type: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Yidun {
+    pub engine: String,
+    #[serde(rename = "captchaId")]
+    pub captcha_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Dingxiang {
+    pub engine: String,
+    #[serde(rename = "appId")]
+    pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Turnstile {
+    pub engine: String,
+    #[serde(rename = "siteKey")]
+    pub site_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, rename = "cData", skip_serializing_if = "Option::is_none")]
+    pub c_data: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Recaptcha {
+    pub engine: String,
+    #[serde(rename = "siteKey")]
+    pub site_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Hcaptcha {
+    pub engine: String,
+    #[serde(rename = "siteKey")]
+    pub site_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Captcha {
     Geetest(Geetest),
     Alicom4(Alicom4),
     Aliyun(AliyunCaptcha),
+    Tcaptcha(Tcaptcha),
+    Geetest4(Geetest4),
+    Yidun(Yidun),
+    Dingxiang(Dingxiang),
+    Turnstile(Turnstile),
+    Recaptcha(Recaptcha),
+    Hcaptcha(Hcaptcha),
 }
 
 impl Captcha {
@@ -66,6 +142,70 @@ impl Captcha {
             prefix: prefix.into(),
             scene_id: scene_id.into(),
             region: region.into(),
+        })
+    }
+    pub fn tcaptcha(
+        app_id: impl Into<String>,
+        aid_encrypted: Option<&str>,
+        region: Option<&str>,
+    ) -> Self {
+        Self::Tcaptcha(Tcaptcha {
+            engine: "tcaptcha".into(),
+            app_id: app_id.into(),
+            aid_encrypted: aid_encrypted.map(str::to_string),
+            region: region.map(str::to_string),
+        })
+    }
+    pub fn geetest4(captcha_id: impl Into<String>, risk_type: Option<&str>) -> Self {
+        Self::Geetest4(Geetest4 {
+            engine: "geetest4".into(),
+            captcha_id: captcha_id.into(),
+            risk_type: risk_type.map(str::to_string),
+        })
+    }
+    pub fn yidun(captcha_id: impl Into<String>, mode: Option<&str>) -> Self {
+        Self::Yidun(Yidun {
+            engine: "yidun".into(),
+            captcha_id: captcha_id.into(),
+            mode: mode.map(str::to_string),
+        })
+    }
+    pub fn dingxiang(app_id: impl Into<String>, style: Option<&str>) -> Self {
+        Self::Dingxiang(Dingxiang {
+            engine: "dingxiang".into(),
+            app_id: app_id.into(),
+            style: style.map(str::to_string),
+        })
+    }
+    pub fn turnstile(
+        site_key: impl Into<String>,
+        action: Option<&str>,
+        c_data: Option<&str>,
+    ) -> Self {
+        Self::Turnstile(Turnstile {
+            engine: "turnstile".into(),
+            site_key: site_key.into(),
+            action: action.map(str::to_string),
+            c_data: c_data.map(str::to_string),
+        })
+    }
+    pub fn recaptcha(
+        site_key: impl Into<String>,
+        mirror: Option<&str>,
+        size: Option<&str>,
+    ) -> Self {
+        Self::Recaptcha(Recaptcha {
+            engine: "recaptcha".into(),
+            site_key: site_key.into(),
+            mirror: mirror.map(str::to_string),
+            size: size.map(str::to_string),
+        })
+    }
+    pub fn hcaptcha(site_key: impl Into<String>, size: Option<&str>) -> Self {
+        Self::Hcaptcha(Hcaptcha {
+            engine: "hcaptcha".into(),
+            site_key: site_key.into(),
+            size: size.map(str::to_string),
         })
     }
 }

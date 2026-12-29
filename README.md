@@ -2,6 +2,9 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Writing a Provider Plugin](./docs/writing-provider-plugin.en.md)
 
+> [!NOTE]
+> Issues are disabled in this repository — please submit all bug reports, plugin issues, and feature discussions in the main repository: [aimod-cc/Agent2API Issues](https://github.com/aimod-cc/Agent2API/issues). Pull requests are welcome; before opening a PR, please read the [PR Guide](./.agents/skills/pr-guide/SKILL.md) (target `beta`).
+
 **Provider Enhancement** (提供商增强) is the official provider plugin for [Agent2API](https://github.com/aimod-cc/Agent2API).
 It supplies provider-specific sign-in and account import, model requests, credential
 renewal, model catalogs, balances and check-in. Available capabilities vary by provider.

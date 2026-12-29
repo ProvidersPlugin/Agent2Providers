@@ -25,8 +25,8 @@ description: Agent2Providers（ProvidersPlugin/Agent2Providers）官方提供商
 
 ## 2. 分支与版本号红线
 
-1. **目标分支（base）一律选 `beta`**：
-   - 所有 PR 必须基于最新 `beta` 切出并将 base 指向 **`beta`**，禁止向 `main` 提交 PR。
+1. **目标分支（base）一律选 `main`**：
+   - 本仓库采用单主干模式（`beta` 分支已停用），所有 PR 必须基于最新 `main` 切出并将 base 指向 **`main`**。
 2. **禁止擅自修改版本号与签名发版文件**：
    - PR 中不得修改 `wasm/<id>/pack.json`、`wasm/<id>/Cargo.toml`、根目录 `pack.json` 或 `wasm/Cargo.toml` 的版本号，不得修改 `.github/workflows/` 发布流程或引入签名私钥/未验证二进制包。
 
@@ -72,7 +72,7 @@ description: Agent2Providers（ProvidersPlugin/Agent2Providers）官方提供商
 
 ## 6. 提交前最终核对清单
 
-- [ ] PR 目标分支（base）为 `beta`（非 `main`）
+- [ ] PR 目标分支（base）为 `main`
 - [ ] 新插件 / 共享 SDK 改动已提前在主程序 Issues 讨论确认
 - [ ] 只修改了目标插件，未顺手改动无关插件，且未擅自改版本号
 - [ ] 未放宽不必要的 `origins` / `requires` 权限，未泄露凭据信息

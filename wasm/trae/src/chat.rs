@@ -1,6 +1,7 @@
 //! Trae CN 对话转发主入口与三级通道编排：
 //! 1. 首选官方加密 Agent v5 通道（支持本轮内联图片上传与工具桥接）；
-//! 2. 首帧前不可用时按需平滑回退至加密 Agent v3 与旧通道 `llm_utils_chat`；
+//! 2. 仅当请求无法由 v5 承载（如外链图片）或上游返回 v5 端点不存在（HTTP 404）时才回退旧通道；
+//!    其余 v5 首帧前失败直接返回真实报错，避免误撞已封严老通道/v3 掩盖根因；
 //! 3. 首帧发出后绝不重放；旧形态或缺失设备标识的账号自动在出站请求头派生稳定 15 位 + 64 位设备形态。
 
 use std::collections::HashMap;
@@ -12,8 +13,8 @@ use super::{
     account,
     chat_channels::{
         clear_v3_preferred, fetch_session_usage_on, is_v3_preferred, load_shape_mode,
-        prepare_uploaded_images, save_shape_mode, try_agent_v3, try_agent_v5, ChannelAttempt,
-        DeviceShapeMode,
+        prepare_uploaded_images, resolve_v5_attempt, save_shape_mode, try_agent_v3, try_agent_v5,
+        ChannelAttempt, DeviceShapeMode, V5Next,
     },
     client, credentials, device, endpoints, errors,
     events::Decoder,
@@ -176,10 +177,11 @@ pub fn forward(mut params: Value) -> Result<()> {
     let uploaded_images =
         prepare_uploaded_images(&prepared, &mut record, &mut renewed, &mut image_upload_cache)?;
 
-    // 1. 首选官方加密 v5 通道（支持纯文本、工具调用与已上传内联图片）。
+    // 1. 首选官方加密 v5 通道（支持纯文本、工具调用与已上传内联图片）；
+    //    仅在请求无法承载（如外链图片）或上游明确返回端点不存在（HTTP 404）时才回退旧通道。
     let mut v5_pre_error: Option<(Error, bool)> = None;
     if let Some(ref img_map) = uploaded_images {
-        match try_agent_v5(
+        let attempt = try_agent_v5(
             &mut record,
             &mut renewed,
             &model,
@@ -187,22 +189,11 @@ pub fn forward(mut params: Value) -> Result<()> {
             &routes,
             &prepared,
             img_map,
-        )? {
-            ChannelAttempt::Handled(result) => return result,
-            ChannelAttempt::Skipped => {}
-            ChannelAttempt::PreStreamError {
-                error,
-                request_level,
-            } => {
-                if request_level
-                    || matches!(
-                        error.code.as_deref(),
-                        Some("aborted" | "trae_session_expired" | "trae_plan_limit")
-                    )
-                {
-                    return Err(error);
-                }
-                v5_pre_error = Some((error, request_level));
+        )?;
+        match resolve_v5_attempt(attempt) {
+            V5Next::Return(result) => return result,
+            V5Next::Fallback(err) => {
+                v5_pre_error = err.map(|error| (error, false));
             }
         }
     }
@@ -228,6 +219,12 @@ pub fn forward(mut params: Value) -> Result<()> {
             )? {
                 ChannelAttempt::Handled(result) => return result,
                 ChannelAttempt::Skipped => {}
+                ChannelAttempt::EndpointNotFound(error) => {
+                    if let Ok(latest) = credentials::parse(&record["secret"]) {
+                        clear_v3_preferred(&latest);
+                    }
+                    v3_pre_error = Some((error, false));
+                }
                 ChannelAttempt::PreStreamError {
                     error,
                     request_level,
@@ -381,7 +378,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 true,
             )? {
                 ChannelAttempt::Handled(result) => return result,
-                ChannelAttempt::Skipped => {}
+                ChannelAttempt::Skipped | ChannelAttempt::EndpointNotFound(_) => {}
                 ChannelAttempt::PreStreamError {
                     error,
                     request_level,

@@ -1,16 +1,19 @@
 //! 官方图片分三档JSON请求；编辑图片为data URL数组，不是multipart。
 //! 编辑正文分片写调用资源，避免二次base64信封；标准入站14MiB限制不变。
+pub mod miora;
+mod miora_protocol;
+pub mod miora_spec;
 mod request_body;
 
 use super::{catalog, errors, headers, image_models, network, session};
 use agent2api_wasm_sdk::{self as sdk, images::Resource, json, Error, Result, Value};
 use base64::Engine;
 
-fn uncertain() -> Error {
+pub(super) fn uncertain() -> Error {
     Error::http(502, "WorkBuddy图片结果未确认，未自动重新提交以免重复扣费")
         .with_code("image_output_uncertain")
 }
-fn download_failed(error: Error) -> Error {
+pub(super) fn download_failed(error: Error) -> Error {
     let status = match error.code.as_deref() {
         Some("timeout") => 504,
         _ => error
@@ -51,15 +54,24 @@ pub fn generate(params: &Value, editing: bool) -> Result<Value> {
             "该WorkBuddy模型属于对话通道，请选择已声明的图片模型",
         ));
     }
+    let is_miora = declared.as_ref().is_some_and(image_models::is_miora)
+        || (declared.is_none() && miora_spec::is_known_miora_model(model));
     let (generation, editable) = declared
         .as_ref()
         .and_then(image_models::capabilities)
         .unwrap_or_else(|| {
-            let editing = model.to_ascii_lowercase().contains("edit");
-            (!editing, editing)
+            if is_miora {
+                (true, true)
+            } else {
+                let editing = model.to_ascii_lowercase().contains("edit");
+                (!editing, editing)
+            }
         });
     if editing && !editable || !editing && !generation {
         return Err(Error::http(400, "该WorkBuddy图片模型不支持所选操作"));
+    }
+    if is_miora {
+        return miora::generate(&current, original, model, declared.as_ref(), editing);
     }
     let prompt = original["prompt"]
         .as_str()

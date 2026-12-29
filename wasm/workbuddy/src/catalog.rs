@@ -159,6 +159,7 @@ pub fn refresh_for(current: &Session) -> Result<Value> {
     if !snapshot.compatible {
         return Err(Error::http(409, "WorkBuddy目录状态格式已变化"));
     }
+    let miora = crate::images::miora::fetch_capabilities(current);
     let primary = fetch(current, "/v3/config", false);
     let enterprise = !account::personal(&current.secret);
     let secondary = if enterprise {
@@ -177,6 +178,17 @@ pub fn refresh_for(current: &Session) -> Result<Value> {
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut failures = Vec::new();
+    match miora {
+        Ok(rows) => {
+            for mut row in rows {
+                if seen.insert(util::text(&row, &["id"]).to_ascii_lowercase()) {
+                    row["workbuddyAccountScoped"] = json!(false);
+                    models.push(row);
+                }
+            }
+        }
+        Err(e) => failures.push(format!("新版生图目录暂不可用：{}", e.message)),
+    }
     for result in std::iter::once(primary).chain(secondary) {
         match result {
             Ok(rows) => {
@@ -224,7 +236,9 @@ pub fn refresh_for(current: &Session) -> Result<Value> {
                 .any(|row| util::text(row, &["id"]).eq_ignore_ascii_case(&id))
             {
                 let mut model = model.clone();
-                model["workbuddyAccountScoped"] = json!(true);
+                if model.get("workbuddyAccountScoped").and_then(Value::as_bool).is_none() {
+                    model["workbuddyAccountScoped"] = json!(true);
+                }
                 display.push(model);
             }
         }

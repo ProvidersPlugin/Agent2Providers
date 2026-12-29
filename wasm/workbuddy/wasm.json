@@ -6,7 +6,8 @@
     "locks.v1", "state.v1", "catalog.v1",
     "chat.stream.v1", "protocol.convert.v1", "errors.v1", "tasks.v1",
     "login.forms.v1", "login.interaction.v1", "desktop.credentials.declarative.v1",
-    "images.v1", "resources.v1", "resources.fetch-public.v1"
+    "images.v1", "resources.v1", "resources.fetch-public.v1",
+    "settings.v1", "settings.schema.v1"
   ],
   "desktop_credentials": {
     "version": 1,
@@ -44,7 +45,8 @@
   "origins": [
     "https://www.workbuddy.cn", "https://copilot.tencent.com", "https://www.codebuddy.cn",
     "https://wb.tencentbuddy.com", "https://static.workbuddy.cn",
-    "https://acc-1258344699.cos.accelerate.myqcloud.com"
+    "https://acc-1258344699.cos.accelerate.myqcloud.com",
+    "https://ai-corpus-backup-1258344699.cos.ap-beijing.myqcloud.com"
   ],
   "memory_mib": 128,
   "concurrency": 8

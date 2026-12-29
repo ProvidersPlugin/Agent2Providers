@@ -44,6 +44,8 @@ fn metadata() -> Value {
             { "kind": "token", "label": "登录态JSON", "placeholder": "粘贴官方.info文件的JSON内容", "extra_fields": [] },
             { "kind": "desktop", "button": "导入本机登录快照", "hint": "只读本家固定登录文件，不需额外授权；加密文件请改用网页登录，导入后不依赖客户端文件" }],
         "admin_panels": ["growth_tasks"], "default_models": catalog::fallback()["models"],
+        "settings_schema": images::miora_spec::settings_schema(),
+        "settings_group": images::miora_spec::settings_group(),
         "account_features": { "usage": true, "credit_detail": true, "credit_expiry": true, "edition": true, "identifier": ["uid"], "expiry": ["expiresAt"] },
         "checkin": { "description": "国内个人账号每日签到；成长活跃和连登奖励独立核对", "daily": true, "modes": ["checkin"], "growth": true } });
     let meta = attach(

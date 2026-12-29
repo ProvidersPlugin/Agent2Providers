@@ -241,6 +241,12 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
+### 2026-12（3.7.8 之后）：`verification.claim.v1` 签到/领取人机验证扩展至全部 10 款跨端内置引擎
+
+- **变更内容**：主程序将 `verification.claim.v1`（宿主租约校验、桌面端/网页端与移动端交互弹窗）从仅支持阿里云 V2/V3 扩展至全部 **10 款跨端内置人机验证引擎**：`aliyun`、`tcaptcha`、`geetest4`、`alicom4`、`geetest`、`yidun`、`dingxiang`、`turnstile`、`recaptcha`、`hcaptcha`（无需新增 `requires`）。`request.config` 的 `skipModelRequest` 放宽为可选布尔值，各引擎专属字段严格对齐 `login.captcha.*.v1` / `sms::Challenge`；`claim.verification.complete` 回传的 `param` 在阿里云保持原字符串，其余 9 款引擎为紧凑 JSON 字符串（如 `tcaptcha`：`{"ticket":"...","randstr":"..."}`、`geetest4`/`alicom4`：`{"lot_number":"...","captcha_output":"...","pass_token":"...","gen_time":"..."}`）；三端界面复用 `/api/plugin-captcha/frame/{engine}` 独立承载页与沙箱弹窗（与定时任务验证共享互斥锁），并在非阿里云回执被接收后自动延展短唤醒窗口以支持动态重发挑战。
+- **生效版本**：主程序 `3.7.8` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.17`）。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（阿里云 V2/V3 流程不变）；在 `verification.claim.v1` 中使用非阿里云引擎的新插件在 `<= 3.7.8` 旧主程序上会被拒收，请在 `pack.json` 中标注 `min_app_version` 并先升级主程序。
+
 ### 2026-12（3.7.7 之后）：新增 7 款高频跨端人机验证引擎与受控宿主承载页
 
 - **变更内容**：主程序在原有阿里云（V2/V3）、极验三代与阿里号码认证基础上，新增 7 项登录/短信人机验证能力：`login.captcha.tcaptcha.v1`（腾讯验证码 2.0 国内/国际版，支持可选 `aidEncrypted` → `{ ticket, randstr }`）、`login.captcha.geetest4.v1`（极验四代 `gt4.js` → `{ lot_number, captcha_output, pass_token, gen_time }`）、`login.captcha.yidun.v1`（网易易盾 NECaptcha → `{ validate, token? }`）、`login.captcha.dingxiang.v1`（顶象 → `{ token }`）、`login.captcha.turnstile.v1`（Cloudflare Turnstile → `{ token }`）、`login.captcha.recaptcha.v1`（Google reCAPTCHA v2，默认支持 `recaptcha.net` 镜像与 `google` 切换 → `{ token }`）与 `login.captcha.hcaptcha.v1`（hCaptcha → `{ token }`）。同时放宽全部非阿里云 `login.captcha.*.v1` 的前置依赖为 `login.interaction.v1` 或 `login.sms.v1` 任一，且除极验三代外均支持作为短信初始验证（`sms.challenge`）与动态挑战；对校验来源域名的 6 款引擎改由主程序专用静态端点 `/api/plugin-captcha/frame/{engine}` 承载（按引擎严格 CSP、禁止 `connect-src 'self'`、`MessageChannel` 独占握手），强绑官网域名的站点可继续以桌面端 `login.webview-capture.v1` 兜底。`agent2api-wasm-sdk` 同步补齐 7 款引擎的 `login::*` 结构体、`Captcha::*` 构造器与 `sms::Challenge::*` 变体。

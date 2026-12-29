@@ -108,6 +108,36 @@ fn image_url(image: &Value) -> Result<&str> {
     image["image_url"].as_str().ok_or_else(|| Error::http(400, "参考图缺少内联地址"))
 }
 
+pub(super) fn decode_image(url: &str) -> Result<(&'static str, Vec<u8>)> {
+    let (declared, encoded) = url.strip_prefix("data:").and_then(|text| text.split_once(";base64,"))
+        .ok_or_else(|| Error::http(400, "参考图必须是内联data URL"))?;
+    if encoded.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        return Err(Error::http(413, "单张参考图不得超过10MiB"));
+    }
+    let mut buffer = [0u8; DECODE_CHUNK];
+    let mut decoded = Vec::new();
+    let mut chunks = encoded.as_bytes().chunks(CHUNK).peekable();
+    while let Some(chunk) = chunks.next() {
+        if chunks.peek().is_some() && chunk.contains(&b'=') {
+            return Err(Error::http(400, "参考图编码无效"));
+        }
+        let length = base64::engine::general_purpose::STANDARD.decode_slice(chunk, &mut buffer)
+            .map_err(|_| Error::http(400, "参考图编码无效"))?;
+        let next_len = decoded.len().checked_add(length).filter(|total| *total <= MAX_IMAGE_BYTES)
+            .ok_or_else(|| Error::http(413, "单张参考图不得超过10MiB"))?;
+        decoded.try_reserve(length)
+            .map_err(|_| Error::http(503, "WorkBuddy图片内存不足，未提交请求"))?;
+        decoded.extend_from_slice(&buffer[..length]);
+        let _ = next_len;
+    }
+    let actual = mime(&decoded)
+        .ok_or_else(|| Error::http(400, "参考图必须是PNG、JPEG或WebP"))?;
+    if actual != declared && !(actual == "image/jpeg" && declared == "image/jpg") {
+        return Err(Error::http(400, "参考图声明格式与实际内容不符"));
+    }
+    Ok((actual, decoded))
+}
+
 fn validate(url: &str) -> Result<()> {
     let (declared, encoded) = url.strip_prefix("data:").and_then(|text| text.split_once(";base64,"))
         .ok_or_else(|| Error::http(400, "参考图必须是内联data URL"))?;

@@ -8,6 +8,7 @@ pub const CHAT: &str = "https://copilot.tencent.com";
 pub const BILL: &str = "https://www.codebuddy.cn";
 pub const BACKUP: &str = "https://wb.tencentbuddy.com";
 pub const COS: &str = "https://acc-1258344699.cos.accelerate.myqcloud.com";
+pub const COS_AIGC: &str = "https://ai-corpus-backup-1258344699.cos.ap-beijing.myqcloud.com";
 pub const STATIC: &str = "https://static.workbuddy.cn";
 pub const HELPER: &str = "desktop.credentials.workbuddy.v1";
 pub const AUTH: &str = "/v2/plugin";
@@ -65,6 +66,9 @@ pub fn billing_origin(secret: &Value) -> Result<String> {
     } else {
         Ok(origin)
     }
+}
+pub fn miora_fallback_origin(origin: &str) -> Option<&'static str> {
+    (origin != CHAT).then_some(CHAT)
 }
 pub fn url(origin: &str, path: &str) -> Result<String> {
     if ![ORIGIN, CHAT, BILL, BACKUP, COS, STATIC].contains(&origin)

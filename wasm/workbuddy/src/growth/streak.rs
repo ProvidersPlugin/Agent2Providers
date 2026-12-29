@@ -60,6 +60,9 @@ fn idempotent(
     }
     Ok(result)
 }
+fn tier_redeemable(status: Option<&str>) -> bool {
+    matches!(status, Some("unlocked" | "available"))
+}
 pub fn run(account: &GrowthAccount) -> Result<Value, String> {
     let mut steps = Vec::new();
     let yesterday = util::day(sdk::now().saturating_sub(86_400_000));
@@ -86,7 +89,9 @@ pub fn run(account: &GrowthAccount) -> Result<Value, String> {
     match get(account, "/activity/growth/streak") {
         Ok(full) => {
             for tier in ["7d", "14d", "28d"] {
-                if full["redemption_status"][format!("tier_{tier}_status")] != "unlocked" {
+                if !tier_redeemable(
+                    full["redemption_status"][format!("tier_{tier}_status")].as_str(),
+                ) {
                     continue;
                 }
                 let result = idempotent(
@@ -152,4 +157,20 @@ fn summary(account: &GrowthAccount, steps: Vec<Value>) -> Value {
     let messages: Vec<_> = steps.iter().filter_map(|v| v["message"].as_str()).collect();
     json!({ "results": [{ "accountId": account.session.record["id"], "name": account.nick, "done": done, "failed": failed, "messages": messages }],
         "steps": steps, "done": done, "failed": failed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tier_redeemable;
+
+    #[test]
+    fn tier_redeemable_accepts_unlocked_and_available_only() {
+        assert!(tier_redeemable(Some("unlocked")));
+        assert!(tier_redeemable(Some("available")));
+        assert!(!tier_redeemable(Some("locked")));
+        assert!(!tier_redeemable(Some("claimed")));
+        assert!(!tier_redeemable(Some("expired")));
+        assert!(!tier_redeemable(Some("")));
+        assert!(!tier_redeemable(None));
+    }
 }

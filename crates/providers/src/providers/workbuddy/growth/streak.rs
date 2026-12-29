@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! ① 昨日漏签 + 有补签卡 → 补签
-//! ② 拉连登完整状态 → 对每个 unlocked 档位兑换
+//! ② 拉连登完整状态 → 对每个 unlocked / available 档位兑换
 //! ③ 拉抽奖余额 → 抽完
 //! ```
 //!
@@ -66,7 +66,7 @@ pub const MAX_DRAWS: usize = 20;
 #[derive(Clone, Debug, Default)]
 pub struct Tier {
     pub tier: String,
-    /// `locked` / `unlocked` / `claimed`（上游原文，未识别的值原样保留）
+    /// `locked` / `unlocked` / `available` / `claimed`（上游原文，未识别的值原样保留）
     pub status: String,
     pub credit: i64,
     pub energy: i64,
@@ -77,11 +77,11 @@ pub struct Tier {
 impl Tier {
     /// 可兑换：已解锁且未领取。
     ///
-    /// 只认 `unlocked` 而不是「非 locked 且非 claimed」：上游以后若加出
+    /// 只认 `unlocked` / `available` 而不是「非 locked 且非 claimed」：上游以后若加出
     /// `expired` 之类的新状态，按「可兑换」去试会稳定报错；只认已知的可兑换
     /// 态，遇到没见过的值就跳过并如实记进报告。
     fn redeemable(&self) -> bool {
-        self.status == "unlocked"
+        matches!(self.status.as_str(), "unlocked" | "available")
     }
 }
 
@@ -561,6 +561,8 @@ mod tests {
     #[test]
     fn tier_redeemable_only_for_unlocked() {
         let mut tier = Tier { tier: "7d".into(), status: "unlocked".into(), ..Default::default() };
+        assert!(tier.redeemable());
+        tier.status = "available".into();
         assert!(tier.redeemable());
         tier.status = "locked".into();
         assert!(!tier.redeemable());

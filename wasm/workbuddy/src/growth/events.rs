@@ -47,9 +47,34 @@ fn now_ms() -> i64 {
 
 // ─── 桌面指纹（fork desktopFingerprint 同款公共字段）──────────
 
+fn desktop_hardware_profile(machine_id: &str) -> (&'static str, u32, u32) {
+    const PROFILES: [(&str, u32, u32); 6] = [
+        ("10.0.19045", 8, 16),
+        ("10.0.22631", 12, 16),
+        ("10.0.22631", 16, 32),
+        ("10.0.26100", 16, 32),
+        ("10.0.26200", 20, 24),
+        ("10.0.26100", 24, 64),
+    ];
+    let byte = machine_id
+        .as_bytes()
+        .first()
+        .copied()
+        .map(|b| match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => b as usize,
+        })
+        .unwrap_or(0);
+    PROFILES[byte % PROFILES.len()]
+}
+
 /// 桌面指纹：注入每个桌面事件，覆盖同名业务键。
 fn desktop_fingerprint(account: &GrowthAccount) -> Value {
     let now = now_ms();
+    let mid = account.machine_id();
+    let (os_version, cpu_cores, memory_size) = desktop_hardware_profile(&mid);
     json!({
         "timezone": "Asia/Shanghai", "reportDelay": 2000,
         "userId": account.uid,
@@ -57,10 +82,10 @@ fn desktop_fingerprint(account: &GrowthAccount) -> Value {
         "product": "SaaS", "releaseDate": 1789036585355i64,
         "commit": "5f9692923c93033111c51ad7b003eb80204a9b75",
         "ideName": "WorkBuddy", "ideType": "WorkBuddy", "ideVersion": "5.5.6",
-        "machineId": account.derive_id("machine"), "sessionId": account.derive_id("session"),
+        "machineId": mid, "sessionId": account.derive_id("session"),
         "extName": "workbuddy-desktop", "extVersion": "5.5.6",
-        "os": "win32", "arch": "x64", "osVersion": "10.0.26220",
-        "cpuCores": 20, "memorySize": 24,
+        "os": "win32", "arch": "x64", "osVersion": os_version,
+        "cpuCores": cpu_cores, "memorySize": memory_size,
         "timestamp": now, "presentAt": now,
     })
 }
@@ -76,7 +101,7 @@ fn mp_device_fingerprint(account: &GrowthAccount) -> Value {
         "extName": "workbuddy-mp", "extVersion": "2.2.8", "product": "SaaS",
         "os": "android", "osVersion": "14", "arch": "arm64",
         "timezone": "Asia/Shanghai",
-        "machineId": account.derive_id("machine"),
+        "machineId": account.machine_id(),
     })
 }
 
@@ -292,7 +317,7 @@ pub fn build_event(account: &GrowthAccount, kind: &str, object: &ObjectId, index
             "extName": "workbuddy-mp", "extVersion": "2.2.8", "product": "SaaS",
             "source": "mini_program", "os": "android", "osVersion": "14",
             "arch": "arm64", "timezone": "Asia/Shanghai",
-            "machineId": account.derive_id("machine"),
+            "machineId": account.machine_id(),
             "userId": uid, "id": object_id, "name": object_id,
             "expertTitle": if name.is_empty() { object_id } else { &name },
             "type": "send_message", "characterCount": 12,
@@ -308,7 +333,7 @@ pub fn build_event(account: &GrowthAccount, kind: &str, object: &ObjectId, index
             "source": "mini_program", "mode": "CLOUD",
             "os": "android", "osVersion": "14", "arch": "arm64",
             "timezone": "Asia/Shanghai",
-            "machineId": account.derive_id("machine"),
+            "machineId": account.machine_id(),
             "userId": uid, "userNickname": account.nick,
             "name": "每日读书提醒", "skills": "", "skillCount": 0,
             "scheduleType": "daily",
@@ -671,7 +696,7 @@ fn report_web_library(account: &GrowthAccount) -> Result<(), String> {
         "pageURL": LIBRARY_DOC_URL, "elementId": "library_doc_intro_click",
         "elementName": "WorkBuddy资料库介绍",
         "os": "Win32", "arch": "", "osVersion": "10.0", "userAgent": WEB_UA,
-        "machineId": account.derive_id("webmachine"), "userId": account.uid,
+        "machineId": account.web_machine_id(), "userId": account.uid,
         "userNickname": account.nick,
     });
     let headers = web_event_headers(account, LIBRARY_DOC_URL);

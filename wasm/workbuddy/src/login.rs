@@ -174,18 +174,19 @@ pub fn start(params: &Value) -> Result<Value> {
     if reserved.value["phase"] != "starting" || reserved.value["until"] != until {
         return Err(Error::http(409, "WorkBuddy登录已取消或更新"));
     }
+    let device_id = util::uuid()?;
+    let machine_id = util::random_hex(32)?;
     let (origin, state_path, state_headers) = if is_cli {
-        let device_id = util::uuid()?;
         (
             endpoints::CLI_ORIGIN,
             "/v2/plugin/auth/state?platform=CLI",
-            headers::login_cli(true, Some(&device_id))?,
+            headers::login_cli(true, Some(&device_id), Some(&machine_id))?,
         )
     } else {
         (
             endpoints::ORIGIN,
             "/v2/plugin/auth/state?platform=workbuddy",
-            headers::login(true)?,
+            headers::login(true, Some(&device_id), Some(&machine_id))?,
         )
     };
     let data = network::request(
@@ -217,7 +218,7 @@ pub fn start(params: &Value) -> Result<Value> {
     };
     if !save(
         &reserved,
-        json!({ "phase": "waiting", "channel": channel, "state": state, "until": until, "nextPoll": sdk::now() }),
+        json!({ "phase": "waiting", "channel": channel, "state": state, "deviceId": device_id, "machineId": machine_id, "until": until, "nextPoll": sdk::now() }),
     )? {
         return Err(Error::http(409, "登录已取消或更新"));
     }
@@ -283,9 +284,9 @@ pub fn poll(params: &Value) -> Result<Value> {
     if !next["auth"].is_object() {
         let state = util::text(&next, &["state"]);
         let poll_headers = if is_cli {
-            headers::login_cli(false, None)?
+            headers::login_cli(false, None, None)?
         } else {
-            headers::login(false)?
+            headers::login(false, None, None)?
         };
         let reply = match network::raw(
             "GET",
@@ -346,10 +347,18 @@ pub fn poll(params: &Value) -> Result<Value> {
         endpoints::ORIGIN
     };
     let auth = &previous.value["auth"];
+    let saved_device_id = util::text(&previous.value, &["deviceId"]);
+    let saved_machine_id = util::text(&previous.value, &["machineId"]);
     let mut profile_auth = auth.clone();
     if is_cli {
         profile_auth["channel"] = json!(account::CHANNEL_CLI);
         profile_auth["platform"] = json!("CLI");
+    }
+    if !saved_device_id.is_empty() {
+        profile_auth["deviceId"] = json!(saved_device_id);
+    }
+    if !saved_machine_id.is_empty() {
+        profile_auth["machineId"] = json!(saved_machine_id);
     }
     let token = util::text(auth, &["accessToken"]);
     let expected = util::claims(&token)
@@ -509,6 +518,12 @@ pub fn poll(params: &Value) -> Result<Value> {
             parse_payload["channel"] = json!(account::CHANNEL_CLI);
             parse_payload["platform"] = json!("CLI");
             parse_payload["endpoint"] = json!(endpoints::CLI_ORIGIN);
+        }
+        if !saved_device_id.is_empty() {
+            parse_payload["deviceId"] = json!(saved_device_id);
+        }
+        if !saved_machine_id.is_empty() {
+            parse_payload["machineId"] = json!(saved_machine_id);
         }
         match account::parse(&parse_payload, None).and_then(account::bundle) {
             Ok(account) => {

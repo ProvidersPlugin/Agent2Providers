@@ -1,6 +1,6 @@
 //! 国际账号保持user-<uid>身份；官方.info嵌套/扁平JSON均可，桌面导入后是独立快照。
 use crate::{desktop, endpoints, util};
-use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, json, AccountLock, Error, Result, Value};
 
 pub fn identity(secret: &Value) -> String {
     let uid = util::text(secret, &["uid"]);
@@ -18,6 +18,102 @@ fn nested(payload: &Value, group: &str, keys: &[&str]) -> String {
         inside
     }
 }
+fn valid_device_field(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub fn device_id(secret: &Value) -> String {
+    let raw = util::text(secret, &["deviceId", "device_id"]);
+    if valid_device_field(&raw) { raw } else { String::new() }
+}
+
+pub fn machine_id(secret: &Value) -> String {
+    let raw = util::text(secret, &["machineId", "machine_id"]);
+    if valid_device_field(&raw) { raw } else { String::new() }
+}
+
+#[cfg(test)]
+pub fn device_name(secret: &Value) -> String {
+    let id = device_id(secret);
+    if id.is_empty() {
+        return String::new();
+    }
+    let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    if short.is_empty() {
+        "workbuddy-desktop".into()
+    } else {
+        format!("win-{short}")
+    }
+}
+
+fn fill_device_fields(secret: &mut Value) -> Result<bool> {
+    let mut changed = false;
+    if device_id(secret).is_empty() {
+        secret["deviceId"] = json!(util::uuid()?);
+        changed = true;
+    }
+    if machine_id(secret).is_empty() {
+        secret["machineId"] = json!(util::random_hex(32)?);
+        changed = true;
+    }
+    Ok(changed)
+}
+
+pub fn ensure_device(record: &Value, mut secret: Value, already_locked: bool) -> Result<(Value, Value)> {
+    if !device_id(&secret).is_empty() && !machine_id(&secret).is_empty() {
+        return Ok((record.clone(), secret));
+    }
+    let _guard = if already_locked {
+        None
+    } else {
+        AccountLock::acquire().ok()
+    };
+    let latest_record = sdk::account().unwrap_or_else(|_| record.clone());
+    let mut candidate = if latest_record["secret"].is_object() {
+        latest_record["secret"].clone()
+    } else {
+        secret.clone()
+    };
+    let existing_dev = device_id(&candidate);
+    let existing_mid = machine_id(&candidate);
+    if !existing_dev.is_empty() && !existing_mid.is_empty() {
+        secret["deviceId"] = json!(existing_dev);
+        secret["machineId"] = json!(existing_mid);
+        return Ok((latest_record, secret));
+    }
+    let changed = fill_device_fields(&mut candidate)?;
+    let new_dev = device_id(&candidate);
+    let new_mid = machine_id(&candidate);
+    if changed && latest_record["secret"].is_object() {
+        match save(&latest_record, &candidate) {
+            Ok(true) => {
+                let mut refreshed = latest_record;
+                refreshed["secret"] = candidate.clone();
+                secret["deviceId"] = json!(new_dev);
+                secret["machineId"] = json!(new_mid);
+                return Ok((refreshed, secret));
+            }
+            Ok(false) => {
+                if let Ok(reloaded) = sdk::account() {
+                    let dev = device_id(&reloaded["secret"]);
+                    let mid = machine_id(&reloaded["secret"]);
+                    if !dev.is_empty() && !mid.is_empty() {
+                        secret["deviceId"] = json!(dev);
+                        secret["machineId"] = json!(mid);
+                        return Ok((reloaded, secret));
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    secret["deviceId"] = json!(new_dev);
+    secret["machineId"] = json!(new_mid);
+    Ok((latest_record, secret))
+}
+
 fn field(text: &str, limit: usize) -> Result<()> {
     if text.len() > limit || text.chars().any(char::is_control) {
         return Err(Error::http(400, "WorkBuddy国际版凭据字段无效或过长"));
@@ -190,6 +286,22 @@ pub fn parse(payload: &Value, name: Option<&str>) -> Result<Value> {
             secret[key] = json!(at);
         }
     }
+    for (key, alias) in [
+        ("deviceId", "device_id"),
+        ("machineId", "machine_id"),
+    ] {
+        let candidates = [
+            util::text(payload, &[key, alias]),
+            nested(payload, "auth", &[key, alias]),
+            nested(payload, "account", &[key, alias]),
+        ];
+        if let Some(value) = candidates.into_iter().find(|v| !v.is_empty()) {
+            field(&value, 128)?;
+            if !value.chars().any(char::is_whitespace) {
+                secret[key] = json!(value);
+            }
+        }
+    }
     let nickname = util::text(&secret, &["nickname"]);
     let name = name
         .map(str::trim)
@@ -254,10 +366,12 @@ pub fn normalize(params: &Value) -> Result<Value> {
             .map_err(|_| Error::http(400, "请选择国际客户端的文本.info文件"))?,
         _ => return Err(Error::http(400, "国际版不支持该凭据来源")),
     };
-    bundle(parse(
+    let mut secret = parse(
         &payload,
         params["name"].as_str().or_else(|| payload["name"].as_str()),
-    )?)
+    )?;
+    let _ = fill_device_fields(&mut secret)?;
+    bundle(secret)
 }
 pub fn record() -> Result<Value> {
     sdk::account()
@@ -314,4 +428,39 @@ pub fn same_auth(a: &Value, b: &Value) -> bool {
 }
 pub fn personal(secret: &Value) -> bool {
     util::text(secret, &["enterpriseId"]).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_preserves_device_and_machine_ids_outside_authority() {
+        let secret = parse(
+            &json!({
+                "uid": "u-intl-1",
+                "accessToken": "tok-intl-12345678",
+                "device_id": "12345678-1234-4123-8123-1234567890ab",
+                "machine_id": "abcdef0123456789abcdef0123456789"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(device_id(&secret), "12345678-1234-4123-8123-1234567890ab");
+        assert_eq!(machine_id(&secret), "abcdef0123456789abcdef0123456789");
+        assert_eq!(device_name(&secret), "win-12345678");
+        assert!(authority(&secret).get("deviceId").is_none());
+        assert!(authority(&secret).get("machineId").is_none());
+
+        let bare = parse(
+            &json!({
+                "uid": "u-intl-1",
+                "accessToken": "tok-intl-12345678"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(authority(&secret), authority(&bare));
+        assert!(same_auth(&secret, &bare));
+    }
 }

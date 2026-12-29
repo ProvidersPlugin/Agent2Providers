@@ -30,10 +30,17 @@ impl Session {
         util::hash(&json!({ "auth": account::authority(&self.secret), "token": self.token(), "refresh": self.refresh() }).to_string())
     }
 }
-pub fn snapshot() -> Result<Session> {
+fn snapshot_with_lock(already_locked: bool) -> Result<Session> {
     let record = account::record()?;
     let secret = account::parse(&record["secret"], record["secret"]["name"].as_str())?;
+    let (record, secret) = account::ensure_device(&record, secret, already_locked)?;
     Ok(Session { record, secret })
+}
+pub fn snapshot() -> Result<Session> {
+    snapshot_with_lock(false)
+}
+fn snapshot_locked() -> Result<Session> {
+    snapshot_with_lock(true)
 }
 fn expiring_within(secret: &Value, min_lead_ms: i64) -> bool {
     let lead = 300_000_i64.max(min_lead_ms.max(0));
@@ -58,7 +65,7 @@ pub fn ensure(force: bool) -> Result<Session> {
         return Ok(current);
     }
     let lock = AccountLock::acquire()?;
-    let latest = snapshot()?;
+    let latest = snapshot_locked()?;
     if !account::same_auth(&current.secret, &latest.secret) {
         return Ok(latest);
     }
@@ -72,7 +79,7 @@ pub fn ensure(force: bool) -> Result<Session> {
                 && util::integer(&current.secret["expiresAt"])
                     .is_some_and(|at| at > sdk::now()) =>
         {
-            let latest = snapshot()?;
+            let latest = snapshot_locked()?;
             if account::same_auth(&current.secret, &latest.secret) {
                 Ok(latest)
             } else {
@@ -83,7 +90,7 @@ pub fn ensure(force: bool) -> Result<Session> {
     }
 }
 pub fn ensure_locked(lock: &AccountLock) -> Result<Session> {
-    let current = snapshot()?;
+    let current = snapshot_locked()?;
     if expiring(&current.secret) && !current.refresh().is_empty() {
         refresh_locked(current, lock)
     } else {
@@ -91,7 +98,7 @@ pub fn ensure_locked(lock: &AccountLock) -> Result<Session> {
     }
 }
 pub fn refresh_locked_after_rejection(previous: &Session, lock: &AccountLock) -> Result<Session> {
-    let current = snapshot()?;
+    let current = snapshot_locked()?;
     if !account::same_auth(&previous.secret, &current.secret) {
         return Ok(current);
     }
@@ -234,6 +241,11 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
         if let Some(channel) = current.secret.get("channel") {
             parse_input["channel"] = channel.clone();
         }
+        for key in ["deviceId", "machineId"] {
+            if let Some(value) = current.secret.get(key) {
+                parse_input[key] = value.clone();
+            }
+        }
         let parsed = account::parse(&parse_input, current.secret["name"].as_str())?;
         for key in [
             "accessToken",
@@ -256,7 +268,7 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
                 next[absolute] = json!(at);
             }
         }
-        let latest = snapshot()?;
+        let latest = snapshot_locked()?;
         if !account::same_auth(&current.secret, &latest.secret) {
             return Ok(latest);
         }
@@ -301,9 +313,14 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
             candidate[key] = value.clone();
         }
     }
+    for key in ["deviceId", "machineId"] {
+        if let Some(value) = current.secret.get(key) {
+            candidate[key] = value.clone();
+        }
+    }
     let candidate = account::parse(&candidate, current.secret["name"].as_str())?;
     for _ in 0..3 {
-        let latest = snapshot()?;
+        let latest = snapshot_locked()?;
         if !account::same_auth(&current.secret, &latest.secret) {
             return Ok(latest);
         }
@@ -330,6 +347,8 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
             "tokenType",
             "nickname",
             "enterpriseName",
+            "deviceId",
+            "machineId",
         ] {
             if let Some(value) = candidate.get(key) {
                 secret[key] = value.clone();
@@ -344,7 +363,7 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
                 &journal,
                 json!({ "source": stamp, "phase": "committed", "at": sdk::now() }),
             );
-            return snapshot();
+            return snapshot_locked();
         }
     }
     Err(Error::http(

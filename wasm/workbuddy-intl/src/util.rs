@@ -96,6 +96,12 @@ pub fn uuid_of(hex: &str) -> String {
         &hex[20..32]
     )
 }
+pub fn uuid() -> Result<String> {
+    let mut bytes = random(16)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(uuid_of(&hex(&bytes)))
+}
 pub fn strip(raw: &str) -> String {
     let mut raw = raw.trim();
     loop {

@@ -27,7 +27,7 @@ pub(super) fn run(ctx: &mut Context) -> Result<Value> {
     ctx.check()?;
     let id = format!("agent2api-{}", util::message_id()?);
     let now = sdk::now();
-    let event = json!({
+    let mut event = json!({
         "eventCode": "chat_request_send", "timestamp": now, "reportDelay": 0, "mode": "craft",
         "conversationId": id, "requestId": id, "inputLength": 12,
         "requestModelId": "deepseek-v4.1-flash", "requestModelName": "DeepSeek V4.1 Flash",
@@ -38,6 +38,10 @@ pub(super) fn run(ctx: &mut Context) -> Result<Value> {
         "presentAt": now, "traceId": "", "rootRequestId": id, "parentConversationId": id,
         "agentName": "default", "agentType": "conversation", "userId": uid
     });
+    let mid = crate::account::machine_id(&ctx.current.secret);
+    if !mid.is_empty() {
+        event["machineId"] = json!(mid);
+    }
     // requestModelId是原生事件常量，不作为实际模型调用授权；真正对话仅消费主程序链。
     ctx.put(
         "report",

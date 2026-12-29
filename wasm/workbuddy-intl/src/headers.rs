@@ -28,6 +28,36 @@ pub fn auth(secret: &Value) -> Value {
     }
     headers
 }
+fn apply_device_headers(
+    headers: &mut Value,
+    device_id: Option<&str>,
+    machine_id: Option<&str>,
+) {
+    if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+        headers["X-Device-Id"] = json!(id);
+        headers["X-Channel-Device-Id"] = json!(id);
+        headers["X-Device-Name"] = json!(if short.is_empty() {
+            "workbuddy-desktop".to_string()
+        } else {
+            format!("win-{short}")
+        });
+    }
+    if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
+        headers["X-Machine-Id"] = json!(mid);
+    }
+}
+
+fn apply_secret_device_headers(headers: &mut Value, secret: &Value) {
+    let dev = account::device_id(secret);
+    let mid = account::machine_id(secret);
+    apply_device_headers(
+        headers,
+        (!dev.is_empty()).then_some(dev.as_str()),
+        (!mid.is_empty()).then_some(mid.as_str()),
+    );
+}
+
 pub fn framework(secret: &Value) -> Result<Value> {
     let mut headers = auth(secret);
     merge(
@@ -35,6 +65,7 @@ pub fn framework(secret: &Value) -> Result<Value> {
         json!({ "Accept": "application/json, text/plain, */*", "X-Requested-With": "XMLHttpRequest",
         "X-Request-ID": util::message_id()?, "X-Product": "SaaS", "User-Agent": endpoints::UA }),
     );
+    apply_secret_device_headers(&mut headers, secret);
     Ok(headers)
 }
 pub fn refresh(secret: &Value) -> Result<Value> {
@@ -47,7 +78,7 @@ pub fn refresh(secret: &Value) -> Result<Value> {
     }
     Ok(headers)
 }
-pub fn login(state: bool) -> Result<Value> {
+pub fn login(state: bool, device_id: Option<&str>, machine_id: Option<&str>) -> Result<Value> {
     let mut headers = framework(&Value::Null)?;
     for key in [
         "X-No-Authorization",
@@ -60,6 +91,7 @@ pub fn login(state: bool) -> Result<Value> {
     if state {
         headers["X-Domain"] = json!("www.workbuddy.ai");
         headers["X-Custom-Channel-Id"] = json!("unknown");
+        apply_device_headers(&mut headers, device_id, machine_id);
     }
     Ok(headers)
 }
@@ -96,6 +128,7 @@ pub fn chat(secret: &Value) -> Result<Value> {
         "traceparent": format!("00-{trace}-{span}-01"), "b3": format!("{trace}-{span}-1"),
         "X-B3-TraceId": trace, "X-B3-SpanId": span, "X-B3-Sampled": "1" }),
     );
+    apply_secret_device_headers(&mut headers, secret);
     // 国际版不带国内专属X-Agent-Runtime，不根据旧注释添加额外Origin/Referer。
     Ok(headers)
 }

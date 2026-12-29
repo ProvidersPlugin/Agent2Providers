@@ -83,7 +83,7 @@ fn expert_event(account: &GrowthAccount) -> Value {
     let (id, name) = school_expert(account);
     let now = sdk::now();
     json!({ "eventCode": "expert_actual_use", "timestamp": now, "reportDelay": 0, "source": "mini_program", "ideName": "wx_app_cloud", "ideType": "WorkBuddy_MP",
-        "extName": "workbuddy-mp", "extVersion": "SaaS", "machineId": account.derive_id("machine"), "os": "android", "osVersion": "14", "arch": "arm64", "timezone": "Asia/Shanghai",
+        "extName": "workbuddy-mp", "extVersion": "SaaS", "machineId": account.machine_id(), "os": "android", "osVersion": "14", "arch": "arm64", "timezone": "Asia/Shanghai",
         "userId": account.uid, "userNickname": account.nick, "id": id, "name": id, "expertTitle": name, "type": "send_message", "characterCount": 12,
         "expertType": "agent", "conversationId": format!("wbexp-{now}"), "activityId": ACTIVITY_ID })
 }

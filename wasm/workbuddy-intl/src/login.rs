@@ -101,11 +101,13 @@ pub fn start(params: &Value) -> Result<Value> {
     if reserved.value["phase"] != "starting" || reserved.value["until"] != until {
         return Err(Error::http(409, "登录已取消或更新"));
     }
+    let device_id = util::uuid()?;
+    let machine_id = util::random_hex(32)?;
     let data = network::raw_timeout(
         "POST",
         endpoints::ORIGIN,
         "/v2/plugin/auth/state?platform=workbuddy-ai",
-        headers::login(true)?,
+        headers::login(true, Some(&device_id), Some(&machine_id))?,
         Some(&json!({})),
         20_000,
     )?
@@ -121,7 +123,7 @@ pub fn start(params: &Value) -> Result<Value> {
     }
     if !save(
         &reserved,
-        json!({ "phase": "waiting", "state": state, "until": until, "nextPoll": sdk::now() }),
+        json!({ "phase": "waiting", "state": state, "deviceId": device_id, "machineId": machine_id, "until": until, "nextPoll": sdk::now() }),
     )? {
         return Err(Error::http(409, "登录已取消或更新"));
     }
@@ -219,7 +221,7 @@ pub fn poll(params: &Value) -> Result<Value> {
             "GET",
             endpoints::ORIGIN,
             &format!("/v2/plugin/auth/token?state={}", endpoints::encode(&state)),
-            headers::login(false)?,
+            headers::login(false, None, None)?,
             None,
             poll_time(&before.value, 20_000)?,
         ) {
@@ -266,6 +268,15 @@ pub fn poll(params: &Value) -> Result<Value> {
         return Ok(visible(&before.value));
     }
     let auth = &before.value["auth"];
+    let saved_device_id = util::text(&before.value, &["deviceId"]);
+    let saved_machine_id = util::text(&before.value, &["machineId"]);
+    let mut profile_auth = auth.clone();
+    if !saved_device_id.is_empty() {
+        profile_auth["deviceId"] = json!(saved_device_id);
+    }
+    if !saved_machine_id.is_empty() {
+        profile_auth["machineId"] = json!(saved_machine_id);
+    }
     let state = util::text(&before.value, &["state"]);
     let token = util::strip(&util::text(auth, &["accessToken", "access_token", "token"]));
     let expected = util::claims(&token)
@@ -278,7 +289,7 @@ pub fn poll(params: &Value) -> Result<Value> {
             "/v2/plugin/login/account?state={}",
             endpoints::encode(&state)
         ),
-        headers::login_account(auth, true)?,
+        headers::login_account(&profile_auth, true)?,
         None,
         poll_time(&before.value, 4000)?,
     );
@@ -304,7 +315,7 @@ pub fn poll(params: &Value) -> Result<Value> {
             "GET",
             endpoints::ORIGIN,
             "/v2/plugin/accounts",
-            headers::login_account(auth, false)?,
+            headers::login_account(&profile_auth, false)?,
             None,
             poll_time(&before.value, 4000)?,
         )
@@ -353,7 +364,7 @@ pub fn poll(params: &Value) -> Result<Value> {
                 "GET",
                 endpoints::ORIGIN,
                 "/v2/plugin/accounts",
-                headers::login_account(auth, false)?,
+                headers::login_account(&profile_auth, false)?,
                 None,
                 poll_time(&before.value, 4000)?,
             )
@@ -413,12 +424,14 @@ pub fn poll(params: &Value) -> Result<Value> {
     let result = if uid.is_empty() || !expected.is_empty() && uid != expected {
         json!({ "phase": "failed", "until": before.value["until"], "message": "授权成功但国际账号身份无法确认，请重新登录" })
     } else {
-        match account::parse(
-            &json!({ "account": profile, "auth": auth, "edition": "intl" }),
-            None,
-        )
-        .and_then(account::bundle)
-        {
+        let mut parse_payload = json!({ "account": profile, "auth": auth, "edition": "intl" });
+        if !saved_device_id.is_empty() {
+            parse_payload["deviceId"] = json!(saved_device_id);
+        }
+        if !saved_machine_id.is_empty() {
+            parse_payload["machineId"] = json!(saved_machine_id);
+        }
+        match account::parse(&parse_payload, None).and_then(account::bundle) {
             Ok(bundle) => {
                 json!({ "phase": "done", "until": before.value["until"], "account": bundle })
             }

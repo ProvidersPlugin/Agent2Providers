@@ -33,6 +33,7 @@ pub struct GrowthAccount {
     pub nick: String,
     pub token: String,
     pub domain: String,
+    pub machine_id: String,
     pub session: Session,
     pub job: Option<Job>,
 }
@@ -44,14 +45,30 @@ impl GrowthAccount {
         let job = action
             .map(|label| Job::begin(&current, label, until))
             .transpose()?;
+        let machine_id = account::machine_id(&current.secret);
         Ok(Self {
             uid: util::text(&current.secret, &["uid"]),
             nick: util::text(&current.secret, &["nickname", "name"]),
             token: current.token().to_string(),
             domain: util::text(&current.secret, &["domain"]),
+            machine_id,
             session: current,
             job,
         })
+    }
+    pub fn machine_id(&self) -> String {
+        if !self.machine_id.is_empty() {
+            self.machine_id.clone()
+        } else {
+            self.derive_id("machine")
+        }
+    }
+    pub fn web_machine_id(&self) -> String {
+        if !self.machine_id.is_empty() {
+            util::hash(&format!("web:{}", self.machine_id))[..32].to_string()
+        } else {
+            self.derive_id("webmachine")
+        }
     }
     pub fn derive_id(&self, salt: &str) -> String {
         use md5::{Digest, Md5};
@@ -132,6 +149,10 @@ pub fn growth_request(
         let mut headers = json!({ "Authorization": format!("Bearer {}", account.token), "Accept": "application/json",
             "Content-Type": "application/json", "User-Agent": CLI_UA, "Origin": BILL_BASE, "Referer": format!("{BILL_BASE}/"), "X-User-Id": account.uid });
         if !account.domain.is_empty() { headers["X-Domain"] = json!(account.domain); }
+        let dev = account::device_id(&account.session.secret);
+        if !dev.is_empty() { headers["X-Device-Id"] = json!(dev); }
+        let mid = account.machine_id();
+        if !mid.is_empty() { headers["X-Machine-Id"] = json!(mid); }
         crate::headers::merge(&mut headers, extra_value);
         network::raw(method, &origin, &path, headers, body)
     }.map_err(|e| errors::clean(&e.message, &account.session.secrets()))?;

@@ -33,6 +33,43 @@ pub fn auth(secret: &Value) -> Value {
     }
     headers
 }
+fn apply_device_headers(
+    headers: &mut Value,
+    device_id: Option<&str>,
+    machine_id: Option<&str>,
+    prefix: &str,
+) {
+    if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+        headers["X-Device-Id"] = json!(id);
+        headers["X-Channel-Device-Id"] = json!(id);
+        headers["X-Device-Name"] = json!(if short.is_empty() {
+            if prefix == "linux" {
+                "codebuddy-cli".to_string()
+            } else {
+                "workbuddy-desktop".to_string()
+            }
+        } else {
+            format!("{prefix}-{short}")
+        });
+    }
+    if let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
+        headers["X-Machine-Id"] = json!(mid);
+    }
+}
+
+fn apply_secret_device_headers(headers: &mut Value, secret: &Value) {
+    let dev = account::device_id(secret);
+    let mid = account::machine_id(secret);
+    let prefix = if account::is_cli(secret) { "linux" } else { "win" };
+    apply_device_headers(
+        headers,
+        (!dev.is_empty()).then_some(dev.as_str()),
+        (!mid.is_empty()).then_some(mid.as_str()),
+        prefix,
+    );
+}
+
 pub fn framework(secret: &Value) -> Result<Value> {
     framework_with(secret, &mut util::message_id)
 }
@@ -55,6 +92,7 @@ fn framework_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) 
         if headers["X-Domain"].is_null() {
             headers["X-Domain"] = json!(endpoints::CLI_DOMAIN);
         }
+        apply_secret_device_headers(&mut headers, secret);
         return Ok(headers);
     }
     merge(
@@ -65,6 +103,7 @@ fn framework_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) 
     if !util::text(secret, &["accessToken"]).is_empty() && headers["X-Domain"].is_null() {
         headers["X-Domain"] = json!("www.workbuddy.cn");
     }
+    apply_secret_device_headers(&mut headers, secret);
     Ok(headers)
 }
 pub fn refresh(secret: &Value) -> Result<Value> {
@@ -94,6 +133,7 @@ fn refresh_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) ->
             headers["X-Enterprise-Id"] = json!(enterprise);
             headers["X-Tenant-Id"] = json!(enterprise);
         }
+        apply_secret_device_headers(&mut headers, secret);
         return Ok(headers);
     }
     let mut headers = framework_with(secret, next_id)?;
@@ -120,7 +160,7 @@ fn billing_with(
     }
     Ok(headers)
 }
-pub fn login(state: bool) -> Result<Value> {
+pub fn login(state: bool, device_id: Option<&str>, machine_id: Option<&str>) -> Result<Value> {
     let mut headers = framework(&Value::Null)?;
     for key in [
         "X-No-Authorization",
@@ -133,15 +173,21 @@ pub fn login(state: bool) -> Result<Value> {
     if state {
         headers["X-Domain"] = json!("www.workbuddy.cn");
         headers["X-Custom-Channel-Id"] = json!("unknown");
+        apply_device_headers(&mut headers, device_id, machine_id, "win");
     }
     Ok(headers)
 }
-pub fn login_cli(state: bool, device_id: Option<&str>) -> Result<Value> {
-    login_cli_with(state, device_id, &mut util::message_id)
+pub fn login_cli(
+    state: bool,
+    device_id: Option<&str>,
+    machine_id: Option<&str>,
+) -> Result<Value> {
+    login_cli_with(state, device_id, machine_id, &mut util::message_id)
 }
 fn login_cli_with(
     state: bool,
     device_id: Option<&str>,
+    machine_id: Option<&str>,
     next_id: &mut impl FnMut() -> Result<String>,
 ) -> Result<Value> {
     let mut headers = json!({
@@ -160,16 +206,7 @@ fn login_cli_with(
         "X-No-Department-Info": "true"
     });
     if state {
-        if let Some(id) = device_id.filter(|s| !s.is_empty()) {
-            let short: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
-            headers["X-Device-Id"] = json!(id);
-            headers["X-Channel-Device-Id"] = json!(id);
-            headers["X-Device-Name"] = json!(if short.is_empty() {
-                "codebuddy-cli".to_string()
-            } else {
-                format!("linux-{short}")
-            });
-        }
+        apply_device_headers(&mut headers, device_id, machine_id, "linux");
     }
     Ok(headers)
 }
@@ -246,6 +283,7 @@ fn chat_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) -> Re
         if headers["X-Domain"].is_null() {
             headers["X-Domain"] = json!(endpoints::CLI_DOMAIN);
         }
+        apply_secret_device_headers(&mut headers, secret);
         return Ok(headers);
     }
     merge(
@@ -265,6 +303,7 @@ fn chat_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) -> Re
     if headers["X-Domain"].is_null() {
         headers["X-Domain"] = json!("www.workbuddy.cn");
     }
+    apply_secret_device_headers(&mut headers, secret);
     Ok(headers)
 }
 /// 跨轮保持同一 X-Conversation-ID，并在工具续接时保留同一用户轮次标识以稳定命中上游前缀缓存。
@@ -591,9 +630,12 @@ mod tests {
         assert_eq!(cli_bill["Accept-Language"], "zh-CN");
 
         let state_h =
-            login_cli_with(true, Some("12345678-1234-4123-8123-1234567890ab"), &mut || {
-                store.next_id()
-            })
+            login_cli_with(
+                true,
+                Some("12345678-1234-4123-8123-1234567890ab"),
+                Some("abcdef0123456789abcdef0123456789"),
+                &mut || store.next_id(),
+            )
             .unwrap();
         assert_eq!(state_h["X-Device-Id"], "12345678-1234-4123-8123-1234567890ab");
         assert_eq!(
@@ -601,13 +643,30 @@ mod tests {
             "12345678-1234-4123-8123-1234567890ab"
         );
         assert_eq!(state_h["X-Device-Name"], "linux-12345678");
+        assert_eq!(state_h["X-Machine-Id"], "abcdef0123456789abcdef0123456789");
         assert_eq!(state_h["X-No-Authorization"], "true");
 
-        let poll_h = login_cli_with(false, None, &mut || store.next_id()).unwrap();
+        let poll_h = login_cli_with(false, None, None, &mut || store.next_id()).unwrap();
         assert!(poll_h.get("X-Device-Id").is_none());
         assert!(poll_h.get("X-Channel-Device-Id").is_none());
         assert!(poll_h.get("X-Device-Name").is_none());
+        assert!(poll_h.get("X-Machine-Id").is_none());
         assert_eq!(poll_h["X-Client-Platform"], "linux");
+
+        let mut bound_cli = cli_secret.clone();
+        bound_cli["deviceId"] = json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+        bound_cli["machineId"] = json!("11223344556677889900aabbccddeeff");
+        let bound_chat = chat_with(&bound_cli, &mut || store.next_id()).unwrap();
+        assert_eq!(bound_chat["X-Device-Id"], "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+        assert_eq!(bound_chat["X-Channel-Device-Id"], "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+        assert_eq!(bound_chat["X-Device-Name"], "linux-aaaaaaaa");
+        assert_eq!(bound_chat["X-Machine-Id"], "11223344556677889900aabbccddeeff");
+        let bound_refresh = refresh_with(&bound_cli, &mut || store.next_id()).unwrap();
+        assert_eq!(bound_refresh["X-Device-Id"], "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+        assert_eq!(bound_refresh["X-Machine-Id"], "11223344556677889900aabbccddeeff");
+        let bound_bill = billing_with(&bound_cli, true, &mut || store.next_id()).unwrap();
+        assert_eq!(bound_bill["X-Device-Id"], "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+        assert_eq!(bound_bill["X-Machine-Id"], "11223344556677889900aabbccddeeff");
     }
 
     #[test]

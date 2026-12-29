@@ -41,6 +41,62 @@ pub struct Request {
 pub enum Challenge {
     Geetest { gt: String, challenge: String, success: bool, new_captcha: bool },
     Alicom4 { #[serde(rename = "captchaId")] captcha_id: String },
+    Aliyun {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+        prefix: String,
+        #[serde(rename = "sceneId")]
+        scene_id: String,
+        region: String,
+    },
+    Tcaptcha {
+        #[serde(rename = "appId")]
+        app_id: String,
+        #[serde(default, rename = "aidEncrypted", skip_serializing_if = "Option::is_none")]
+        aid_encrypted: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+    },
+    Geetest4 {
+        #[serde(rename = "captchaId")]
+        captcha_id: String,
+        #[serde(default, rename = "riskType", skip_serializing_if = "Option::is_none")]
+        risk_type: Option<String>,
+    },
+    Yidun {
+        #[serde(rename = "captchaId")]
+        captcha_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+    },
+    Dingxiang {
+        #[serde(rename = "appId")]
+        app_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<String>,
+    },
+    Turnstile {
+        #[serde(rename = "siteKey")]
+        site_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        #[serde(default, rename = "cData", skip_serializing_if = "Option::is_none")]
+        c_data: Option<String>,
+    },
+    Recaptcha {
+        #[serde(rename = "siteKey")]
+        site_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+    },
+    Hcaptcha {
+        #[serde(rename = "siteKey")]
+        site_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<String>,
+    },
     External { url: String },
 }
 

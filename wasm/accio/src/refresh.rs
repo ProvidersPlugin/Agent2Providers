@@ -104,21 +104,60 @@ fn load_locked() -> Result<Session> {
     Ok(latest)
 }
 
+fn release_renewal(material: &str) -> Result<bool> {
+    let current = state::get(Scope::Account, "accio.renewal", 1)?;
+    if current.value.is_null() {
+        return Ok(true);
+    }
+    if !current.compatible || current.value["material"] != material {
+        return Ok(false);
+    }
+    state::compare_exchange(
+        Scope::Account,
+        "accio.renewal",
+        1,
+        current.revision,
+        Value::Null,
+        0,
+    )
+}
+
+fn should_release_renewal(raw_status: Option<u16>, error: &Error) -> bool {
+    let Some(status) = raw_status else {
+        return error.code.as_deref() == Some("forbidden");
+    };
+    if error.code.as_deref() == Some("accio_challenge_required") {
+        return true;
+    }
+    if matches!(status, 408 | 504) || error.code.as_deref() == Some("accio_transport") {
+        return false;
+    }
+    if !(200..300).contains(&status) {
+        return true;
+    }
+    error.upstream_code.is_some()
+        || matches!(
+            error.code.as_deref(),
+            Some("accio_auth" | "accio_quota" | "accio_balance")
+        )
+}
+
 fn renew_locked(session: Session) -> Result<Session> {
     let current = &session.credentials;
     if current.refresh.is_empty() {
-        return Err(Error::http(
-            401,
-            "Accio 账号缺少刷新凭据，请重新登录或导入完整凭证",
-        ));
+        return Err(
+            Error::http(401, "Accio 账号缺少刷新凭据，请重新登录或导入完整凭证")
+                .with_code("accio_auth"),
+        );
     }
+    let headers = network::headers()?;
     check(&session)?;
     let renewal = state::get(Scope::Account, "accio.renewal", 1)?;
     let material = util::fingerprint(&current.refresh);
     if !renewal.compatible || renewal.value["material"] == material {
         return Err(Error::http(
             409,
-            "Accio 上次续期结果尚未确认，不能重复使用同一刷新凭据，请在官方客户端重新登录",
+            "Accio 上次续期结果尚未确认，不能重复使用同一刷新凭据，请重新登录该账号或导入最新凭证",
         )
         .with_code("accio_refresh_unconfirmed"));
     }
@@ -134,11 +173,17 @@ fn renew_locked(session: Session) -> Result<Session> {
     }
     // 轮换材料可能已被上游消耗；超时或未知结果不重新使用同一刷新令牌。
     let body = json!({ "accessToken": current.access, "refreshToken": current.refresh });
-    let data = network::data(network::post(
-        endpoints::REFRESH,
-        &body,
-        &current.secrets(),
-    )?);
+    let (raw_status, reply) =
+        network::post_with_status(endpoints::REFRESH, headers, &body, &current.secrets());
+    let data = match reply {
+        Ok(value) => network::data(value),
+        Err(error) => {
+            if should_release_renewal(raw_status, &error) {
+                let _ = release_renewal(&material);
+            }
+            return Err(error);
+        }
+    };
     check(&session)?;
     credentials::international(&data)?;
     let access = credentials::token(&data, &["accessToken", "access_token", "token"])?;
@@ -182,18 +227,7 @@ fn renew_locked(session: Session) -> Result<Session> {
     // 不用续期响应更改身份/设备。旧 token 摘要兜底身份的存储主键由宿主保持。
     let next = merge(&session.secret, &fresh);
     if save(&session.secret, &next)? {
-        let completed = state::get(Scope::Account, "accio.renewal", 1)?;
-        if !completed.compatible
-            || completed.value["material"] != material
-            || !state::compare_exchange(
-                Scope::Account,
-                "accio.renewal",
-                1,
-                completed.revision,
-                Value::Null,
-                0,
-            )?
-        {
+        if !release_renewal(&material)? {
             return Err(Error::http(
                 409,
                 "Accio 新凭据已保存，但续期状态变化，请重新读取账号",
@@ -251,5 +285,41 @@ pub fn after_rejection(rejected: &Credentials) -> Result<Session> {
         Ok(current)
     } else {
         renew_locked(current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_release_renewal;
+    use agent2api_wasm_sdk::Error;
+
+    #[test]
+    fn releases_lock_only_for_definite_rejections_and_keeps_ambiguous_outcomes() {
+        let auth = Error::http(401, "NOT_LOGIN").with_code("accio_auth");
+        let mut biz_auth = auth.clone();
+        biz_auth.upstream_code = Some(401);
+        assert!(should_release_renewal(Some(200), &biz_auth));
+        assert!(should_release_renewal(Some(401), &auth));
+
+        let waf = Error::http(403, "challenge").with_code("accio_challenge_required");
+        assert!(should_release_renewal(Some(200), &waf));
+
+        let rate = Error::http(429, "too many").with_code("accio_quota");
+        assert!(should_release_renewal(Some(429), &rate));
+        let upstream_503 = Error::http(503, "busy").with_code("accio_upstream");
+        assert!(should_release_renewal(Some(503), &upstream_503));
+
+        let transport_timeout = Error::http(504, "timeout").with_code("accio_transport");
+        assert!(!should_release_renewal(None, &transport_timeout));
+        assert!(!should_release_renewal(Some(200), &transport_timeout));
+
+        let upstream_timeout = Error::http(504, "gateway timeout").with_code("accio_upstream");
+        assert!(!should_release_renewal(Some(504), &upstream_timeout));
+
+        let unparsed_200 = Error::http(502, "bad json").with_code("accio_upstream");
+        assert!(!should_release_renewal(Some(200), &unparsed_200));
+
+        let forbidden = Error::http(403, "blocked").with_code("forbidden");
+        assert!(should_release_renewal(None, &forbidden));
     }
 }

@@ -34,6 +34,11 @@ fn marker(value: &Value) -> String {
             || matches!(
                 *v,
                 "usage_verification_required"
+                    | "usage_unavailable"
+                    | "invalid_prompt"
+                    | "account_model_unavailable"
+                    | "account_model_permissions_unknown"
+                    | "model_not_available_for_account"
                     | "credential_conflict"
                     | "local_precondition"
                     | "plugin_resource_limit"
@@ -279,6 +284,43 @@ pub fn upstream(status: u16, value: &Value) -> Error {
             "Antigravity 当前操作缺少必要条件或超过资源限制"
         };
         (status, own.as_str(), fallback_msg)
+    } else if own == "invalid_prompt" {
+        let host_msg = util::text(value, &["message"]);
+        let safe_msg = if host_msg.starts_with("官方 Antigravity CLI ")
+            || host_msg.starts_with("Antigravity 官方 CLI ")
+        {
+            host_msg
+        } else {
+            "官方 Antigravity CLI 拒绝了本次请求内容（输入格式或附件无效），请调整输入内容或开启新对话后重试".to_string()
+        };
+        let mut err = Error::http(400, safe_msg).with_code("invalid_prompt");
+        err.upstream_code = code;
+        return err;
+    } else if matches!(
+        own.as_str(),
+        "account_model_unavailable"
+            | "account_model_permissions_unknown"
+            | "model_not_available_for_account"
+    ) {
+        let host_msg = util::text(value, &["message"]);
+        let safe_msg = if host_msg.starts_with("当前 Antigravity 账号不支持") {
+            host_msg
+        } else {
+            "当前 Antigravity 账号不支持所选模型（可能受账号套餐或官方权限限制），请在账号模型列表核对".to_string()
+        };
+        let mut err = Error::http(400, safe_msg).with_code(own.as_str());
+        err.upstream_code = code;
+        return err;
+    } else if own == "usage_unavailable" {
+        let host_msg = util::text(value, &["message"]);
+        let safe_msg = if host_msg.starts_with("官方 agy 额度查询命令") {
+            host_msg
+        } else {
+            "官方 agy 额度查询命令暂不支持该账号档位，不影响正常对话使用".to_string()
+        };
+        let mut err = Error::http(status.min(599), safe_msg).with_code("usage_unavailable");
+        err.upstream_code = code;
+        return err;
     } else if own == "antigravity_scope_relogin"
         || message.contains("insufficient authentication scopes")
         || message.contains("access_token_scope_insufficient")
@@ -294,13 +336,25 @@ pub fn upstream(status: u16, value: &Value) -> Error {
             "antigravity_content_blocked",
             "Antigravity 内容策略拒绝了本次请求",
         )
-    } else if own == "antigravity_quota" || message.contains("resource_exhausted") || status == 429
+    } else if own == "antigravity_quota"
+        || message.contains("resource_exhausted")
+        || message.contains("quota pool exhausted")
+        || status == 429
     {
-        (
-            429,
-            "antigravity_quota",
-            "Antigravity 当前模型额度或请求窗口受限，请等待重置",
-        )
+        let host_msg = util::text(value, &["message"]);
+        let safe_msg = if host_msg.starts_with("Antigravity 组织共享额度池已耗尽")
+            || host_msg.starts_with("Antigravity 账号 AI Credits 余额不足")
+        {
+            host_msg
+        } else if message.contains("quota pool exhausted") {
+            "Antigravity 组织共享额度池已耗尽（未开启超额计费），请等待重置、联系管理员开启超额或切换账号".to_string()
+        } else {
+            "Antigravity 当前模型额度或请求窗口受限，请等待重置".to_string()
+        };
+        let mut err = Error::http(429, safe_msg).with_code("antigravity_quota");
+        err.upstream_code = code;
+        err.reset_at = reset(value);
+        return err;
     } else if own == "antigravity_credentials" || status == 401 {
         (
             401,
@@ -326,11 +380,17 @@ pub fn upstream(status: u16, value: &Value) -> Error {
             "Antigravity 要求官方账号验证或已限制服务，请在官方页面处理；自动续期无法解除",
         )
     } else if own == "antigravity_eligibility" || status == 403 {
-        (
-            403,
-            "antigravity_eligibility",
-            "Antigravity 拒绝了账号资格、订阅或验证状态，请在官方页面确认",
-        )
+        let host_msg = util::text(value, &["message"]);
+        let detail = if host_msg.starts_with("Google 判定当前出口地区")
+            || message.contains("unsupported country")
+            || message.contains("unsupported region")
+            || message.contains("user location is not supported")
+        {
+            "Google 判定当前出口地区不支持 Antigravity：请将账号代理切换到 Google 支持的地区，或关闭指向不支持地区的代理"
+        } else {
+            "官方报告该账号不符合 Antigravity 使用资格，请在官方页面确认账号状态"
+        };
+        (403, "antigravity_eligibility", detail)
     } else if own == "antigravity_transient"
         || [
             "unavailable",
@@ -449,6 +509,7 @@ pub fn local(error: &Error) -> bool {
         Some(
             "credential_conflict"
                 | "local_precondition"
+                | "invalid_prompt"
                 | "plugin_resource_limit"
                 | "aborted"
                 | "antigravity_cli_missing"
@@ -461,4 +522,89 @@ pub fn stream(error: &Error) -> Value {
     json!({ "error": { "message": error.message, "code": error.code,
         "status": error.status.unwrap_or(502), "upstream_code": error.upstream_code,
         "reset_at": error.reset_at, "type": "upstream_error" } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_invalid_prompt_and_usage_unavailable_and_region_hint() {
+        let bad = upstream(
+            400,
+            &json!({
+                "code": "invalid_prompt",
+                "message": "官方 Antigravity CLI 无法解析请求中的图片（image/jpeg）"
+            }),
+        );
+        assert_eq!(bad.status, Some(400));
+        assert_eq!(bad.code.as_deref(), Some("invalid_prompt"));
+        assert!(local(&bad));
+        assert!(bad.message.contains("image/jpeg"));
+
+        let unavail = upstream(
+            403,
+            &json!({
+                "code": "usage_unavailable",
+                "message": "官方 agy 额度查询命令报告该账号不符合资格，但该账号套餐（Ultra 5X）可正常对话"
+            }),
+        );
+        assert_eq!(unavail.status, Some(403));
+        assert_eq!(unavail.code.as_deref(), Some("usage_unavailable"));
+        assert!(unavail.message.contains("Ultra 5X"));
+
+        let region = upstream(
+            403,
+            &json!({
+                "code": "antigravity_eligibility",
+                "message": "User location is not supported for the API use."
+            }),
+        );
+        assert!(region.message.contains("切换到 Google 支持的地区"));
+
+        let missing_model = upstream(
+            400,
+            &json!({
+                "code": "account_model_unavailable",
+                "message": "当前 Antigravity 账号不支持模型「claude-sonnet-5-5」（可能受账号套餐或官方权限限制），请在账号模型列表核对"
+            }),
+        );
+        assert_eq!(missing_model.status, Some(400));
+        assert_eq!(missing_model.code.as_deref(), Some("account_model_unavailable"));
+        assert!(!local(&missing_model), "不支持当前模型应允许正常选路切换其他账号，不能标为 local stop");
+        assert!(missing_model.message.contains("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn classifies_quota_pool_exhausted_and_preserves_host_message() {
+        let raw_payload = json!({
+            "message": "⚠ Quota pool exhausted. Contact your administrator to enable overages."
+        });
+        for raw_status in [200, 502] {
+            let err = upstream(raw_status, &raw_payload);
+            assert_eq!(err.status, Some(429));
+            assert_eq!(err.code.as_deref(), Some("antigravity_quota"));
+            assert!(err.message.contains("组织共享额度池已耗尽"));
+
+            let classified = classify(raw_status, &raw_payload);
+            assert_eq!(classified["kind"].as_str(), Some("quota_limited"));
+            assert_eq!(classified["status"].as_u64(), Some(429));
+            assert!(classified["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("组织共享额度池已耗尽")));
+        }
+
+        let host_msg = "Antigravity 组织共享额度池已耗尽（未开启超额计费），请等待重置、联系管理员开启超额或切换账号";
+        let preserved = upstream(
+            429,
+            &json!({
+                "code": "antigravity_quota",
+                "message": host_msg
+            }),
+        );
+        assert_eq!(preserved.status, Some(429));
+        assert_eq!(preserved.code.as_deref(), Some("antigravity_quota"));
+        assert!(!local(&preserved));
+        assert_eq!(preserved.message, host_msg);
+    }
 }

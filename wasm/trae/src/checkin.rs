@@ -2,7 +2,7 @@
 //! 1001 最多续期后重试一次；瞬时失败仅短时冷却不锁至次日，仅已确认签到、活动未开放或领取后回查未确认才暂停至次日。
 //! 没有新手领取端点证据，不能把查询或登录冒充领取。
 
-use super::{account, client, credentials, endpoints, errors, headers, refresh, util};
+use super::{account, client, credentials, device, endpoints, errors, headers, refresh, util};
 use agent2api_wasm_sdk::{self as sdk, json, state::Scope, AccountLock, Error, Result, Value};
 
 const KEY: &str = "daily-checkin";
@@ -301,10 +301,18 @@ pub fn claim(params: &Value) -> Result<Value> {
         return Err(Error::http(409, "Trae 另一轮签到正在处理"));
     }
     let reservation = sdk::state::get(Scope::Account, KEY, 1)?;
+    let primary_device = device::ug_device_id(&secret);
+    let mut used_primary = false;
     let result = execute_with_retries(
         &mut record,
         run,
-        || util::digits(16),
+        || {
+            if !used_primary && device::is_15_digits(&primary_device) {
+                used_primary = true;
+                return Ok(primary_device.clone());
+            }
+            util::digits(15)
+        },
         sdk::sleep,
         |current| {
             if util::text(&credentials::parse(&current["secret"])?, &["refreshToken"]).is_empty() {

@@ -23,7 +23,9 @@ use agent2api_wasm_sdk::{json, Error, Result, Value};
 agent2api_wasm_sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use agent2api_wasm_sdk::error_rules::{attach, class, rule};
+    use agent2api_wasm_sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({
         "id": endpoints::ID, "label": "MonkeyCode 国内版", "order": 20,
         "capabilities": {
@@ -37,7 +39,7 @@ fn metadata() -> Value {
             "kind": "token", "label": "Session／完整 Cookie",
             "placeholder": "monkeycode_ai_session 的值或完整 Cookie；添加前会在线校验",
             "extra_fields": [{ "key": "imageId", "label": "执行环境镜像编号（可选）",
-                "placeholder": "留空使用官方默认镜像；不扫描历史任务", "optional": true, "multiline": false }]
+                "placeholder": "留空自动选用官方默认或首个可用镜像", "optional": true, "multiline": false }]
         }],
         "account_features": {
             "usage": true, "credit_detail": true, "credit_expiry": false,
@@ -48,7 +50,7 @@ fn metadata() -> Value {
             "modes": [], "daily": true, "onboarding": false, "plans": false, "growth": false },
         "default_models": [], "readiness": gates::status()
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("rate_limit", &[409], &["10811", "monkeycode_task_busy"]),
@@ -57,6 +59,13 @@ fn metadata() -> Value {
         vec![
             rule("mc_task_busy", "任务并发名额已满（409）", "账号当前后台任务名额占满时，短冷却该账号并切换其他可用账号。", "rate_limit", &[409], "monkeycode_task_busy", "switch_account", "fixed", 60, true, 300, "account"),
         ],
+    );
+    attach_semantics(
+        meta,
+        vec![semantic(
+            SEMANTIC_RELOGIN_REQUIRED,
+            &["monkeycode_session_expired"],
+        )],
     )
 }
 

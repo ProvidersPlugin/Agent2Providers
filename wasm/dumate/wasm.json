@@ -4,8 +4,26 @@
   "requires": [
     "http.v1", "http.timeout.v1", "accounts.cas.v1", "accounts.identity.v1",
     "clock.v1", "random.v1", "sessions.v1", "locks.v1", "state.v1", "catalog.v1", "chat.stream.v1",
-    "login.forms.v1", "native.helpers.v1", "desktop.credentials.v1", "errors.v1", "resources.v1", "resources.fetch-public.v1", "images.v1"
+    "login.forms.v1", "login.webview-capture.v1", "native.helpers.v1", "desktop.credentials.v1", "errors.v1", "resources.v1", "resources.fetch-public.v1", "images.v1"
   ],
+  "webview_capture": {
+    "version": 1,
+    "rules": [{
+      "method": 2,
+      "target_origins": ["https://console.bce.baidu.com", "https://www.dumate.cn"],
+      "allowed_hosts": ["login.bce.baidu.com", "passport.baidu.com", "wappass.baidu.com"],
+      "cookie_domains": ["baidu.com", "bce.baidu.com", "console.bce.baidu.com", "dumate.cn"],
+      "cookie_names": [
+        "BDUSS", "BDUSS_BFESS", "STOKEN", "STOKEN_BFESS", "PTOKEN",
+        "BAIDUID", "BAIDUID_BFESS", "bce-long-term-sessionid",
+        "bce-sessionid", "bce-user-info", "sec-token"
+      ],
+      "cookie_all_paths": true,
+      "required_cookies": ["bce-long-term-sessionid", "bce-user-info"],
+      "stable_ms": 4000,
+      "allow_https_popups": true
+    }]
+  },
   "helpers": ["desktop.credentials.dumate.v1"],
   "origins": ["https://www.dumate.cn", "https://dumate.baidu.com", "https://console.bce.baidu.com", "https://dumate-svc.baidu.com"],
   "memory_mib": 128,

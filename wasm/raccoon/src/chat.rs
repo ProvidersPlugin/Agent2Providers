@@ -40,9 +40,8 @@ fn open_stream(session: &session::Session, headers: Value, body: &Value) -> Resu
             headers = Some(current_headers);
             continue;
         }
-        return Err(errors::upstream(
-            reply.status,
-            &reply.value,
+        return Err(network::reply_error(
+            &reply,
             &[&session.credential.token, &session.credential.refresh],
         ));
     }

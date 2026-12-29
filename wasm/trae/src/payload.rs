@@ -75,6 +75,7 @@ impl Prepared {
         let mut out = serde_json::Map::new();
         out.insert("stream".to_string(), json!(true));
         out.insert("session_id".to_string(), json!(session));
+        out.insert("conversation_id".to_string(), json!(session));
         if let Some(fields) = obj.as_object_mut() {
             for key in SAMPLING_KEYS {
                 if fields.get(key).is_some_and(Value::is_number) {
@@ -189,6 +190,62 @@ impl Prepared {
         }
         Ok(&self.body)
     }
+
+    #[allow(dead_code)]
+    pub fn has_images(&self) -> bool {
+        self.has_images
+    }
+
+    #[allow(dead_code)]
+    pub fn messages(&self) -> &[Value] {
+        self.body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    #[allow(dead_code)]
+    pub fn tools(&self) -> Option<&[Value]> {
+        self.body
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    }
+
+    #[allow(dead_code)]
+    pub fn tool_choice(&self) -> Option<&Value> {
+        self.body.get("tool_choice")
+    }
+
+    #[allow(dead_code)]
+    pub fn asked_effort(&self) -> Option<&str> {
+        self.asked_effort.as_deref()
+    }
+
+    pub fn declared_tool_names(&self) -> HashSet<String> {
+        if let Some(choice) = self.tool_choice() {
+            let is_none = choice
+                .as_str()
+                .or_else(|| choice.get("type").and_then(Value::as_str))
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"));
+            if is_none {
+                return HashSet::new();
+            }
+        }
+        self.tools()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                item.pointer("/function/name")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
 }
 
 fn normalize_legacy_functions(obj: &mut Value) -> Result<(), Error> {
@@ -267,7 +324,11 @@ fn scan_and_normalize_text_parts(obj: &mut Value) -> bool {
             if part["type"] == "input_text" {
                 part["type"] = json!("text");
             }
-            if matches!(part["type"].as_str(), Some("image_url" | "input_image")) {
+            if matches!(
+                part["type"].as_str(),
+                Some("image_url" | "input_image" | "image")
+            ) || part.get("image_url").is_some_and(|v| !v.is_null())
+            {
                 has_images = true;
             }
         }

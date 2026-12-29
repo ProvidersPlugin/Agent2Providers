@@ -99,10 +99,15 @@ pub fn upstream(status: u16, payload: &Value, endpoint: ReadEndpoint) -> Error {
             format!("{}失败，未生成替代数据", endpoint.label()),
         )
     };
+    let detail = extract_detail(payload);
+    let suffix = detail
+        .as_deref()
+        .map(|text| format!("：{text}"))
+        .unwrap_or_default();
     let mut error = Error::http(
         http,
         format!(
-            "MonkeyCode {message}（上游 HTTP {status}，业务码 {}）",
+            "MonkeyCode {message}（上游 HTTP {status}，业务码 {}）{suffix}",
             upstream
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "缺失".into())
@@ -111,6 +116,36 @@ pub fn upstream(status: u16, payload: &Value, endpoint: ReadEndpoint) -> Error {
     .with_code(code);
     error.upstream_code = upstream;
     error
+}
+
+fn extract_detail(body: &Value) -> Option<String> {
+    let raw = [
+        body.get("message"),
+        body.get("msg"),
+        body.pointer("/error/message"),
+        body.pointer("/error/msg"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)?
+    .trim();
+    if raw.is_empty() || raw.contains("monkeycode_ai_session") {
+        return None;
+    }
+    let clean: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(512)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn provider_code(body: &Value) -> Option<&str> {
+    ["providerCode", "provider_code", "code"]
+        .into_iter()
+        .find_map(|key| body.get(key).and_then(Value::as_str))
+        .filter(|code| !code.is_empty())
 }
 
 pub fn report(error: &Error) -> Value {
@@ -136,45 +171,113 @@ pub fn classify(status: u16, body: &Value) -> Value {
         .as_i64()
         .or_else(|| body["upstream_code"].as_i64())
         .or_else(|| util::integer(body, "code"));
-    let blocked = body["code"]
-        .as_str()
-        .is_some_and(|code| code.ends_with("_not_connected"));
+    let pcode = provider_code(body);
+    let detail = extract_detail(body);
+    let blocked = pcode.is_some_and(|code| code.ends_with("_not_connected"));
     let (kind, http, message) = if blocked {
         (
             "fatal",
             400,
-            "MonkeyCode 当前输入不能由任务接口表达，请按提示调整",
+            detail.unwrap_or_else(|| "MonkeyCode 当前输入不能由任务接口表达，请按提示调整".into()),
         )
-    } else if upstream == Some(10811) || body["code"] == "monkeycode_task_busy" {
+    } else if upstream == Some(10811)
+        || matches!(pcode, Some("monkeycode_task_busy" | "monkeycode_intl_task_busy"))
+    {
         (
             "fatal",
             409,
-            "MonkeyCode 任务名额已占用，未枚举或停止其他任务",
+            detail.unwrap_or_else(|| "MonkeyCode 任务名额已占用（10811），请在官网停止或删除残留任务后重试".into()),
         )
-    } else if status == 401 || upstream == Some(401) || body["code"] == "monkeycode_session_expired"
+    } else if status == 401
+        || matches!(upstream, Some(401 | 40100))
+        || matches!(pcode, Some("monkeycode_session_expired" | "monkeycode_intl_session_invalid"))
     {
         (
             "token_expired",
             401,
-            "MonkeyCode 登录态无效或已过期，请重新登录后粘贴 Session",
+            detail.unwrap_or_else(|| "MonkeyCode 登录态无效或已过期，请重新登录后粘贴 Session".into()),
         )
-    } else if status == 429 || upstream == Some(429) {
+    } else if status == 429
+        || upstream == Some(429)
+        || matches!(pcode, Some("monkeycode_rate_limited" | "monkeycode_intl_rate_limited"))
+    {
         (
             "quota_limited",
             429,
-            "MonkeyCode 请求受限，请稍后重试；未确认恢复时间",
+            detail.unwrap_or_else(|| "MonkeyCode 请求受限，请稍后重试；未确认恢复时间".into()),
         )
     } else {
-        (
-            "fatal",
-            if (400..600).contains(&status) {
-                status
-            } else {
-                502
+        let http = if (400..600).contains(&status) {
+            status
+        } else {
+            502
+        };
+        let message = match detail {
+            Some(text) => match upstream {
+                Some(code) if !text.contains(&code.to_string()) => {
+                    format!("{text}（业务码 {code}）")
+                }
+                _ => text,
             },
-            "MonkeyCode 请求未完成，未生成替代数据",
-        )
+            None => match upstream {
+                Some(code) => format!("MonkeyCode 请求未完成（HTTP {http}，业务码 {code}）"),
+                None => format!("MonkeyCode 请求未完成（HTTP {http}），未生成替代数据"),
+            },
+        };
+        ("fatal", http, message)
     };
     json!({ "kind": kind, "status": http, "message": message,
         "upstream_code": upstream, "reset_at": null })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_preserves_specific_error_details_and_upstream_codes() {
+        let missing_image = classify(
+            400,
+            &json!({
+                "message": "账号没有可用的运行环境，请先在官网配置或在账号页填写镜像编号",
+                "code": null,
+                "providerCode": "monkeycode_image_missing",
+                "upstreamCode": null
+            }),
+        );
+        assert_eq!(missing_image["kind"], "fatal");
+        assert_eq!(missing_image["status"], 400);
+        assert!(missing_image["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("没有可用的运行环境")));
+
+        let busy = classify(
+            409,
+            &json!({
+                "message": "上游任务名额已占用（10811）：你已有一个正在运行的任务",
+                "code": 10811,
+                "providerCode": "monkeycode_task_busy",
+                "upstreamCode": 10811
+            }),
+        );
+        assert_eq!(busy["status"], 409);
+        assert_eq!(busy["upstream_code"], 10811);
+        assert!(busy["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("你已有一个正在运行的任务")));
+
+        let server_err = classify(
+            502,
+            &json!({
+                "message": "MonkeyCode 上游拒绝创建任务：服务器错误",
+                "code": 500,
+                "providerCode": "monkeycode_task_rejected",
+                "upstreamCode": 500
+            }),
+        );
+        assert_eq!(server_err["status"], 502);
+        assert!(server_err["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("服务器错误") && m.contains("500")));
+    }
 }

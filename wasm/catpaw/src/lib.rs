@@ -5,6 +5,7 @@
 
 mod account;
 mod balance;
+mod balance_notice;
 mod blocks;
 mod catalog;
 mod conversation;
@@ -35,7 +36,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_NO_USAGE_RETRY,
+        SEMANTIC_QUOTA_EXHAUSTED, SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::PROVIDER, "label": "CatPaw", "order": 25,
         "capabilities": {
             "chat": true, "stateful": true, "refresh": false, "model_refresh": true,
@@ -55,13 +59,25 @@ fn metadata() -> Value {
             "identifier": ["uid", "loginName"], "expiry": [], "long_lived": false, "claim": false },
         "migration_status": gates::status(),
         "default_models": models::fallback()["models"] });
-    attach(
+    let meta = attach(
         meta,
         vec![
+            class("balance", &[402], &[errors::BALANCE]),
             class("auth", &[401], &["catpaw_auth"]),
             class("bad_request", &[400], &["catpaw_invalid_request"]),
         ],
         vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(
+                SEMANTIC_RELOGIN_REQUIRED,
+                &["catpaw_auth", "catpaw_account_credentials"],
+            ),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &[errors::BALANCE]),
+            semantic(SEMANTIC_NO_USAGE_RETRY, &["catpaw_credentials_missing"]),
+        ],
     )
 }
 

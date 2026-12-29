@@ -2,7 +2,7 @@
 //! 每日积分是按天发放的余额，不能宣称每日清零；未知读数不写零。
 //! 上游 /points/v1/balance 受限(403等非401)时，回退读取 setting_info 的 available_points。
 
-use super::{config, credentials::Credential, network, session, util};
+use super::{config, credentials::Credential, errors, network, session, util};
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
 const COOLDOWN_KEY: &str = "points-balance:cooldown";
@@ -58,7 +58,7 @@ fn fetch_points(credential: &Credential) -> Result<(Value, bool, Option<String>)
                 if matches!(error.status, Some(401 | 409 | 503)) {
                     return Err(error);
                 }
-                if error.code.as_deref() == Some("raccoon_edge_403") {
+                if error.code.as_deref() == Some(errors::CODE_EDGE_403) {
                     let _ = sdk::session_put(COOLDOWN_KEY, json!(true), COOLDOWN_TTL_MS);
                 }
                 first_error = Some(error);

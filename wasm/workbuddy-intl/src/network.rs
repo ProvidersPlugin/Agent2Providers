@@ -25,6 +25,12 @@ impl Reply {
         }
         Ok(self.value.get("data").cloned().unwrap_or(Value::Null))
     }
+    pub fn checked_refresh(self, secrets: &[&str]) -> Result<Value> {
+        if !self.ok() {
+            return Err(errors::refresh_upstream(self.status, &self.value, secrets));
+        }
+        Ok(self.value.get("data").cloned().unwrap_or(Value::Null))
+    }
 }
 pub fn open(
     method: &str,
@@ -114,6 +120,44 @@ pub fn read(response: http::Response, max: usize) -> Result<Reply> {
     })?;
     Ok(Reply { status, value })
 }
+fn parse_refresh_body(status: u16, bytes: &[u8], secrets: &[&str]) -> Result<Reply> {
+    match serde_json::from_slice(bytes) {
+        Ok(value) => Ok(Reply { status, value }),
+        Err(_) => {
+            let text = String::from_utf8_lossy(bytes);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('<') {
+                let biz_code = trimmed.contains("12153").then_some(12153);
+                if errors::is_refresh_revoked_text(status, biz_code, trimmed) {
+                    let snippet: String = trimmed.chars().take(300).collect();
+                    let mut error = Error::http(
+                        401,
+                        errors::clean(&format!("上游返回 {status}：{snippet}"), secrets),
+                    )
+                    .with_code("refresh_token_expired");
+                    error.upstream_code = biz_code;
+                    return Err(error);
+                }
+            }
+            Err(Error::http(
+                if (400..600).contains(&status) {
+                    status
+                } else {
+                    502
+                },
+                "WorkBuddy未返回合法JSON",
+            ))
+        }
+    }
+}
+pub fn read_refresh(response: http::Response, max: usize, secrets: &[&str]) -> Result<Reply> {
+    let status = response.status;
+    let bytes = response.bytes(max).map_err(|mut e| {
+        e.message = "WorkBuddy响应读取失败或过大".into();
+        e
+    })?;
+    parse_refresh_body(status, &bytes, secrets)
+}
 pub fn raw(
     method: &str,
     origin: &str,
@@ -145,4 +189,32 @@ pub fn request(
     secrets: &[&str],
 ) -> Result<Value> {
     raw(method, origin, path, headers, body)?.checked(secrets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_refresh_body;
+
+    #[test]
+    fn plain_text_revoked_refresh_response_returns_refresh_token_expired() {
+        let raw = b"12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)";
+        let err = parse_refresh_body(401, raw, &["secret-tok"]).err().unwrap();
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.code.as_deref(), Some("refresh_token_expired"));
+        assert_eq!(err.upstream_code, Some(12153));
+        assert!(err.message.contains("refresh token revoked"));
+    }
+
+    #[test]
+    fn generic_non_json_401_keeps_invalid_json_error() {
+        let err = parse_refresh_body(401, b"Unauthorized", &[]).err().unwrap();
+        assert_eq!(err.status, Some(401));
+        assert_eq!(err.code, None);
+        assert_eq!(err.message, "WorkBuddy未返回合法JSON");
+
+        let html_err = parse_refresh_body(401, b"<html>invalid_grant revoked</html>", &[])
+            .err()
+            .unwrap();
+        assert_eq!(html_err.code, None);
+    }
 }

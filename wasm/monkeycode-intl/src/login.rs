@@ -138,8 +138,39 @@ pub fn start(params: &Value) -> Result<Value> {
     Ok(started)
 }
 
+fn normalize_callback(params: &Value) -> Result<Value> {
+    if let Some(cap) = sdk::webview_capture::try_parse(&params["source"]["payload"]) {
+        if cap.origin != endpoints::ORIGIN {
+            return Err(Error::http(400, "MonkeyCode 国际版登录回调来源不匹配"));
+        }
+        let mut session: Option<&str> = None;
+        let mut expires_at: Option<i64> = None;
+        for cookie in &cap.cookies {
+            if cookie.name != endpoints::SESSION_COOKIE || cookie.value.is_empty() {
+                continue;
+            }
+            if session.is_some_and(|prev| prev != cookie.value) {
+                return Err(Error::http(400, "MonkeyCode 国际版登录窗口出现多个不同的 Session，请重试"));
+            }
+            session = Some(&cookie.value);
+            expires_at = cookie.expiration_date.and_then(|secs| secs.checked_mul(1000));
+        }
+        let session = session
+            .ok_or_else(|| Error::http(400, "MonkeyCode 国际版登录回调缺少有效的 Session Cookie"))?;
+        let mut payload = json!({ "session": session });
+        if let Some(at) = expires_at {
+            payload["expiresAt"] = json!(at);
+        }
+        return account::normalize(&json!({
+            "provider": endpoints::ID,
+            "source": { "kind": "manual", "payload": payload }
+        }));
+    }
+    account::normalize(params)
+}
+
 pub fn callback(params: &Value) -> Result<Value> {
-    sdk::cookie_login::callback(endpoints::ID, params, account::normalize).and_then(|mut result| {
+    sdk::cookie_login::callback(endpoints::ID, params, normalize_callback).and_then(|mut result| {
         if result["account"]["secret"].is_object() {
             result["account"]["secret"]["source"] = json!("web");
             result["account"]["public"] = account::view(&result["account"]["secret"])?;

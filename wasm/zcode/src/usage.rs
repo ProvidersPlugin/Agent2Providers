@@ -7,24 +7,65 @@ fn has_wallets(value: &Value) -> bool {
         .is_some_and(|items| !items.is_empty())
 }
 
+fn fetch_monitor_with_pat(record: &mut Value) -> Result<Value> {
+    if account::pat_location(&record["secret"]).is_some()
+        && account::pat_expiring(&record["secret"], account::PAT_RENEW_LEAD_MS)
+    {
+        match account::refresh_pat_for_coding(false) {
+            Ok(_) => *record = account::record()?,
+            Err(error) => {
+                let hard_fail = matches!(
+                    error.code.as_deref(),
+                    Some("forbidden" | "refresh_token_expired" | "zcode_pat_disabled")
+                );
+                let current = account::access(&record["secret"]);
+                if hard_fail
+                    || current.is_empty()
+                    || !account::pat_expires_at(&record["secret"])
+                        .is_some_and(|exp| exp > agent2api_wasm_sdk::now())
+                {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    let access = account::access(&record["secret"]);
+    if access.is_empty() {
+        return Err(Error::http(400, "未配置编码套餐访问凭据"));
+    }
+    match usage_monitor::fetch(&access) {
+        Ok(value) => Ok(value),
+        Err(error)
+            if error.status == Some(401)
+                && error.code.as_deref() != Some("forbidden")
+                && account::pat_location(&record["secret"]).is_some() =>
+        {
+            let refreshed = account::refresh_pat_for_coding(true)?;
+            *record = account::record()?;
+            usage_monitor::fetch(&refreshed)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn query() -> Result<Value> {
     let mut record = account::record()?;
     let jwt = account::jwt(&record["secret"]);
-    let access = account::access(&record["secret"]);
+    let has_coding = !account::access(&record["secret"]).is_empty()
+        || account::pat_location(&record["secret"]).is_some();
     let mut failures = Vec::new();
     if !jwt.is_empty() {
         record = account::with_device()?;
-        let current_access = account::access(&record["secret"]);
-        if current_access != access || account::jwt(&record["secret"]) != jwt {
+        if account::jwt(&record["secret"]) != jwt {
             return Err(Error::http(409, "ZCode 账号凭据已变化，请重新查询用量"));
         }
         match usage_billing::fetch(&record) {
             Ok(mut billing) => {
                 if account::plan(&record["secret"]) == account::CODING
                     && !has_wallets(&billing)
-                    && !access.is_empty()
+                    && has_coding
                 {
-                    match usage_monitor::fetch(&access) {
+                    match fetch_monitor_with_pat(&mut record) {
                         Ok(monitor) if has_wallets(&monitor) => {
                             billing["wallets"] = monitor["wallets"].clone();
                             billing["availableView"] = monitor["availableView"].clone();
@@ -49,8 +90,8 @@ pub fn query() -> Result<Value> {
             Err(error) => failures.push(error),
         }
     }
-    if account::plan(&record["secret"]) == account::CODING && !access.is_empty() {
-        match usage_monitor::fetch(&access) {
+    if account::plan(&record["secret"]) == account::CODING && has_coding {
+        match fetch_monitor_with_pat(&mut record) {
             Ok(value) => {
                 account::require_current(&record)?;
                 return Ok(with_credits(value));

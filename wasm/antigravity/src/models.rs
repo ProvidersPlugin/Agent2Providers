@@ -35,7 +35,11 @@ fn cached(state: &Snapshot, secret: &Value, fresh: bool) -> Option<(Vec<Value>, 
     let models = catalog_shape::collapse_cached_entries(
         models
             .into_iter()
-            .filter(|m| !m["id"].as_str().is_some_and(catalog_shape::image))
+            .filter(|m| {
+                !m["id"]
+                    .as_str()
+                    .is_some_and(|id| catalog_shape::image(id) || catalog_shape::is_orchestrator(id))
+            })
             .collect(),
     );
     Some((models, at))
@@ -48,7 +52,11 @@ pub fn list(params: &Value) -> Result<Value> {
             if let Some(models) = shared["models"].as_array().cloned() {
                 let filtered: Vec<Value> = models
                     .into_iter()
-                    .filter(|m| !m["id"].as_str().is_some_and(catalog_shape::image))
+                    .filter(|m| {
+                        !m["id"].as_str().is_some_and(|id| {
+                            catalog_shape::image(id) || catalog_shape::is_orchestrator(id)
+                        })
+                    })
                     .collect();
                 shared["models"] = json!(catalog_shape::collapse_cached_entries(filtered));
             }

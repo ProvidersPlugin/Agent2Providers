@@ -3,8 +3,14 @@
 //! 手工导入与旧账号保持；claims没有新手端点证据。
 
 mod account;
+mod agent_v3;
+mod agent_v3_crypto;
+mod agent_v3_stream;
+mod agent_v3_tools;
+mod callback;
 mod catalog;
 mod chat;
+mod chat_channels;
 mod checkin;
 mod client;
 mod credentials;
@@ -15,22 +21,31 @@ mod events;
 mod headers;
 mod i18n;
 mod login;
-mod login_stage;
+mod media;
 mod models;
+mod oauth;
 mod payload;
 mod profile;
 mod refresh;
 mod stream;
+mod text_tools;
+mod text_tools_parse;
 mod usage;
 mod usage_packs;
 mod util;
+mod v5;
+mod v5_stream;
+mod v5_tools;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 pub const PROVIDER_ID: &str = "trae";
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, class_scoped, rule, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": PROVIDER_ID, "label": "Trae", "order": 26,
         "capabilities": { "chat": true, "stateful": true, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": true, "claims": false, "web_login": true, "sse_model_rewrite": false,
@@ -43,7 +58,7 @@ fn metadata() -> Value {
         "checkin": { "description": "Trae每日积分签到，领取后用账号原设备回查确认；被拒绝或未确认时不记成功", "daily": true, "modes": ["checkin"] },
         "refusal_finishes": ["content_filter"], "refusal_markers": [],
         "default_models": [] });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("quota", &[429], &["trae_plan_limit"]),
@@ -51,10 +66,22 @@ fn metadata() -> Value {
             class("auth", &[401], &["trae_session_expired"]),
             class("content", &[], &["trae_content_blocked"]),
             class("unsupported", &[400], &["trae_route_capability"]),
+            class_scoped("unsupported", &[403], &["trae_access_rejected"], "account"),
         ],
         vec![
             rule("trae_plan", "套餐或模型额度耗尽", "当前套餐或模型额度不足时冷却该对象并切换可用账号。", "quota", &[], "trae_plan_limit", "switch_account", "fixed", 1800, true, 7200, "model"),
             rule("trae_route_capability", "当前模型能力不支持", "当前账号目录下该模型不支持所需能力（如图片输入）；允许尝试其他兼容提供商，但不对 Trae 整家降权或冷却。", "unsupported", &[400], "trae_route_capability", "switch_provider", "none", 60, false, 60, "model"),
+            rule("trae_access_rejected", "上游拒绝访问（403 / 4011）", "当前账号触发上游访问拒绝或网关风控拦截时，冷却该账号并立即切换其他可用账号。", "unsupported", &[403], "trae_access_rejected", "switch_account", "fixed", 300, true, 1800, "account"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(
+                SEMANTIC_RELOGIN_REQUIRED,
+                &["trae_session_expired", "trae_device_rejected"],
+            ),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["trae_plan_limit"]),
         ],
     )
 }

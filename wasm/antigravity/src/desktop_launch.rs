@@ -80,10 +80,16 @@ pub fn prepare() -> Result<Value> {
             "id_token": if id_token.is_empty() { Value::Null } else { json!(id_token) },
             "id_token_email": if email.is_empty() { Value::Null } else { json!(email) },
         });
-        vec![Change {
-            resource: "oauth".into(),
-            value: payload,
-        }]
+        vec![
+            Change {
+                resource: "oauth".into(),
+                value: payload,
+            },
+            Change {
+                resource: "unified_session".into(),
+                value: Value::Bool(false),
+            },
+        ]
     } else if matches!(client, "classic" | "cli") {
         let expiry = chrono::DateTime::from_timestamp_millis(expires)
             .ok_or_else(|| Error::new("账号凭证有效期无效"))?
@@ -102,10 +108,20 @@ pub fn prepare() -> Result<Value> {
                 }
             }
         }
-        vec![Change {
-            resource: "oauth".into(),
-            value: payload,
-        }]
+        vec![
+            Change {
+                resource: "oauth".into(),
+                value: payload,
+            },
+            Change {
+                resource: "unified_session".into(),
+                value: Value::Bool(false),
+            },
+            Change {
+                resource: "unified_oauth".into(),
+                value: Value::Null,
+            },
+        ]
     } else {
         let previous = launch::existing("state")?;
         let value = protobuf::state(

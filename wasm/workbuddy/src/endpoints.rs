@@ -11,8 +11,12 @@ pub const COS: &str = "https://acc-1258344699.cos.accelerate.myqcloud.com";
 pub const STATIC: &str = "https://static.workbuddy.cn";
 pub const HELPER: &str = "desktop.credentials.workbuddy.v1";
 pub const AUTH: &str = "/v2/plugin";
-pub const VERSION: &str = "5.9.3";
-pub const UA: &str = "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0";
+pub const VERSION: &str = "5.13.1";
+pub const UA: &str = "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0";
+pub const CLI_ORIGIN: &str = CHAT;
+pub const CLI_DOMAIN: &str = "copilot.tencent.com";
+pub const CLI_VERSION: &str = "2.191.3";
+pub const CLI_UA: &str = "CLI/2.191.3 CodeBuddy/2.191.3";
 pub const MAX_CREDENTIALS: usize = 256 * 1024;
 
 // 宿主在唯一对话投递前检查固定官方入口；地址候选不改变域名、TLS或原代理出口。
@@ -26,11 +30,16 @@ pub fn network_policy() -> Value {
 }
 
 pub fn endpoint(secret: &Value) -> Result<String> {
+    let default_origin = if super::account::is_cli(secret) {
+        CLI_ORIGIN
+    } else {
+        ORIGIN
+    };
     let raw = secret["endpoint"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(ORIGIN);
+        .unwrap_or(default_origin);
     let parsed =
         url::Url::parse(raw).map_err(|_| Error::http(400, "WorkBuddy 国内账号端点无效"))?;
     let origin = parsed.origin().ascii_serialization();
@@ -48,6 +57,14 @@ pub fn endpoint(secret: &Value) -> Result<String> {
         ));
     }
     Ok(origin)
+}
+pub fn billing_origin(secret: &Value) -> Result<String> {
+    let origin = endpoint(secret)?;
+    if super::account::is_cli(secret) && origin == CHAT {
+        Ok(BILL.to_string())
+    } else {
+        Ok(origin)
+    }
 }
 pub fn url(origin: &str, path: &str) -> Result<String> {
     if ![ORIGIN, CHAT, BILL, BACKUP, COS, STATIC].contains(&origin)

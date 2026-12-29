@@ -140,7 +140,7 @@ impl LoginContext {
             login_trace_id: uuid_v4()?,
             code_verifier,
             code_challenge,
-            device_id: random_digits(16)?,
+            device_id: random_device_id()?,
             machine_id: uuid_v4()?,
             callback_url: format!("http://127.0.0.1:{port}{CALLBACK_PATH}"),
             variant: variant.to_string(),
@@ -179,11 +179,31 @@ pub fn uuid_v4() -> Result<String, String> {
     ))
 }
 
+/// Trae CN 上游对 `X-Device-Id` 的合法上界为 `2^52 - 2`（超过会被直接返回 4011）。
+pub const DEVICE_ID_MIN: u64 = 1_000_000_000_000_000;
+pub const DEVICE_ID_MAX: u64 = 4_503_599_627_370_494;
+
 /// 纯数字的 `device_id`（官方客户端给的是 16 位数字串）。
+#[allow(dead_code)]
 pub fn random_digits(length: usize) -> Result<String, String> {
     let mut bytes = vec![0u8; length];
     getrandom::getrandom(&mut bytes).map_err(|_| "随机源不可用".to_string())?;
     Ok(bytes.iter().map(|byte| ((byte % 10) + b'0') as char).collect())
+}
+
+/// 生成 16 位纯十进制设备号，严格落在 `[10^15, 2^52 - 2]` 合法范围内。
+pub fn random_device_id() -> Result<String, String> {
+    let span = DEVICE_ID_MAX - DEVICE_ID_MIN + 1;
+    let limit = u64::MAX - (u64::MAX % span);
+    for _ in 0..16 {
+        let mut bytes = [0u8; 8];
+        getrandom::getrandom(&mut bytes).map_err(|_| "随机源不可用".to_string())?;
+        let raw = u64::from_be_bytes(bytes);
+        if raw < limit {
+            return Ok((DEVICE_ID_MIN + (raw % span)).to_string());
+        }
+    }
+    Err("无法生成合法设备标识".to_string())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -598,5 +618,21 @@ pub fn extract_login_host(body: &str) -> Option<String> {
 #[allow(dead_code)]
 pub fn client_version() -> &'static str {
     IDE_VERSION_CODE
+}
+
+#[cfg(test)]
+mod device_id_tests {
+    use super::*;
+
+    #[test]
+    fn random_device_id_stays_within_cn_valid_range() {
+        for _ in 0..128 {
+            let id = random_device_id().expect("应生成合法设备号");
+            assert_eq!(id.len(), 16);
+            assert!(id.bytes().all(|b| b.is_ascii_digit()));
+            let value: u64 = id.parse().expect("应为纯十进制数字");
+            assert!((DEVICE_ID_MIN..=DEVICE_ID_MAX).contains(&value));
+        }
+    }
 }
 

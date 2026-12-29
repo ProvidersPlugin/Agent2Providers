@@ -18,12 +18,14 @@ pub const LEGACY_SUFFIX: &str = "-solo";
 pub const LEGACY_MAX_SUFFIX: &str = "-solo-max";
 /// 新 Max 变体后缀：`<config>-max`。基础模型保持 dev 档，Max 必须显式选择。
 pub const MAX_SUFFIX: &str = "-max";
-pub const CHAT_FUNCTIONS: [&str; 7] = [
+pub const CHAT_FUNCTIONS: [&str; 9] = [
     "chat_v3",
     "solo_work_lite",
     "solo_agent",
     "solo_agent_lite",
     "solo_coder",
+    "builder_v3",
+    "builder",
     "solo_work_remote",
     "solo_agent_remote",
 ];
@@ -38,6 +40,8 @@ pub struct Route {
     #[serde(default)]
     pub supports_images: Option<bool>,
     pub reasoning: Vec<String>,
+    #[serde(default)]
+    pub ide_client: bool,
 }
 
 impl Route {
@@ -252,9 +256,10 @@ pub fn parse(groups: &[Value]) -> Catalog {
         // `<id>-max`，只有显式选它才走 Max 路由。旧 `<id>-solo-max` 仍由
         // `legacy_max_routes` 解析。
         let max_id = format!("{id}{MAX_SUFFIX}");
-        let taken = groups
-            .iter()
-            .any(|other| other.config_name.eq_ignore_ascii_case(&max_id));
+        let taken = groups.iter().any(|other| {
+            other.config_name.eq_ignore_ascii_case(&max_id)
+                && other.readings.iter().any(|(_, entry)| is_selectable(entry))
+        });
         if !taken {
             let route = &max_routes[0];
             let mut max = item;
@@ -375,6 +380,12 @@ fn is_selectable(entry: &Value) -> bool {
                 | "title_generation"
                 | "input_optimization"
                 | "laziness_detection"
+                | "glm-4.6-auto"
+                | "minimax-m2-auto"
+                | "minimax-m2.1-auto"
+                | "browser_use_subagent"
+                | "explore_sub_agent_v2"
+                | "sagitta"
         )
     {
         return false;
@@ -434,6 +445,10 @@ fn route_for(
             })
             .map(reasoning_levels)
             .unwrap_or_else(|| reasoning_levels(entry)),
+        ide_client: entry
+            .get("__ide_client")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -686,5 +701,43 @@ mod tests {
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0]["supportsReasoning"], json!(false));
         assert_eq!(catalog.models[0]["reasoningEffortLevels"], json!([]));
+    }
+
+    #[test]
+    fn unselectable_custom_model_does_not_shadow_official_max_variant() {
+        let groups = vec![json!({
+            "function": "solo_agent",
+            "config_info_list": [
+                {
+                    "config_name": "glm-5.3-flash",
+                    "display_config": { "display_name": "GLM-5.3-Flash" },
+                    "context_window_tokens": { "dev": 200000, "max": 1000000 },
+                    "model_detail_list": [
+                        { "model_name": "glm-5.3-flash__dev", "max_tokens": 16000 },
+                        { "model_name": "glm-5.3-flash__max", "max_tokens": 32000 }
+                    ]
+                },
+                {
+                    "config_name": "glm-5.3-flash-max",
+                    "config_source": 3,
+                    "display_config": { "display_name": "GLM-5.3-Flash-Max", "is_custom_model": true },
+                    "model_detail_list": [
+                        { "model_name": "glm-5.3-flash-max__dev", "max_tokens": 8192 }
+                    ]
+                }
+            ]
+        })];
+        let catalog = parse(&groups);
+        let ids: Vec<&str> = catalog
+            .models
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["glm-5.3-flash", "glm-5.3-flash-max"]);
+        assert!(catalog.routes.contains_key("glm-5.3-flash-max"));
+        assert_eq!(
+            catalog.routes["glm-5.3-flash-max"][0].model_name.as_deref(),
+            Some("glm-5.3-flash__max")
+        );
     }
 }

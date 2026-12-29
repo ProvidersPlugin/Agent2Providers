@@ -234,6 +234,7 @@ impl Snapshot {
                 choice,
                 tools::ToolChoice::Required | tools::ToolChoice::Function(_)
             )
+            && !crate::balance_notice::is_notice(&self.text, &self.reasoning, false)
         {
             return Err(errors::protocol(
                 "CatPaw 上游已结束但未满足本次工具调用要求",

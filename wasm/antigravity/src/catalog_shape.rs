@@ -43,9 +43,25 @@ pub fn is_disabled(id: &str, info: &Value) -> bool {
         || lower.ends_with("_disabled")
 }
 
+pub fn is_orchestrator(id: &str) -> bool {
+    id.trim().to_ascii_lowercase().contains("orchestrator")
+}
+
+pub fn orchestrator_planner(id: &str) -> &'static str {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.contains("argon") || lower.contains("g1-pro") {
+        "gemini-4-argon"
+    } else if lower.contains("neon") {
+        "gemini-4-neon"
+    } else {
+        "gemini-4-carbon"
+    }
+}
+
 pub fn offered(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
-    id.starts_with("gemini-") || id.starts_with("claude-") || id.starts_with("gpt-oss-")
+    !is_orchestrator(&id)
+        && (id.starts_with("gemini-") || id.starts_with("claude-") || id.starts_with("gpt-oss-"))
 }
 
 pub fn claude(id: &str) -> bool {
@@ -410,4 +426,26 @@ pub fn entry(list: &[Value], id: &str) -> Option<Value> {
     list.iter()
         .find(|row| row["id"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(&wire)))
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_orchestrator_models_and_maps_planners() {
+        let parsed = parse(&json!({
+            "models": [
+                { "id": "gemini-4-neon", "displayName": "Gemini 4 Neon" },
+                { "id": "gemini-pro-orchestrator", "displayName": "Orchestrator (Carbon)" },
+                { "id": "gemini-pro-orchestrator-neon", "displayName": "Orchestrator (Neon)" },
+                { "id": "gemini-pro-orchestrator-argon", "displayName": "Orchestrator (Argon)" }
+            ]
+        }));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["id"], "gemini-4-neon");
+        assert_eq!(orchestrator_planner("gemini-pro-orchestrator-neon"), "gemini-4-neon");
+        assert_eq!(orchestrator_planner("gemini-pro-orchestrator-argon"), "gemini-4-argon");
+        assert_eq!(orchestrator_planner("gemini-pro-orchestrator"), "gemini-4-carbon");
+    }
 }

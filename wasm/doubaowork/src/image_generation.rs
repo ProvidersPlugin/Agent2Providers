@@ -20,7 +20,6 @@ pub fn generate(params: &Value) -> Result<Value> {
         "image",
         "mask",
         "input_fidelity",
-        "quality",
         "style",
         "background",
         "moderation",
@@ -70,6 +69,7 @@ pub fn generate(params: &Value) -> Result<Value> {
         Vec::new(),
         &json!({}),
         true,
+        None,
     )?;
     let mut decoder = Decoder::default();
     chat::consume(

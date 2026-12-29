@@ -94,13 +94,21 @@ async fn get_personal_usage(
     } else {
         "free"
     };
+    let is_paid_plan = matches!(edition, "flagship" | "advanced" | "youth" | "pro");
+    let subscription_expire = active.and_then(|item| {
+        if is_paid_plan {
+            item.get("planExpireAt").or_else(|| item.get("expireAt"))
+        } else {
+            item.get("expireAt")
+        }
+    });
     Ok(json!({
         "kind": "personal", "editionType": edition, "isPro": pro.is_some(),
         "isTrial": trial.is_some() && pro.is_none() && advanced.is_none() && flagship.is_none() && youth.is_none(),
         "planName": active.and_then(|item| item.get("name")).and_then(Value::as_str).unwrap_or(""),
         "packageCode": active.and_then(|item| item.get("packageCode")),
         "usageTotal": total.map(js_int_string), "usageLeft": left.map(js_int_string), "usageUsed": used.map(js_int_string),
-        "expireAt": active.and_then(|item| item.get("expireAt")),
+        "expireAt": subscription_expire,
         "refreshAt": active.and_then(|item| item.get("refreshAt")),
         "autoRenew": active.and_then(|item| item.get("autoRenew")).and_then(Value::as_bool).unwrap_or(false),
         "resources": packs,
@@ -142,23 +150,36 @@ fn resource_of(item: &Value) -> Value {
     }
     let start = billing_time(item.get("DeductionStartTime"))
         .or_else(|| billing_time(item.get("CycleStartTime")));
+    let declared_expire = billing_time(item.get("DeductionEndTime"))
+        .or_else(|| billing_time(item.get("ExpiredTime")))
+        .or_else(|| billing_time(item.get("PackageEndTime")));
+    let cycle_end = billing_time(item.get("CycleEndTime"));
+    // `DeductionEndTime` 对体验版/试用类包是「发放 + 99 个月」的账期上限哨兵，
+    // 对包年/多周期付费套餐则是整个订阅截止时间；而当期积分都在 `CycleEndTime`
+    // 到期清零，因此单份积分包有效期取较小值，另保留 `planExpireAt` 供付费套餐汇总使用。
     let expire = if daily {
-        billing_time(item.get("CycleEndTime"))
+        cycle_end
     } else {
-        billing_time(item.get("DeductionEndTime"))
-            .or_else(|| billing_time(item.get("ExpiredTime")))
-            .or_else(|| billing_time(item.get("PackageEndTime")))
-            .or_else(|| billing_time(item.get("CycleEndTime")))
+        match (declared_expire, cycle_end) {
+            (Some(declared), Some(cycle)) => Some(declared.min(cycle)),
+            (declared, cycle) => declared.or(cycle),
+        }
+    };
+    let plan_expire = if daily {
+        cycle_end
+    } else {
+        declared_expire.or(cycle_end)
     };
     let refresh = if daily {
         None
     } else {
-        billing_time(item.get("CycleEndTime")).map(|time| time.saturating_add(1000))
+        cycle_end.map(|time| time.saturating_add(1000))
     };
     for (key, value) in [
         ("startAt", start),
         ("createAt", billing_time(item.get("CreateTime"))),
         ("expireAt", expire),
+        ("planExpireAt", plan_expire),
         ("refreshAt", refresh),
     ] {
         if let Some(value) = value {

@@ -26,11 +26,17 @@ sdk::export_provider!(handle);
 pub const ID: &str = "loomy";
 pub const ACCOUNT_BASE: &str = "https://account.xfinfr.com";
 pub const INTEGRATION_BASE: &str = "https://loomyad.xunfei.cn";
+pub const WORKSPACE_BASE: &str = "https://loomy.xunfei.cn";
 pub const MODEL_BASE: &str = "https://loomyad.xunfei.cn/api/v1";
-pub const CLIENT_VERSION: &str = "0.9.39";
+pub const CLIENT_VERSION: &str = "2.0.0";
+pub const CLIENT_IDENTITY: &str = "loomy-desktop/2.0.0";
+pub const KERNEL_IDENTITY: &str = "pi/1.4.0";
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_SERVICE_RESTRICTED,
+    };
     let meta = json!({
         "id": ID, "label": "Loomy", "order": 5,
         "capabilities": {
@@ -42,11 +48,11 @@ fn metadata() -> Value {
         },
         "login_methods": [{ "kind": "sms", "hint": "填写手机号，再输入 6 位短信验证码" }],
         "account_features": { "usage": true, "credit_detail": true, "identifier": ["uid"], "expiry": [] },
-        "checkin": { "description": "每天替账号刷新首次登录积分，不在查询时自动领取",
+        "checkin": { "description": "每天检查并领取 Loomy 每日签到积分，不在查询时自动领取",
             "daily": true, "modes": ["checkin"], "onboarding": true },
         "default_models": []
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("balance", &[402], &["loomy_balance"]),
@@ -69,6 +75,14 @@ fn metadata() -> Value {
             86400,
             "account",
         )],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["loomy_authentication"]),
+            semantic(SEMANTIC_SERVICE_RESTRICTED, &["loomy_account_disabled"]),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["loomy_balance"]),
+        ],
     )
 }
 

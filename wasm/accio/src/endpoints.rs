@@ -19,4 +19,4 @@ pub const TENANT: &str = "accio-agent";
 pub const IAI_TAG: &str = "phoenix-desktop";
 pub const VERSION: &str = "0.34.4";
 pub const APP_KEY: &str = "OneChat";
-pub const USER_AGENT: &str = "agent2api-accio/3.3.0";
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";

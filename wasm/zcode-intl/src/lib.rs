@@ -1,5 +1,5 @@
 //! 独立 ZCode 国际版：只拥有 zcode-intl 身份，不携带国内账号/设置/目录命名空间。
-//! 在线目录来自官方公开客户端配置；无自动续期，通用 Anthropic 转换由受控 SDK 承担。
+//! 在线目录来自官方公开客户端配置；ZCode 4.0 项目访问令牌（PAT）支持临期自动续换，通用 Anthropic 转换由受控 SDK 承担。
 //! 有意不要求 accounts.identity.v1：旧版没有 userId 的手动凭据仍可由宿主去重。
 
 mod account;
@@ -34,9 +34,12 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class, rule};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_NO_USAGE_RETRY,
+        SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_SERVICE_RESTRICTED,
+    };
     let meta = json!({ "id": network::PROVIDER, "label": "ZCode 国际版", "order": 14,
-        "capabilities": { "chat": true, "stateful": false, "refresh": false,
+        "capabilities": { "chat": true, "stateful": false, "refresh": true,
             "model_refresh": true, "usage": true, "checkin": false, "claims": true,
             "web_login": true, "sse_model_rewrite": true, "refresh_uses_account": true,
             "supports_default_model": false, "env_credentials": false },
@@ -50,7 +53,7 @@ fn metadata() -> Value {
         "default_models": models::list(), "settings_schema": config::schema(),
         "settings_group": { "label": "ZCode 国际版" }
     });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("rate_limit", &[429], &["1302", "1303", "3008", "3009"]),
@@ -62,6 +65,14 @@ fn metadata() -> Value {
         vec![
             rule("zcode_captcha_3007", "上游人机验证（3007）", "触发官方人机验证时先冷却当前账号并切换其他可用账号。", "auth", &[], "3007", "switch_account", "fixed", 900, true, 3600, "account"),
             rule("zcode_risk_3012", "上游风控拒绝（3012）", "触发风控提示时冷却当前账号并切换其他账号，不反复重试同一账号。", "auth", &[], "3012", "switch_account", "fixed", 1800, true, 7200, "account"),
+        ],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["refresh_token_expired"]),
+            semantic(SEMANTIC_SERVICE_RESTRICTED, &["zcode_pat_disabled"]),
+            semantic(SEMANTIC_NO_USAGE_RETRY, &["usage_not_configured"]),
         ],
     )
 }
@@ -79,12 +90,11 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             &params["secret"]
         )?))),
         "token.ensure" => account::ensure().map(|token| json!(token)),
-        "token.expiring" => Ok(json!(false)),
-        "token.refresh" => Err(Error::http(
-            401,
-            "ZCode 国际版登录态不能自动续期，请重新登录该账号",
-        )
-        .with_code("unsupported")),
+        "token.expiring" => Ok(json!(account::expiring_within(
+            &account::record()?["secret"],
+            sdk::expiring_lead(&params, account::PAT_RENEW_LEAD_MS),
+        ))),
+        "token.refresh" => account::refresh_pat().map(|token| json!(token)),
         "login.start" => login::start(&params),
         "login.poll" => login::poll(&params),
         "login.cancel" => login::cancel(),

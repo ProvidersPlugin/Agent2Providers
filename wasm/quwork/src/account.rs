@@ -142,6 +142,19 @@ fn parse_inner(value: &Value, depth: usize) -> Result<Value> {
             parsed[key] = json!(value);
         }
     }
+    let raw_origin = text(
+        &input,
+        &["baseURL", "baseUrl", "base_url", "modelOrigin", "model_origin"],
+    );
+    if !raw_origin.is_empty() {
+        let origin = endpoints::model_origin(&raw_origin).ok_or_else(|| {
+            Error::http(
+                400,
+                "QuWork baseURL 仅支持已核对的官方模型地址（https://llm.quwork.cn/v1 或 https://qurwork-llm.rrzu.com/v1）",
+            )
+        })?;
+        parsed["modelOrigin"] = json!(origin);
+    }
     if text(&parsed, &["llmToken"]).is_empty() {
         return Err(Error::http(
             400,
@@ -329,4 +342,42 @@ pub fn normalize(params: &Value) -> Result<Value> {
         }
     }
     normalized(secret, params["name"].as_str(), local)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_accepts_whitelisted_base_url_override() {
+        let parsed = parse(&json!({
+            "llmToken": "sk-test-token",
+            "baseURL": "https://qurwork-llm.rrzu.com/v1/"
+        }))
+        .expect("should parse valid baseURL");
+        assert_eq!(parsed["modelOrigin"], endpoints::LEGACY_MODEL);
+
+        let parsed_short = parse(&json!({
+            "llmToken": "sk-test-token",
+            "modelOrigin": "https://qurwork-llm.rrzu.com"
+        }))
+        .expect("should normalize origin without /v1");
+        assert_eq!(parsed_short["modelOrigin"], endpoints::LEGACY_MODEL);
+    }
+
+    #[test]
+    fn parse_rejects_unwhitelisted_base_url() {
+        let err = parse(&json!({
+            "llmToken": "sk-test-token",
+            "baseURL": "https://evil.example.com/v1"
+        }))
+        .expect_err("should reject unknown baseURL");
+        assert_eq!(err.status, Some(400));
+    }
+
+    #[test]
+    fn parse_preserves_default_behavior_without_base_url() {
+        let parsed = parse(&json!({ "llmToken": "sk-test-token" })).expect("should parse");
+        assert!(parsed.get("modelOrigin").is_none());
+    }
 }

@@ -30,27 +30,14 @@ pub(super) fn prepare(params: &Value) -> Result<Prepared> {
     }
     let body = params["body"]
         .as_object()
-        .ok_or_else(|| invalid("国内文本对话请求必须是JSON对象"))?;
+        .ok_or_else(|| invalid("文本对话请求必须是JSON对象"))?;
     if let Some(format) = body.get("response_format").filter(|value| !value.is_null()) {
         if format["type"] != "text" {
             return Err(unmigrated("上游任务接口不提供强制结构化输出"));
         }
     }
-    for key in [
-        "temperature",
-        "top_p",
-        "stop",
-        "logprobs",
-        "seed",
-        "frequency_penalty",
-        "presence_penalty",
-        "max_tokens",
-        "max_completion_tokens",
-    ] {
-        if body.get(key).is_some_and(|value| !value.is_null()) {
-            return Err(unmigrated("上游任务接口不提供采样及停止参数"));
-        }
-    }
+    // 上游任务接口不接收温度、最大输出长度等采样参数；与其它任务式提供商一致忽略这些常见客户端字段，
+    // 避免 Anthropic / OpenAI 客户端或模型测试因携带 max_tokens / temperature 直接 400 失败。
     if body.get("n").is_some_and(|value| value.as_u64() != Some(1)) {
         return Err(invalid("任务接口一次只能生成一个回答"));
     }
@@ -190,7 +177,7 @@ pub(super) fn prepare(params: &Value) -> Result<Prepared> {
         "resource": { "core": 1, "memory": 1073741824u64, "life": 3600 },
         "repo": { "repo_url": "", "branch": "master", "repo_filename": "", "zip_url": "" },
     });
-    if let Some(system) = system {
+    if let Some(system) = system.as_deref().filter(|text| !text.trim().is_empty()) {
         fixed["system_prompt"] = json!(system);
     }
     let body = encode(&fixed)?;

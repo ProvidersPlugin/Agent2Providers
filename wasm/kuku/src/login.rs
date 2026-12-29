@@ -64,8 +64,106 @@ pub fn start(params: &Value) -> Result<Value> {
     Ok(value)
 }
 
+fn cookie_rank(name: &str, domain: &str) -> u8 {
+    let domain = domain.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+    match name {
+        "PTOKEN" | "PTOKEN_BFESS" | "PASS_STOKEN" => match domain.as_str() {
+            "passport.baidu.com" => 5,
+            "wappass.baidu.com" => 4,
+            "baidu.com" => 3,
+            "kuku.baidu.com" => 2,
+            _ => 1,
+        },
+        "BDUSS" | "BDUSS_BFESS" => match domain.as_str() {
+            "baidu.com" => 5,
+            "kuku.baidu.com" => 4,
+            "passport.baidu.com" => 3,
+            "wappass.baidu.com" => 2,
+            _ => 1,
+        },
+        _ => match domain.as_str() {
+            "kuku.baidu.com" => 5,
+            "baidu.com" => 4,
+            "passport.baidu.com" => 3,
+            "wappass.baidu.com" => 2,
+            _ => 1,
+        },
+    }
+}
+
+fn capture_cookie_header(cap: &sdk::webview_capture::CapturePayload) -> Result<String> {
+    const ALLOWED: &[&str] = &[
+        "BDUSS", "BDUSS_BFESS", "STOKEN", "PTOKEN", "PTOKEN_BFESS",
+        "BAIDUID", "BAIDUID_BFESS", "PANPSC", "BIDUPSID", "PSTM", "PASS_STOKEN",
+    ];
+    struct Candidate<'a> {
+        name: &'static str,
+        value: &'a str,
+        rank: u8,
+        expires: i64,
+    }
+    let mut selected: Vec<Candidate<'_>> = Vec::new();
+    for cookie in &cap.cookies {
+        let domain = cookie.domain.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+        if domain != "baidu.com" && !domain.ends_with(".baidu.com") {
+            continue;
+        }
+        let Some(name) = ALLOWED.iter().copied().find(|allowed| cookie.name.eq_ignore_ascii_case(allowed)) else {
+            continue;
+        };
+        if !matches!(cookie.path.as_str(), "/" | "") {
+            continue;
+        }
+        if cookie.value.is_empty()
+            || cookie.value.len() > 8192
+            || !cookie.value.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b';')
+        {
+            continue;
+        }
+        let rank = cookie_rank(name, &domain);
+        let expires = cookie.expiration_date.unwrap_or(0);
+        if let Some(existing) = selected.iter_mut().find(|entry| entry.name == name) {
+            if (rank, expires) > (existing.rank, existing.expires) {
+                *existing = Candidate { name, value: &cookie.value, rank, expires };
+            }
+        } else {
+            selected.push(Candidate { name, value: &cookie.value, rank, expires });
+        }
+    }
+    selected.sort_unstable_by_key(|entry| entry.name);
+    let has_bduss = selected
+        .iter()
+        .any(|entry| matches!(entry.name, "BDUSS" | "BDUSS_BFESS") && entry.value.len() >= 8);
+    if !has_bduss {
+        return Err(Error::http(400, "库库登录回调缺少有效的 BDUSS"));
+    }
+    let header = selected
+        .iter()
+        .map(|entry| format!("{}={}", entry.name, entry.value))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if header.len() > 64 * 1024 {
+        return Err(Error::http(400, "库库登录回调 Cookie 过大"));
+    }
+    Ok(header)
+}
+
+fn normalize_callback(params: &Value) -> Result<Value> {
+    if let Some(cap) = sdk::webview_capture::try_parse(&params["source"]["payload"]) {
+        if cap.origin != endpoints::BASE {
+            return Err(Error::http(400, "库库登录回调来源不匹配"));
+        }
+        let header = capture_cookie_header(&cap)?;
+        return account::normalize(&json!({
+            "provider": endpoints::ID,
+            "source": { "kind": "manual", "payload": { "cookie": header } }
+        }));
+    }
+    account::normalize(params)
+}
+
 pub fn callback(params: &Value) -> Result<Value> {
-    let mut value = sdk::cookie_login::callback(endpoints::ID, params, account::normalize)?;
+    let mut value = sdk::cookie_login::callback(endpoints::ID, params, normalize_callback)?;
     value["account"]["secret"]["source"] = json!("browser");
     value["account"]["public"] = account::view(&value["account"]["secret"])?;
     Ok(value)
@@ -85,4 +183,34 @@ pub fn poll(params: &Value) -> Result<Value> {
 
 pub fn cancel(params: &Value) -> Result<Value> {
     sdk::cookie_login::cancel(params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdk::webview_capture::{CapturePayload, CapturedCookie};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn deduplicates_baidu_cookies_by_domain_priority_and_expiry() {
+        let cap = CapturePayload {
+            origin: endpoints::BASE.to_string(),
+            cookies: vec![
+                CapturedCookie { name: "bduss".into(), value: "low_bduss_val".into(), domain: ".kuku.baidu.com".into(), path: "/".into(), expiration_date: Some(9999) },
+                CapturedCookie { name: "BDUSS".into(), value: "high_bduss_val".into(), domain: ".baidu.com".into(), path: "/".into(), expiration_date: Some(100) },
+                CapturedCookie { name: "PTOKEN".into(), value: "kuku_ptoken".into(), domain: "kuku.baidu.com".into(), path: "/".into(), expiration_date: Some(9999) },
+                CapturedCookie { name: "PTOKEN".into(), value: "passport_ptoken".into(), domain: "passport.baidu.com".into(), path: "/".into(), expiration_date: Some(10) },
+                CapturedCookie { name: "BAIDUID".into(), value: "older".into(), domain: "kuku.baidu.com".into(), path: "/".into(), expiration_date: Some(10) },
+                CapturedCookie { name: "BAIDUID".into(), value: "newer".into(), domain: "kuku.baidu.com".into(), path: "/".into(), expiration_date: Some(20) },
+                CapturedCookie { name: "IGNORED".into(), value: "skip".into(), domain: "baidu.com".into(), path: "/".into(), expiration_date: None },
+            ],
+            local_storage: BTreeMap::new(),
+            user_agent: None,
+        };
+        let header = capture_cookie_header(&cap).expect("cookie header");
+        assert_eq!(
+            header,
+            "BAIDUID=newer; BDUSS=high_bduss_val; PTOKEN=passport_ptoken"
+        );
+    }
 }

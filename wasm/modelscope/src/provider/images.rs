@@ -123,7 +123,6 @@ fn request_body(region: Region, params: &Value, editing: bool) -> Result<Value> 
         ));
     }
     for (field, allowed) in [
-        ("quality", &["auto", "standard"][..]),
         ("background", &["auto", "opaque"][..]),
         ("moderation", &["auto"][..]),
     ] {

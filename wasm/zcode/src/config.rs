@@ -4,7 +4,7 @@ use super::{
 };
 use agent2api_wasm_sdk::{self as sdk, json, state, Error, Result, Value};
 
-pub const DEFAULT_VERSION: &str = "4.0.0";
+pub const DEFAULT_VERSION: &str = "4.2.0";
 pub const PLATFORM: &str = "win32-x64";
 pub const OS_CATEGORY: &str = "windows";
 const CACHE_NAMESPACE: &str = "zcode-configuration";
@@ -75,7 +75,15 @@ pub fn put_transient(key: &str, before: &state::Snapshot, value: Value, ttl: i64
 }
 
 pub fn model_verification_binding(record: &Value) -> String {
-    network::hash(&json!(["zcode", record["id"], record["identity"], record["secret"]]).to_string())
+    network::hash(
+        &json!([
+            "zcode",
+            record["id"],
+            record["identity"],
+            account::stable_secret_for_binding(&record["secret"])
+        ])
+        .to_string(),
+    )
 }
 
 pub fn mapped_url(original: &str, record: &Value) -> Result<String> {

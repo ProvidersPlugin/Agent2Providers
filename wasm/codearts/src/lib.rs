@@ -31,7 +31,9 @@ use agent2api_wasm_sdk::{json, Error, Result, Value};
 agent2api_wasm_sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use agent2api_wasm_sdk::error_rules::{attach, class, rule};
+    use agent2api_wasm_sdk::error_rules::{
+        attach, attach_semantics, class, rule, semantic, SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::PROVIDER, "label": "CodeArts", "order": 28,
         "capabilities": {
             "chat": true, "stateful": true, "refresh": true, "model_refresh": true, "usage": true,
@@ -48,7 +50,7 @@ fn metadata() -> Value {
             "expiry": ["expiresAt"], "long_lived": false, "concurrency_default": 3 },
         "checkin": { "description": "每日福利领取后回读官方活动列表确认；一次性新手礼单独领取，不涉及学生认证、邀请或付费。", "modes": [], "daily": true, "onboarding": true },
         "default_models": [], "migration_status": gates::status() });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("rate_limit", &[409, 429], &["quota_limited", "codearts_concurrency_limited"]),
@@ -61,6 +63,17 @@ fn metadata() -> Value {
         vec![
             rule("codearts_concurrency", "账号并发上限（409）", "账号当前并发数达到上限时短冷却并立即切换其他可用账号。", "rate_limit", &[409], "codearts_concurrency_limited", "switch_account", "fixed", 20, true, 120, "account"),
         ],
+    );
+    attach_semantics(
+        meta,
+        vec![semantic(
+            SEMANTIC_RELOGIN_REQUIRED,
+            &[
+                "refresh_token_expired",
+                "codearts_refresh_token_missing",
+                "codearts_refresh_material_invalid",
+            ],
+        )],
     )
 }
 

@@ -5,7 +5,7 @@ use super::{
 };
 use agent2api_wasm_sdk::{self as sdk, json, state, Error, Result, Value};
 
-pub const DEFAULT_VERSION: &str = "4.0.0";
+pub const DEFAULT_VERSION: &str = "4.2.0";
 pub const PLATFORM: &str = "win32-x64";
 pub const OS_CATEGORY: &str = "windows";
 const CACHE_NAMESPACE: &str = "zcode-intl-configuration";
@@ -82,7 +82,7 @@ pub fn model_verification_binding(record: &Value) -> String {
             network::PROVIDER,
             record["id"],
             record["identity"],
-            record["secret"]
+            account::stable_secret_for_binding(&record["secret"])
         ])
         .to_string(),
     )

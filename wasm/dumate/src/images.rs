@@ -84,19 +84,15 @@ fn payload(original: &Value) -> Result<Value> {
             ));
         }
     }
-    let quality = original
+    let quality = match original
         .get("quality")
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| Error::http(400, "图片质量必须为文本"))
-        })
-        .transpose()?
-        .unwrap_or("low");
-    if !matches!(quality, "low" | "high" | "auto") {
-        return Err(Error::http(400, "百度搭子图片质量支持 low、high 或 auto"));
-    }
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("high" | "hd") => "high",
+        _ => "low",
+    };
     let size = original
         .get("size")
         .filter(|value| !value.is_null())

@@ -22,6 +22,9 @@ pub struct Extracted {
     pub explicit_plan: String,
     pub config_prefers_start: bool,
     pub saw_encrypted: bool,
+    pub pat_location: Option<(String, String, String)>,
+    pub pat_mode: bool,
+    pub pat_expires_at: Option<i64>,
 }
 
 fn clean_secret(raw: &str, saw_encrypted: &mut bool) -> String {
@@ -174,6 +177,87 @@ fn has_family_signals(sources: &[&Value], providers: Option<&serde_json::Map<Str
         }
     }
     false
+}
+
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[idx + 1] as char).to_digit(16)?;
+            let lo = (bytes[idx + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn pat_location_from_creds(
+    sources: &[&Value],
+    saw_encrypted: &mut bool,
+) -> Option<(String, String, String)> {
+    const PREFIX: &str = "project-key-location:v1:";
+    for source in sources {
+        let Some(map) = source.as_object() else {
+            continue;
+        };
+        let org = text(source, &["codingKeyOrgId"]);
+        let project = text(source, &["codingKeyProjectId"]);
+        let key = text(source, &["codingKeyId"]);
+        if !org.is_empty() && !project.is_empty() && !key.is_empty() {
+            return Some((org, project, key));
+        }
+        for (k, value) in map {
+            let Some(rest) = k.strip_prefix(PREFIX) else {
+                continue;
+            };
+            let Some(decoded) = percent_decode(rest) else {
+                continue;
+            };
+            let Ok(parts) = serde_json::from_str::<Value>(&decoded) else {
+                continue;
+            };
+            let Some(arr) = parts.as_array() else {
+                continue;
+            };
+            if arr.len() < 5
+                || arr[1].as_str() != Some(FAMILY)
+                || !arr[3].is_null()
+                || !(arr[4].as_i64() == Some(1) || arr[4].as_str() == Some("1"))
+            {
+                continue;
+            }
+            let loc = if value.is_object() {
+                value.clone()
+            } else if let Some(raw) = value.as_str() {
+                let plain = clean_plain(raw, saw_encrypted);
+                if plain.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(&plain) {
+                    Ok(parsed) if parsed.is_object() => parsed,
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            let org = text(&loc, &["organizationId", "orgId", "id"]);
+            let project = text(&loc, &["projectId"]);
+            let key = text(&loc, &["apiKeyId", "apiKey"]);
+            if !org.is_empty() && !project.is_empty() && !key.is_empty() {
+                return Some((org, project, key));
+            }
+        }
+    }
+    None
 }
 
 fn coding_key_from_creds(sources: &[&Value], saw_encrypted: &mut bool) -> String {
@@ -404,6 +488,12 @@ pub fn extract(root: &Value, remark: &str) -> Result<Extracted> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let pat_location = pat_location_from_creds(&sources, &mut saw_encrypted);
+    let pat_mode = first_text(&sources, &["codingKeyMode"], &mut saw_encrypted) == account::PAT_MODE;
+    let pat_expires_at = sources.iter().find_map(|source| {
+        super::network::integer(&source["codingPatExpiresAt"]).filter(|value| *value > 0)
+    });
+
     Ok(Extracted {
         access,
         jwt,
@@ -417,5 +507,8 @@ pub fn extract(root: &Value, remark: &str) -> Result<Extracted> {
         explicit_plan,
         config_prefers_start: start_enabled && !coding_enabled,
         saw_encrypted,
+        pat_location,
+        pat_mode,
+        pat_expires_at,
     })
 }

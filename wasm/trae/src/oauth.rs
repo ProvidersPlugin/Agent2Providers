@@ -12,8 +12,8 @@ pub fn context(variant: &str, callback: &str) -> Result<Value> {
     value["verifier"] = json!(verifier);
     value["challenge"] = json!(util::b64url(&Sha256::digest(verifier.as_bytes())));
     value["trace"] = json!(util::uuid()?);
-    value["machineId"] = json!(util::uuid()?);
-    value["deviceId"] = json!(util::digits(16)?);
+    value["machineId"] = json!(util::random_hex(32)?);
+    value["deviceId"] = json!(util::digits(15)?);
     value["platform"] = json!(headers::platform()?);
     value["callback"] = json!(callback);
     value["variant"] = json!(variant);
@@ -102,7 +102,9 @@ pub fn authorization(host: &str, context: &Value) -> Result<String> {
         ("device_id", util::text(context, &["deviceId"]), true),
         ("x_device_id", util::text(context, &["deviceId"]), true),
         ("x_machine_id", util::text(context, &["machineId"]), true),
+        ("x_device_brand", String::new(), true),
         ("x_device_type", util::text(context, &["platform"]), true),
+        ("x_os_version", String::new(), true),
         ("x_env", "prod".into(), true),
         ("x_app_version", endpoints::IDE_VERSION.into(), true),
         ("x_app_type", "trae".into(), true),

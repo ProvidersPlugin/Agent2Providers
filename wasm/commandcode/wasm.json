@@ -5,9 +5,20 @@
     "http.v1", "resources.v1", "http.timeout.v1", "accounts.cas.v1", "settings.v1", "settings.schema.v1",
     "clock.v1", "random.v1", "locks.v1", "catalog.v1", "chat.stream.v1",
     "login.forms.v1", "errors.v1", "accounts.identity.v1", "state.v1",
-    "native.helpers.v1", "desktop.credentials.v1"
+    "desktop.credentials.declarative.v1"
   ],
-  "helpers": ["desktop.credentials.commandcode.v1"],
+  "desktop_credentials": {
+    "version": 1,
+    "remote_snapshot": true,
+    "sources": [{
+      "id": "commandcode-auth",
+      "storage": {
+        "kind": "json_file",
+        "location": { "root": "home", "path": ".commandcode/auth.json" },
+        "fields": ["apiKey"]
+      }
+    }]
+  },
   "origins": ["https://api.commandcode.ai"],
   "memory_mib": 128,
   "concurrency": 8

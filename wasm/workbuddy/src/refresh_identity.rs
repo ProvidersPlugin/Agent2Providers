@@ -1,5 +1,5 @@
 //! 国内资料只读/v2/plugin/account；uid必须同一，空身份字段不覆盖旧值。
-use super::{endpoints, headers, network, util};
+use super::{account, endpoints, headers, network, util};
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 
 fn mismatch() -> Error {
@@ -31,20 +31,51 @@ pub fn verify(previous: &Value, auth: &Value) -> Result<Value> {
             fresh[key] = value.clone();
         }
     }
-    let profile = network::raw_timeout(
+    let secrets = [
+        token.as_str(),
+        auth["refreshToken"].as_str().unwrap_or(""),
+        previous["accessToken"].as_str().unwrap_or(""),
+        previous["refreshToken"].as_str().unwrap_or(""),
+    ];
+    let endpoint = endpoints::endpoint(previous)?;
+    let primary = network::raw_timeout(
         "GET",
-        &endpoints::endpoint(previous)?,
+        &endpoint,
         "/v2/plugin/account",
         headers::login_account(&fresh)?,
         None,
         4000,
-    )?
-    .checked(&[
-        &token,
-        auth["refreshToken"].as_str().unwrap_or(""),
-        previous["accessToken"].as_str().unwrap_or(""),
-        previous["refreshToken"].as_str().unwrap_or(""),
-    ])?;
+    )
+    .and_then(|reply| reply.checked(&secrets));
+    let profile = match primary {
+        Ok(profile) if !util::text(&profile, &["uid"]).is_empty() => profile,
+        result if account::is_cli(previous) => {
+            let list = network::raw_timeout(
+                "GET",
+                &endpoint,
+                "/v2/plugin/accounts",
+                headers::login_account(&fresh)?,
+                None,
+                4000,
+            )?
+            .checked(&secrets)?;
+            let previous_ent = util::text(previous, &["enterpriseId"]);
+            let rows = list["accounts"].as_array().ok_or_else(mismatch)?;
+            let matching: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    util::text(row, &["uid"]) == uid
+                        && util::text(row, &["enterpriseId"]) == previous_ent
+                })
+                .collect();
+            if matching.len() == 1 {
+                matching[0].clone()
+            } else {
+                result?
+            }
+        }
+        result => result?,
+    };
     if util::text(&profile, &["uid"]) != uid {
         return Err(mismatch());
     }

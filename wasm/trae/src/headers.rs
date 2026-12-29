@@ -23,15 +23,32 @@ pub fn oauth(token: Option<&str>) -> Value {
     value
 }
 
+#[allow(dead_code)]
 pub fn chat(secret: &Value, stream: bool) -> Result<Value> {
+    chat_with_client(secret, stream, false)
+}
+
+pub fn chat_with_client(secret: &Value, stream: bool, use_ide_client: bool) -> Result<Value> {
     let token = credentials::token(secret)?;
     let request = util::uuid()?;
+    let (version, version_code) = if use_ide_client {
+        (endpoints::IDE_CLIENT_VERSION, endpoints::IDE_CLIENT_VERSION_CODE)
+    } else {
+        (endpoints::IDE_VERSION, endpoints::VERSION_CODE)
+    };
+    let os_family = platform()?;
+    let (system_type, os_version) = match os_family {
+        "mac" => ("macOS", "macOS"),
+        "linux" => ("Linux", "Linux"),
+        _ => ("Windows", "Windows 10"),
+    };
     let mut h = json!({ "accept": if stream { "text/event-stream" } else { "application/json" },
-        "content-type": "application/json", "user-agent": format!("Trae/{}", endpoints::IDE_VERSION),
+        "content-type": "application/json", "user-agent": format!("Trae/{version}"),
         "authorization": format!("Cloud-IDE-JWT {token}"), "x-cloudide-token": token, "x-ide-token": token,
-        "x-app-id": endpoints::APP_ID, "x-app-version": endpoints::IDE_VERSION, "x-ide-version": endpoints::IDE_VERSION,
-        "x-ide-version-code": endpoints::VERSION_CODE, "x-app-version-code": endpoints::VERSION_CODE,
-        "x-ide-version-type": "stable", "x-device-type": platform()?,
+        "x-app-id": endpoints::APP_ID, "x-app-version": version, "x-ide-version": version,
+        "x-ide-version-code": version_code, "x-app-version-code": version_code,
+        "x-ide-version-type": "stable", "x-device-type": os_family,
+        "x-system-type": system_type, "x-os-version": os_version,
         "x-request-id": request, "x-trae-request-id": request,
         "x-plugin-channel": "icube-ai", "request-traffic-type": "prod" });
     for (field, header) in [

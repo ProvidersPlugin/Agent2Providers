@@ -65,9 +65,6 @@ fn dispatch_with_budget(params: &Value, budget_ms: i64) -> Result<Value> {
     let lock = AccountLock::acquire()?;
     let current = session::ensure_locked(&lock)?;
     let growth = GrowthAccount::new(current.clone(), Some(action), until)?;
-    if payload["confirmAgreement"] == true {
-        growth::travel::consent(&growth, true).map_err(|s| Error::http(502, s))?;
-    }
     let result = match action {
         "growth.task" => growth::run_task(&growth, payload),
         "growth.school" => growth::school::run(&growth, payload).map_err(|s| Error::http(502, s)),

@@ -64,9 +64,11 @@ pub fn ensure(force: bool) -> Result<Session> {
     }
     let result = refresh_locked(latest, &lock);
     match result {
-        // 兼容原临期失败仍可尝试未过期的accessToken，但未知刷新状态不再重发旧refresh。
-        Err(_)
+        // 兼容原临期失败仍可尝试未过期的accessToken，但未知刷新状态不再重发旧refresh；
+        // 若续期明确被上游吊销/失效（refresh_token_expired），立即上抛以标记需重登。
+        Err(ref err)
             if !force
+                && err.code.as_deref() != Some("refresh_token_expired")
                 && util::integer(&current.secret["expiresAt"])
                     .is_some_and(|at| at > sdk::now()) =>
         {
@@ -85,9 +87,10 @@ pub fn ensure_locked(lock: &AccountLock) -> Result<Session> {
     if expiring(&current.secret) && !current.refresh().is_empty() {
         let previous = current.clone();
         match refresh_locked(current, lock) {
-            Err(_)
-                if util::integer(&previous.secret["expiresAt"])
-                    .is_some_and(|at| at > sdk::now()) =>
+            Err(ref err)
+                if err.code.as_deref() != Some("refresh_token_expired")
+                    && util::integer(&previous.secret["expiresAt"])
+                        .is_some_and(|at| at > sdk::now()) =>
             {
                 let latest = snapshot()?;
                 if account::same_auth(&previous.secret, &latest.secret) {
@@ -130,9 +133,42 @@ fn uncertain() -> Error {
     )
     .with_code("refresh_outcome_uncertain")
 }
+fn release_submitted_journal(stamp: &str) {
+    let Ok(current) = journal() else {
+        return;
+    };
+    if current.value["source"] == stamp && current.value["phase"] == "submitted" {
+        let _ = save_journal(&current, Value::Null);
+    }
+}
+fn should_release_journal(raw_status: Option<u16>, error: &Error) -> bool {
+    let Some(status) = raw_status else {
+        // 尚未收到响应头：仅在请求确认未发出（本地拦截/参数错误/代理配置不可用）时释放，
+        // 网络超时、连接中断等结果不明的传输错误必须保留台账，避免重放一次性刷新令牌。
+        return matches!(
+            error.code.as_deref(),
+            Some("forbidden" | "bad_params" | "account_proxy_unavailable")
+        );
+    };
+    if matches!(status, 408 | 504) || matches!(error.code.as_deref(), Some("timeout" | "aborted")) {
+        return false;
+    }
+    if error.code.as_deref() == Some("refresh_token_expired") {
+        return true;
+    }
+    if matches!(status, 400 | 401 | 403 | 404 | 405 | 429 | 503) {
+        return true;
+    }
+    // 2xx / 500 / 502 只有在解析出明确上游业务错误码时才释放；
+    // 空回包、非 JSON 网关错或响应读取中断均按结果不明保留台账。
+    error.upstream_code.is_some()
+}
 fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
     if current.refresh().is_empty() {
-        return Err(Error::http(401, "WorkBuddy没有刷新凭据，请重新登录"));
+        return Err(
+            Error::http(401, "WorkBuddy没有刷新凭据，请重新登录")
+                .with_code("refresh_token_expired"),
+        );
     }
     let stamp = current.stamp();
     let previous = journal()?;
@@ -144,7 +180,10 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
         return Err(uncertain());
     } else {
         if !refreshable(&current.secret) {
-            return Err(Error::http(401, "WorkBuddy国际刷新凭据已到期，请重新登录"));
+            return Err(
+                Error::http(401, "WorkBuddy国际刷新凭据已到期，请重新登录")
+                    .with_code("refresh_token_expired"),
+            );
         }
         let mut request_headers = headers::refresh(&current.secret)?;
         let endpoint = current.endpoint()?;
@@ -153,21 +192,49 @@ fn refresh_locked(current: Session, _lock: &AccountLock) -> Result<Session> {
             &previous,
             json!({ "source": stamp, "phase": "submitted", "at": sdk::now() }),
         )?;
-        let response = network::raw_timeout(
+        let http_response = match network::open_timeout(
             "POST",
             &endpoint,
             &format!("{}/auth/token/refresh", endpoints::AUTH),
             request_headers,
             Some(&json!({})),
             30_000,
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                if should_release_journal(None, &error) {
+                    release_submitted_journal(&stamp);
+                }
+                return Err(error);
+            }
+        };
+        let raw_status = http_response.status;
+        let response = match network::read_refresh(http_response, 4 * 1024 * 1024, &current.secrets())
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if should_release_journal(Some(raw_status), &error) {
+                    release_submitted_journal(&stamp);
+                }
+                return Err(error);
+            }
+        };
         if matches!(response.status, 404 | 405) {
+            release_submitted_journal(&stamp);
             return Err(Error::http(
                 response.status,
                 "WorkBuddy国际版续期接口不存在，请检查国际账号端点，而不是反复重登录",
             ));
         }
-        let data = response.checked(&current.secrets())?;
+        let data = match response.checked_refresh(&current.secrets()) {
+            Ok(data) => data,
+            Err(error) => {
+                if should_release_journal(Some(raw_status), &error) {
+                    release_submitted_journal(&stamp);
+                }
+                return Err(error);
+            }
+        };
         let mut next = data.clone();
         let token = util::strip(&util::text(&data, &["accessToken"]));
         if token.is_empty() || token == current.token() {
@@ -311,4 +378,73 @@ pub fn check(current: &Session) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_release_journal;
+    use agent2api_wasm_sdk::Error;
+
+    #[test]
+    fn releases_journal_only_when_refresh_token_definitely_not_consumed() {
+        assert!(should_release_journal(
+            None,
+            &Error::http(502, "proxy").with_code("account_proxy_unavailable")
+        ));
+        assert!(should_release_journal(
+            None,
+            &Error::http(403, "blocked").with_code("forbidden")
+        ));
+        assert!(!should_release_journal(
+            None,
+            &Error::http(504, "timeout").with_code("timeout")
+        ));
+        assert!(!should_release_journal(
+            None,
+            &Error::http(502, "network").with_code("internal")
+        ));
+
+        assert!(should_release_journal(
+            Some(401),
+            &Error::http(401, "WorkBuddy未返回合法JSON")
+        ));
+        assert!(should_release_journal(
+            Some(429),
+            &Error::http(429, "限流").with_code("workbuddy_upstream")
+        ));
+        assert!(should_release_journal(
+            Some(503),
+            &Error::http(503, "busy").with_code("workbuddy_upstream")
+        ));
+        assert!(!should_release_journal(
+            Some(408),
+            &Error::http(408, "timeout")
+        ));
+        assert!(!should_release_journal(
+            Some(504),
+            &Error::http(504, "gateway timeout")
+        ));
+        assert!(!should_release_journal(
+            Some(200),
+            &Error::http(502, "WorkBuddy未返回合法JSON")
+        ));
+        assert!(!should_release_journal(
+            Some(502),
+            &Error::http(502, "WorkBuddy未返回合法JSON")
+        ));
+
+        let mut biz_busy = Error::http(429, "繁忙").with_code("workbuddy_upstream");
+        biz_busy.upstream_code = Some(14003);
+        assert!(should_release_journal(Some(200), &biz_busy));
+
+        let mut biz_500 = Error::http(500, "内部错").with_code("workbuddy_upstream");
+        biz_500.upstream_code = Some(6001);
+        assert!(should_release_journal(Some(500), &biz_500));
+
+        // 明确被上游吊销/失效的刷新错误必须释放 submitted 台账，避免后续被 refresh_outcome_uncertain 盖掉。
+        let revoked_401 = Error::http(401, "revoked").with_code("refresh_token_expired");
+        assert!(should_release_journal(Some(401), &revoked_401));
+        assert!(should_release_journal(Some(200), &revoked_401));
+        assert!(should_release_journal(Some(500), &revoked_401));
+    }
 }

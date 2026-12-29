@@ -26,7 +26,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_QUOTA_EXHAUSTED,
+        SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::PROVIDER, "label": "百度搭子 DuMate", "order": 34,
         "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": false,
             "usage": true, "checkin": true, "claims": true, "web_login": true,
@@ -41,7 +44,7 @@ fn metadata() -> Value {
             "daily": true, "modes": ["checkin"] },
         "refusal_finishes": ["content_filter"], "refusal_markers": [],
         "default_models": models::rows() });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("balance", &[402], &["dumate_quota_exhausted"]),
@@ -49,6 +52,13 @@ fn metadata() -> Value {
             class("auth", &[401], &["dumate_session_expired"]),
         ],
         vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(SEMANTIC_RELOGIN_REQUIRED, &["dumate_session_expired"]),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["dumate_quota_exhausted"]),
+        ],
     )
 }
 

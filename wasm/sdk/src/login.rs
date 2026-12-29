@@ -23,6 +23,217 @@ pub struct Field {
 pub struct OptionItem { pub value: String, pub label: String }
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Geetest { pub gt: String, pub challenge: String, pub success: bool, pub new_captcha: bool }
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Alicom4 {
+    pub engine: String,
+    #[serde(rename = "captchaId")]
+    pub captcha_id: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct AliyunCaptcha {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    pub prefix: String,
+    #[serde(rename = "sceneId")]
+    pub scene_id: String,
+    pub region: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Tcaptcha {
+    pub engine: String,
+    #[serde(rename = "appId")]
+    pub app_id: String,
+    #[serde(default, rename = "aidEncrypted", skip_serializing_if = "Option::is_none")]
+    pub aid_encrypted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Geetest4 {
+    pub engine: String,
+    #[serde(rename = "captchaId")]
+    pub captcha_id: String,
+    #[serde(default, rename = "riskType", skip_serializing_if = "Option::is_none")]
+    pub risk_type: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Yidun {
+    pub engine: String,
+    #[serde(rename = "captchaId")]
+    pub captcha_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Dingxiang {
+    pub engine: String,
+    #[serde(rename = "appId")]
+    pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Turnstile {
+    pub engine: String,
+    #[serde(rename = "siteKey")]
+    pub site_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, rename = "cData", skip_serializing_if = "Option::is_none")]
+    pub c_data: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Recaptcha {
+    pub engine: String,
+    #[serde(rename = "siteKey")]
+    pub site_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Hcaptcha {
+    pub engine: String,
+    #[serde(rename = "siteKey")]
+    pub site_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Captcha {
+    Geetest(Geetest),
+    Alicom4(Alicom4),
+    Aliyun(AliyunCaptcha),
+    Tcaptcha(Tcaptcha),
+    Geetest4(Geetest4),
+    Yidun(Yidun),
+    Dingxiang(Dingxiang),
+    Turnstile(Turnstile),
+    Recaptcha(Recaptcha),
+    Hcaptcha(Hcaptcha),
+}
+
+impl Captcha {
+    pub fn alicom4(captcha_id: impl Into<String>) -> Self {
+        Self::Alicom4(Alicom4 { engine: "alicom4".into(), captcha_id: captcha_id.into() })
+    }
+    pub fn aliyun(
+        prefix: impl Into<String>,
+        scene_id: impl Into<String>,
+        region: impl Into<String>,
+        protocol: Option<&str>,
+    ) -> Self {
+        Self::Aliyun(AliyunCaptcha {
+            engine: "aliyun".into(),
+            protocol: protocol.map(str::to_string),
+            prefix: prefix.into(),
+            scene_id: scene_id.into(),
+            region: region.into(),
+        })
+    }
+    pub fn tcaptcha(
+        app_id: impl Into<String>,
+        aid_encrypted: Option<&str>,
+        region: Option<&str>,
+    ) -> Self {
+        Self::Tcaptcha(Tcaptcha {
+            engine: "tcaptcha".into(),
+            app_id: app_id.into(),
+            aid_encrypted: aid_encrypted.map(str::to_string),
+            region: region.map(str::to_string),
+        })
+    }
+    pub fn geetest4(captcha_id: impl Into<String>, risk_type: Option<&str>) -> Self {
+        Self::Geetest4(Geetest4 {
+            engine: "geetest4".into(),
+            captcha_id: captcha_id.into(),
+            risk_type: risk_type.map(str::to_string),
+        })
+    }
+    pub fn yidun(captcha_id: impl Into<String>, mode: Option<&str>) -> Self {
+        Self::Yidun(Yidun {
+            engine: "yidun".into(),
+            captcha_id: captcha_id.into(),
+            mode: mode.map(str::to_string),
+        })
+    }
+    pub fn dingxiang(app_id: impl Into<String>, style: Option<&str>) -> Self {
+        Self::Dingxiang(Dingxiang {
+            engine: "dingxiang".into(),
+            app_id: app_id.into(),
+            style: style.map(str::to_string),
+        })
+    }
+    pub fn turnstile(
+        site_key: impl Into<String>,
+        action: Option<&str>,
+        c_data: Option<&str>,
+    ) -> Self {
+        Self::Turnstile(Turnstile {
+            engine: "turnstile".into(),
+            site_key: site_key.into(),
+            action: action.map(str::to_string),
+            c_data: c_data.map(str::to_string),
+        })
+    }
+    pub fn recaptcha(
+        site_key: impl Into<String>,
+        mirror: Option<&str>,
+        size: Option<&str>,
+    ) -> Self {
+        Self::Recaptcha(Recaptcha {
+            engine: "recaptcha".into(),
+            site_key: site_key.into(),
+            mirror: mirror.map(str::to_string),
+            size: size.map(str::to_string),
+        })
+    }
+    pub fn hcaptcha(site_key: impl Into<String>, size: Option<&str>) -> Self {
+        Self::Hcaptcha(Hcaptcha {
+            engine: "hcaptcha".into(),
+            site_key: site_key.into(),
+            size: size.map(str::to_string),
+        })
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Qr {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, rename = "imageDataUrl", skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: i64,
+}
+
+impl Qr {
+    pub fn text(content: impl Into<String>, expires_at: i64) -> Self {
+        Self { url: None, text: Some(content.into()), image_data_url: None, expires_at }
+    }
+    pub fn url(url: impl Into<String>, expires_at: i64) -> Self {
+        Self { url: Some(url.into()), text: None, image_data_url: None, expires_at }
+    }
+    pub fn image_data_url(data_url: impl Into<String>, expires_at: i64) -> Self {
+        Self { url: None, text: None, image_data_url: Some(data_url.into()), expires_at }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Interaction {
     pub id: String,
@@ -30,7 +241,9 @@ pub struct Interaction {
     pub message: String,
     pub fields: Vec<Field>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub captcha: Option<Geetest>,
+    pub captcha: Option<Captcha>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr: Option<Qr>,
 }
 
 pub fn desktop_method(index: u64, client: &str, locale: &str) -> Value {

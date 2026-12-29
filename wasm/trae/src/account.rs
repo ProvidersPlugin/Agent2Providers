@@ -114,7 +114,7 @@ pub fn normalize(params: &Value) -> Result<Value> {
     if token.starts_with('{') {
         payload = parse_text(&token)?;
     }
-    let mut secret = credentials::parse(&payload)?;
+    let mut secret = credentials::parse_strict(&payload)?;
     // GetUserInfo仅补显示/去重；鉴权导入动作已由主程序执行，不从公开回调接refreshToken。
     if util::text(&secret, &["uid"]).is_empty() && !util::text(&secret, &["accessToken"]).is_empty()
     {

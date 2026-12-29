@@ -1,6 +1,6 @@
 //! 国内每日签到与成长活跃不同；仅明确已领的400/409放行，未知不能伪装成功。
 use crate::{
-    account, headers, ledger, network,
+    account, endpoints, headers, ledger, network,
     session::{self, Session},
     util,
 };
@@ -61,9 +61,9 @@ pub fn normalize(data: &Value) -> Value {
 pub fn status(current: &Session) -> Result<Value> {
     let reply = network::raw(
         "POST",
-        &current.endpoint()?,
+        &endpoints::billing_origin(&current.secret)?,
         "/v2/billing/meter/checkin-activity-status",
-        headers::framework(&current.secret)?,
+        headers::billing(&current.secret, false)?,
         Some(&json!({})),
     )?;
     if !(200..300).contains(&reply.status) {
@@ -98,9 +98,9 @@ pub fn claim() -> Result<Value> {
     }
     let reply = network::raw(
         "POST",
-        &current.endpoint()?,
+        &endpoints::billing_origin(&current.secret)?,
         "/v2/billing/meter/daily-checkin",
-        headers::framework(&current.secret)?,
+        headers::billing(&current.secret, false)?,
         Some(&json!({})),
     )?;
     let message = crate::errors::clean(reply.message(), &current.secrets());

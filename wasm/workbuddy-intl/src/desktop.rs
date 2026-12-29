@@ -5,10 +5,10 @@
 //! 当前文件缺失才允许workbuddy-desktop-ai.<时间戳>.<pid>.<uuid>.info备份，拒绝国内文件。
 //! 提供者须拒绝符号链接/非普通文件/空文件/>256KiB，不接受任意路径；明文JSON无需SQLite/DPAPI。
 use crate::endpoints;
-use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, Error, Result, Value};
 
 pub fn read() -> Result<Value> {
-    let value = sdk::native_call(endpoints::HELPER, "read", json!({})).map_err(|_| {
+    let value = sdk::desktop_credentials::read(None).map_err(|_| {
         Error::http(
             503,
             "WorkBuddy 国际版本机登录态不可读，请先在官方国际版客户端登录，或改用官方授权和 JSON 导入",

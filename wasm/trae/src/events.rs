@@ -10,6 +10,9 @@ pub enum Event {
         reasoning: String,
         tools: Option<Value>,
     },
+    Metadata {
+        session_id: String,
+    },
     Usage(Value),
     Done {
         reason: String,
@@ -183,6 +186,14 @@ fn parse(event: &str, data: &str) -> Result<Event> {
                     .or_else(|| parsed.pointer("/delta/tool_calls"))
                     .filter(|v| !v.is_null())
                     .cloned(),
+            }
+        }
+        "metadata" => {
+            let session_id = util::text(&parsed, &["session_id", "sessionId"]);
+            if session_id.is_empty() {
+                Event::Other
+            } else {
+                Event::Metadata { session_id }
             }
         }
         "token_usage" => Event::Usage(parsed.get("usage").cloned().unwrap_or(parsed)),
@@ -405,12 +416,27 @@ mod tests {
                     assert_eq!(reason, "stop");
                     done = true;
                 }
-                Event::Other => {}
+                Event::Other | Event::Metadata { .. } => {}
                 Event::Error(err) => panic!("流中不应出现错误: {}", err.message),
                 Event::Usage(_) => {}
             }
         }
         assert_eq!(texts, vec!["第一段", "第二段"]);
         assert!(done);
+    }
+
+    #[test]
+    fn parses_metadata_session_id_without_treating_empty_as_metadata() {
+        match parse("metadata", r#"{"session_id":"sess-123","prompt_cache_pool_record":null}"#)
+            .expect("metadata 应正常解析")
+        {
+            Event::Metadata { session_id } => assert_eq!(session_id, "sess-123"),
+            _ => panic!("期望解析为 Metadata"),
+        }
+        assert!(matches!(
+            parse("metadata", r#"{"prompt_cache_pool_record":null}"#)
+                .expect("无 session_id 的 metadata 应回退 Other"),
+            Event::Other
+        ));
     }
 }

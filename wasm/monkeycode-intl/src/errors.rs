@@ -133,8 +133,16 @@ pub fn sanitize(error: Error) -> Error {
         || code.starts_with("monkeycode_task_")
         || code.starts_with("monkeycode_conversation_")
         || code.starts_with("monkeycode_remote_activity_")
-        || code == "unsupported_parameter"
-        || code == "monkeycode_cap_unavailable"
+        || code.starts_with("monkeycode_image_")
+        || code.starts_with("monkeycode_checkin_")
+        || matches!(
+            code,
+            "unsupported_parameter"
+                | "monkeycode_cap_unavailable"
+                | "monkeycode_session_expired"
+                | "monkeycode_forbidden"
+                | "monkeycode_rate_limited"
+        )
     {
         return error;
     }
@@ -173,27 +181,130 @@ pub fn replay_forbidden(body: &Value) -> bool {
         })
 }
 
+fn extract_detail(body: &Value) -> Option<String> {
+    let raw = [
+        body.get("message"),
+        body.get("msg"),
+        body.pointer("/error/message"),
+        body.pointer("/error/msg"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)?
+    .trim();
+    if raw.is_empty() || raw.contains("monkeycode_ai_session") {
+        return None;
+    }
+    let clean: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(512)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 pub fn classify(status: u16, body: &Value) -> Value {
     let upstream = body["upstreamCode"]
         .as_i64()
         .or_else(|| body["upstream_code"].as_i64())
         .or_else(|| body["code"].as_i64());
+    let detail = extract_detail(body);
     let expired = status == 401
-        || (200..300).contains(&status) && upstream == Some(401)
+        || (200..300).contains(&status) && matches!(upstream, Some(401 | 40100))
+        || matches!(upstream, Some(40100))
         || status != 403
             && ["code", "providerCode", "provider_code"]
                 .into_iter()
-                .any(|key| body[key] == "monkeycode_intl_session_invalid");
+                .any(|key| {
+                    matches!(
+                        body[key].as_str(),
+                        Some("monkeycode_intl_session_invalid" | "monkeycode_session_expired")
+                    )
+                });
     let busy = upstream == Some(10811)
         || ["code", "providerCode", "provider_code"]
             .into_iter()
-            .any(|key| body[key] == "monkeycode_task_busy");
-    let quota = !busy && (status == 429 || upstream == Some(429));
-    json!({ "kind": if expired { "token_expired" } else if quota { "quota_limited" } else { "fatal" },
-        "status": if busy { 409 } else if expired { 401 } else if quota { 429 } else if (400..600).contains(&status) { status } else { 502 },
-        "message": if expired { "MonkeyCode 国际登录态无效，请重新登录" }
-            else if busy { "MonkeyCode 国际任务名额已占用，未枚举或停止其他任务" }
-            else if quota { "MonkeyCode 国际请求受限，请稍后重试" }
-            else { "MonkeyCode 国际请求未完成，未生成替代数据或回落其他地区" },
-        "upstream_code": upstream, "reset_at": null })
+            .any(|key| {
+                matches!(
+                    body[key].as_str(),
+                    Some("monkeycode_task_busy" | "monkeycode_intl_task_busy")
+                )
+            });
+    let quota = !busy
+        && (status == 429
+            || upstream == Some(429)
+            || ["code", "providerCode", "provider_code"]
+                .into_iter()
+                .any(|key| {
+                    matches!(
+                        body[key].as_str(),
+                        Some("monkeycode_rate_limited" | "monkeycode_intl_rate_limited")
+                    )
+                }));
+    let http = if busy {
+        409
+    } else if expired {
+        401
+    } else if quota {
+        429
+    } else if (400..600).contains(&status) {
+        status
+    } else {
+        502
+    };
+    let message = if expired {
+        detail.unwrap_or_else(|| "MonkeyCode 国际登录态无效，请重新登录".into())
+    } else if busy {
+        detail.unwrap_or_else(|| "MonkeyCode 国际任务名额已占用（10811），请在官网停止或删除残留任务后重试".into())
+    } else if quota {
+        detail.unwrap_or_else(|| "MonkeyCode 国际请求受限，请稍后重试".into())
+    } else {
+        match detail {
+            Some(text) => match upstream {
+                Some(code) if !text.contains(&code.to_string()) => {
+                    format!("{text}（业务码 {code}）")
+                }
+                _ => text,
+            },
+            None => match upstream {
+                Some(code) => format!("MonkeyCode 国际请求未完成（HTTP {http}，业务码 {code}）"),
+                None => format!("MonkeyCode 国际请求未完成（HTTP {http}），未生成替代数据或回落其他地区"),
+            },
+        }
+    };
+    json!({
+        "kind": if expired { "token_expired" } else if quota { "quota_limited" } else { "fatal" },
+        "status": http,
+        "message": message,
+        "upstream_code": upstream,
+        "reset_at": null
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_and_classify_preserve_image_and_task_errors() {
+        let img_err = sanitize(
+            Error::http(400, "账号没有可用的运行环境").with_code("monkeycode_image_missing"),
+        );
+        assert_eq!(img_err.message, "账号没有可用的运行环境");
+
+        let classified = classify(
+            502,
+            &json!({
+                "message": "MonkeyCode 上游拒绝创建任务：服务器错误",
+                "code": 500,
+                "providerCode": "monkeycode_task_rejected",
+                "upstreamCode": 500
+            }),
+        );
+        assert_eq!(classified["status"], 502);
+        assert!(classified["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("服务器错误") && m.contains("500")));
+    }
 }

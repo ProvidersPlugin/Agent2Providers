@@ -4,8 +4,17 @@ use base64::Engine;
 
 pub struct Prepared {
     pub text: String,
+    pub instruction: String,
+    pub history: Value,
     pub images: Vec<Resource>,
     pub bridge: sdk::tool_bridge::ToolBridge,
+}
+
+/// 续聊时回填给上游的会话标识。
+pub struct Continue<'a> {
+    pub conversation_id: &'a str,
+    pub section_id: &'a str,
+    pub last_message_index: u64,
 }
 
 pub fn prepare(body: &Value) -> Result<Prepared> {
@@ -122,12 +131,16 @@ pub fn prepare(body: &Value) -> Result<Prepared> {
             return Err(unsupported("消息内容须为文本或内容块"));
         }
     }
-    let text = format!("{format_instruction}{}{}", bridge.instruction(), Value::Array(history));
+    let instruction = format!("{format_instruction}{}", bridge.instruction());
+    let history = Value::Array(history);
+    let text = format!("{instruction}{history}");
     if text.len() > 8 * 1024 * 1024 {
         return Err(unsupported("豆包工作对话历史超过 8 MiB"));
     }
     Ok(Prepared {
         text,
+        instruction,
+        history,
         images,
         bridge,
     })
@@ -199,6 +212,7 @@ pub fn payload(
     attachments: Vec<Value>,
     body: &Value,
     task_mode: bool,
+    continuation: Option<&Continue<'_>>,
 ) -> Result<Value> {
     let deep_think =
         if model.agent_mode != 0 && model.id.starts_with("person-") && model.deep_think == 0 {
@@ -223,10 +237,17 @@ pub fn payload(
         .map(|digit| char::from(b'0' + (digit % 10) as u8))
         .take(16)
         .collect::<String>();
-    let mut value = json!({"client_meta":{"local_conversation_id":format!("local_{digits}"),"conversation_id":"","bot_id":bot,"last_section_id":"","last_message_index":0,"local_permissions":[]},
-        "messages":[{"local_message_id":id,"content_block":blocks,"message_status":0}],"option":{"create_time_ms":now,"need_create_conversation":true,"send_message_scene":"","conversation_init_option":{"need_ack_conversation":true},"need_deep_think":deep_think,"is_audio":false,"answer_with_suggest":false,"tts_switch":false,"is_regen":false,"is_replace":false,"unique_key":uuid()?,"start_seq":0,"sse_recv_event_options":{"support_chunk_delta":true},"support_lazy_fetch_stream":task_mode,"recovery_option":{"is_recovery":false,"req_create_time_sec":now/1000,"append_sse_event_scene":0},"message_storage_type":0},
+    let client_meta = match continuation {
+        Some(meta) => json!({"conversation_id":meta.conversation_id,"bot_id":bot,"last_section_id":meta.section_id,"last_message_index":meta.last_message_index,"local_permissions":[]}),
+        None => json!({"local_conversation_id":format!("local_{digits}"),"conversation_id":"","bot_id":bot,"last_section_id":"","last_message_index":0,"local_permissions":[]}),
+    };
+    let mut value = json!({"client_meta":client_meta,
+        "messages":[{"local_message_id":id,"content_block":blocks,"message_status":0}],"option":{"create_time_ms":now,"need_create_conversation":continuation.is_none(),"send_message_scene":"","need_deep_think":deep_think,"is_audio":false,"answer_with_suggest":false,"tts_switch":false,"is_regen":false,"is_replace":false,"unique_key":uuid()?,"start_seq":0,"sse_recv_event_options":{"support_chunk_delta":true},"support_lazy_fetch_stream":task_mode,"recovery_option":{"is_recovery":false,"req_create_time_sec":now/1000,"append_sse_event_scene":0},"message_storage_type":0},
         "user_context":[],"ext":{"use_deep_think":deep_think.to_string(),"sub_conv_firstmet_type":"1","commerce_credit_config_enable":"0","is_finish":"1"}});
-    if !task_mode {
+    if continuation.is_none() {
+        value["option"]["conversation_init_option"] = json!({"need_ack_conversation":true});
+    }
+    if !task_mode && continuation.is_none() {
         value["option"]["conversation_mode"] = json!(2);
     }
     if model.agent_mode != 0 || model.mode_id.is_some() {
@@ -240,13 +261,15 @@ pub fn payload(
             if let Some(conversation_mode) = &model.conversation_mode {
                 value["option"]["aggregate_params"]["conversation_mode"] = json!(conversation_mode);
             }
-        } else {
+        } else if continuation.is_none() {
             value["option"]["aggregate_params"]["conversation_mode"] = json!("2");
             let mut init_ext = json!({"model_item_key": model.id, "mode_id": mode_id});
             if let Some(effort) = effort {
                 init_ext["reasoning_effort"] = json!(effort.to_string());
             }
             value["option"]["conversation_init_ext"] = init_ext;
+        } else {
+            value["option"]["aggregate_params"]["conversation_mode"] = json!("");
         }
         if let Some(provider) = model.extra["provider_id"].as_str() {
             value["option"]["aggregate_params"]["provider_id"] = json!(provider);
@@ -270,8 +293,10 @@ pub fn payload(
             value["ext"]["general_task_param"] = json!(task.to_string());
         }
     }
-    value["ext"]["conversation_init_option"] =
-        json!(value["option"]["conversation_init_option"].to_string());
+    if continuation.is_none() {
+        value["ext"]["conversation_init_option"] =
+            json!(value["option"]["conversation_init_option"].to_string());
+    }
     Ok(value)
 }
 fn unsupported(message: &str) -> Error {

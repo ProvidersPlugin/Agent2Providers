@@ -13,9 +13,9 @@
 Agent2API 的提供商插件采用**单提供商独立 WASM 包**架构：
 
 - **无 WASI 沙箱**：只允许编译为 `wasm32-unknown-unknown`，禁止任何 `wasi_snapshot_preview1` / `wasi:*` 导入，不能直接访问本机文件系统、环境变量或任意套接字。
-- **按能力与域名最小授权**：所有网络请求、账号读写、流式输出和登录交互都通过宿主能力完成，并在 `wasm.json` 中显式声明 `requires`（能力清单）与 `origins`（精确的 `https://host[:port]` 白名单，不支持通配符）。
+- **按能力与域名最小授权**：所有网络请求、账号读写、流式输出和登录交互都通过宿主能力完成，并在 `wasm.json` 中显式声明 `requires`（能力清单）与 `origins`（精确 `https://host[:port]` 白名单，或受控单级子域通配 `https://*.<注册域名>`）。
 - **单包单提供商**：每个插件包只声明一个提供商身份，账号与模型完全隔离；禁止携带自定义 `ui/` 页面目录，登录表单由主程序在桌面端、网页端和移动端统一渲染。
-- **体积与资源限制**：ZIP 包最大 **24 MiB**，`.wasm` 文件最大 **16 MiB**，`memory_mib` 范围为 **8–256**（默认 `128`；主程序运行期为普通调用保底 `128`、为对话调用保底 `256`，并按入站消息体积放大，封顶 1 GiB）。主程序与插件之间的单条消息上限为 **128 MiB**，单次调用的资源池为 **128 MiB**；用旧版 SDK 构建、未上报上限的插件仍按 16 MiB 运行（详见[第 8 节](#8-协议变更记录)）。
+- **体积与资源限制**：ZIP 包最大 **24 MiB**，`.wasm` 文件最大 **16 MiB**，`memory_mib` 范围为 **8–256**（默认 `128`；主程序运行期为普通调用保底 `128`、为对话调用保底 `256`，并按入站消息体积放大，封顶 1 GiB）。主程序与插件之间的单条消息上限为 **128 MiB**，单次调用的资源池为 **128 MiB**，`protocol.request` 请求协议转换（`3.7.4` 之后）同步对齐该单条消息上限（超限返回 413；流式 `protocol.push` 单片输出保持 4 MiB）；用旧版 SDK 构建、未上报上限的插件仍按 16 MiB 运行（详见[第 8 节](#8-协议变更记录)）。
 
 ---
 
@@ -94,6 +94,7 @@ my-provider-plugin/
 - `id`：全局唯一包标识，建议使用 `agent2api-wasm-<name>`，只含小写字母、数字和连字符。
 - `protocol`：固定为 `1`。
 - `providers`：仅允许包含 **1** 个提供商对象；若属于网页端反代提供商，可额外设置 `"provider_category": "web"`（详见 `Agent2WebProviders`）。
+- `min_app_version` / `minAppVersion`（可选）：合法 semver 字符串，声明该插件版本要求的最低主程序版本；**严禁在 `wasm.json` 中新增未支持的顶层字段**（否则旧主程序会因严格校验报「Wasm 权限清单格式无效」）。
 - 禁止在 `pack.json` 中声明 `ui` 字段，也禁止在包内放入 `ui/` 目录。
 
 ### `wasm.json`
@@ -123,8 +124,8 @@ my-provider-plugin/
 
 - `abi`：固定为 `1`。
 - `verified`：完成真实账号全链路验收前必须保持 `false`，不得虚标。
-- `origins`：仅允许精确的 `https://` 源（不含路径、查询参数或通配符），插件发起的任何 HTTP 请求都必须在白名单内。
-- `requires`：仅声明实际使用到的能力；常用能力包括 `http.v1`、`http.timeout.v1`、`accounts.cas.v1`、`accounts.identity.v1`、`locks.v1`、`clock.v1`、`random.v1`、`state.v1`、`catalog.v1`、`catalog.accounts.v1`、`chat.stream.v1`、`login.forms.v1`、`login.interaction.v1`、`resources.v1`、`errors.v1`。
+- `origins`：支持精确 `https://host[:port]` 来源及受控单级子域通配来源 `https://*.<注册域名>`（仅默认 443 端口、仅匹配单级子域，不匹配裸域或多级子域，拒绝本机/内网/保留后缀、公共二级后缀与多租户云/托管平台后缀；不含路径、查询参数或账号密码），插件发起的任何 HTTP 请求都必须在白名单内且不跟随重定向。
+- `requires`：仅声明实际使用到的能力；常用开放能力涵盖网络与流式（`http.v1`、`http.timeout.v1`、`http.account-origin.v1`、`websocket.v1`、`chat.stream.v1`）、账号与目录（`accounts.cas.v1`、`accounts.identity.v1`、`catalog.v1`、`catalog.accounts.v1`）、登录与人机验证（`login.forms.v1`、`login.interaction.v1`、`login.callback.v1`、`login.device.v1`、`login.sms.v1`、`login.managed.v1`、`login.loopback.v1`、`login.captcha.aliyun.v1`、`login.captcha.geetest.v1`、`login.captcha.alicom4.v1`、`login.sms.alicom4.v1`）、签到与令牌池验证（`verification.claim.v1`、`verification.account.v1`）、资源与图片（`resources.v1`、`resources.inbound-images.v1`、`resources.fetch-public.v1`、`images.v1`）、后台任务与客户端切号（`tasks.v1`、`desktop.launch.v1`）以及基础工具（`locks.v1`、`clock.v1`、`random.v1`、`state.v1`、`sessions.v1`、`settings.v1`、`settings.schema.v1`、`runtime.*`、`request.context.v1`、`errors.v1`）。
 
 ---
 
@@ -239,6 +240,72 @@ cargo build --release --target wasm32-unknown-unknown
 ---
 
 ## 8. 协议变更记录
+
+### 2026-12（3.7.7 之后）：新增 7 款高频跨端人机验证引擎与受控宿主承载页
+
+- **变更内容**：主程序在原有阿里云（V2/V3）、极验三代与阿里号码认证基础上，新增 7 项登录/短信人机验证能力：`login.captcha.tcaptcha.v1`（腾讯验证码 2.0 国内/国际版，支持可选 `aidEncrypted` → `{ ticket, randstr }`）、`login.captcha.geetest4.v1`（极验四代 `gt4.js` → `{ lot_number, captcha_output, pass_token, gen_time }`）、`login.captcha.yidun.v1`（网易易盾 NECaptcha → `{ validate, token? }`）、`login.captcha.dingxiang.v1`（顶象 → `{ token }`）、`login.captcha.turnstile.v1`（Cloudflare Turnstile → `{ token }`）、`login.captcha.recaptcha.v1`（Google reCAPTCHA v2，默认支持 `recaptcha.net` 镜像与 `google` 切换 → `{ token }`）与 `login.captcha.hcaptcha.v1`（hCaptcha → `{ token }`）。同时放宽全部非阿里云 `login.captcha.*.v1` 的前置依赖为 `login.interaction.v1` 或 `login.sms.v1` 任一，且除极验三代外均支持作为短信初始验证（`sms.challenge`）与动态挑战；对校验来源域名的 6 款引擎改由主程序专用静态端点 `/api/plugin-captcha/frame/{engine}` 承载（按引擎严格 CSP、禁止 `connect-src 'self'`、`MessageChannel` 独占握手），强绑官网域名的站点可继续以桌面端 `login.webview-capture.v1` 兜底。`agent2api-wasm-sdk` 同步补齐 7 款引擎的 `login::*` 结构体、`Captcha::*` 构造器与 `sms::Challenge::*` 变体。
+- **生效版本**：主程序 `3.7.7` 之后的发布版本、更新后的 `agent2api-wasm-sdk` 及内置「Agent2API 插件制作」Skill（`1.0.16`）。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 及原有 3 款人机验证能力不变）；使用新验证能力的插件在 `<= 3.7.7` 旧主程序上会被能力预检拦截并提示升级主程序，建议同步在 `pack.json` 标注对应 `min_app_version`。
+
+### 2026-12（3.7.7 / 后续版本）：`pack.json` 支持可选 `min_app_version` / `minAppVersion` 与分发目录版本级兼容元数据
+
+- **变更内容**：`pack.json` 新增可选字段 `min_app_version` / `minAppVersion`（合法 semver 字符串），管理后台、官网 `/api/plugins/catalog` 及社区目录（`community-plugins.json`）同步在版本级输出 `abi`、`requires`、`minAppVersion`（同时根据特征自动推导最低主程序版本，与显式值取 semver 最大值），供客户端在下载前做兼容预检拦截与跳过自动更新；构建仓库发布校验脚本同步校验该字段为合法 semver。**严禁在 `wasm.json` 中新增未支持的顶层字段**（否则旧主程序会因严格校验报「Wasm 权限清单格式无效」）。
+- **生效版本**：主程序 `3.7.7` 及后续版本生效客户端下载前拦截与跳过自动更新（管理后台目录即刻兼容）。
+- **兼容性与迁移**：对既有插件 **100% 向后兼容**（所有新增字段均为可选，旧插件无需修改，旧客户端自动忽略目录新字段）。
+
+### 2026-12（3.7.5 之后）：提供商插件支持可选账号型批量网页抓取（`web-search.capabilities` / `web-fetch.fetch`）
+
+- **变更内容**：主程序扩展 `admin.action` `"web-search.capabilities"`（`version: 1`），新增可选 `"fetch": true` 与 `"max_fetch_urls"`（`1..=10`，默认 `10`），并与 `"search": true` 解耦（插件可仅支持搜索、仅支持抓取或同时支持两者，无需新增 `requires`）；同时新增可选 `admin.action` `"web-fetch.fetch"`（入参 `{ "urls", "timeout_seconds" }`，返回 `{ "pages": [{ "requestedUrl"|"requested_url"?, "url", "title"?, "content"|"markdown"|"text", "publishedDate"|"published_date"? }], "errors"?: [{ "url", "code"?, "message"? }] }`）。宿主按 `max_fetch_urls` 对同一绑定账号分批串行抓取、保持输入顺序并裁剪正文，在 Skill / REST（`/api/web-search/fetch`）/ MCP 三通道统一执行网关 Key 提供商权限校验，并在后台支持单测抓取（`operation: "fetch"`）。
+- **生效版本**：主程序 `3.7.5` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.14`）。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（`protocol: 1`、`abi: 1`、`requires` 不变；仅声明 `search: true` 的既有插件自动按 `fetch: false` 兼容）；声明 `fetch: true` 的新版插件在 `<= 3.7.5` 旧主程序上不会被识别为抓取来源，使用前需先升级主程序。
+
+### 2026-12（3.7.5 之后）：新增四项通用去耦合宿主能力（`crypto.pow.v1`、`login.webview-capture.v1`、`desktop.credentials.declarative.v1` 及放宽 `custom_loopback_profiles`）
+
+- **变更内容**：主程序新增通用受控 PoW 计算服务 `crypto.pow.v1`（`crypto.pow.solve`，支持 `cap_sha256`、`sha256_prefix`、`keccak256_match`/`deepseek_hash_v1`，限并发 4 / 60 秒 / 8,000,000 哈希 / 难度 2,000,000，旧 `crypto.deepseek-pow.v1` 与 `crypto.monkeycode-cap.v1` 底层复用）；放宽 `managed_login.custom_loopback_profiles`（改为仅精确拦截 6 个内置旧版 profile ID 冲突，端口上限 16、授权来源上限 48，取消 `kiro` 特例上限）；新增声明式桌面端网页抓登录 `login.webview-capture.v1`（`wasm.json` `webview_capture`，无自定义脚本，仅声明属 `origins` 的公网精确 HTTPS `target_origins`、PSL 同站 `cookie_domains`、Cookie/localStorage 白名单与全部必填完成条件、`stable_ms` ≤ 10 秒）；新增声明式本机只读凭据源 `desktop.credentials.declarative.v1`（`wasm.json` `desktop_credentials`，支持 `json_file`、只读 `sqlite` 与 `keyring`，拦截敏感路径/符号链接并支持 `remote_snapshot: true`）。`agent2api-wasm-sdk` 同步补充 `sdk::pow`、`sdk::desktop_credentials` 与 `sdk::webview_capture` 通用封装。
+- **生效版本**：主程序 `3.7.5` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.13`）。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 与旧能力/旧辅助声明全部保留）；使用新能力或放宽后回环上限的插件在 `<= 3.7.5` 旧主程序上会被校验拦截，安装前需先升级主程序。
+
+### 2026-12（3.7.5 之后）：`provider.info` 新增统一账户错误语义声明（`error_semantics`）、动态登录声明与运行时图标自动加载
+
+- **变更内容**：主程序在凭证维护、余额查询、账号预热与对话转发中改为按统一标准语义自动处置，插件可在 `provider.info` 握手返回中新增可选顶层数组 `error_semantics`（格式 `[{ "semantic": "<标准语义>", "codes": ["..."] }]`，最多 32 条、每条最多 64 个码），支持 7 个标准语义：`relogin_required`、`refresh_unconfirmed`、`verification_required`、`service_restricted`、`account_ineligible`、`quota_exhausted`、`no_usage_retry`；`agent2api-wasm-sdk::error_rules` 同步提供 `SEMANTIC_*` 常量、`semantic(...)` 与 `attach_semantics(...)`（同时在 `sdk::Error` 预留默认不序列化的可选 `account_semantic` 字段）。桌面端登录窗口同步在 `login.start` 响应中新增可选 `callbackUrls` / `callbacks` 与 `login_ui` 行为开关（`allowHttpsPopups`、`directLoopbackCallback`、`socialRestore`），且 `/plugins/runtime/providers/<id>.(png|svg|webp|jpg)` 改为优先从已安装插件包动态读取自带图标。
+- **生效版本**：主程序 `3.7.5` 之后的发布版本及更新后的 `agent2api-wasm-sdk`。
+- **兼容性与迁移**：既有官方与第三方插件 **100% 向后兼容**（`protocol: 1`、`abi: 1`、`requires` 不变）；在 `provider.info` 中声明 `error_semantics` 对 `<= 3.7.5` 旧主程序完全无害（旧主程序自动忽略），无需改动运行期错误 `code`；注意 `sdk::Error.account_semantic` 仅限主程序 `> 3.7.5` 使用，跨版本分发请优先使用 `provider.info` 的 `error_semantics`。
+
+### 2026-12（3.7.4 之后）：`protocol.request` 协议转换上限对齐插件消息通道（128 MiB / 旧插件 16 MiB）并优化 413 与资源超限报错
+
+- **变更内容**：主程序将 `protocol.convert.v1` 中 `protocol.request` 的入参及转换结果 JSON 大小上限由 4 MiB 放宽为对齐当前插件的单条消息通道上限（新版 SDK 插件 **128 MiB**，旧版未导出 `a2a_message_limit` 的插件 **16 MiB**，预留 11 字节回包信封），并在握手契约 `limits` 中新增 `protocolRequestBytes`（128 MiB）；流式响应转换（`protocol.push`）仍保持 4 MiB 单次输出护栏不变。`protocol.request` 超限时改用 `plugin_request_too_large`（HTTP **413**、不可重试 `BadRequest`）并返回可读尺寸与建议，避免客户端按 503 临时故障重试；同步补齐宿主 `plugin_resource_limit` 内置提示白名单，兜底分支不再静默吞掉底层原因。
+- **生效版本**：主程序 `3.7.4` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.12`）。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**，无需改代码或重新打包（`protocol: 1`、`abi: 1`、`requires` 不变）；升级主程序后，新版 SDK 插件自动获得 128 MiB 请求协议转换上限，旧版 SDK 插件自动由 4 MiB 放宽至 16 MiB（重编至新版 SDK 可升至 128 MiB）。
+
+### 2026-12（3.7.3 之后）：`desktop.launch.v1` 新增 `presence_file` 标记文件存储与 `keyring` 清空支持
+
+- **变更内容**：主程序 `desktop_launch.clients[].resources[].storage` 新增 `"kind": "presence_file"`（受安全路径校验约束，上限 4 KiB，支持 Windows 与 Linux，按布尔值原子创建空文件或删除，并纳入加密备份与 CAS 回滚），同时 `"kind": "keyring"` 在 `desktop.launch.prepare` 中新增支持传入 `null` 清空指定 Windows 凭据条目（含备份还原）。官方 `wasm/antigravity` 同步适配 Antigravity 2.41+ 双槽位统一登录机制，切号时清理 `~/.gemini/antigravity-unified-session` 标记文件及 `gemini:antigravity-unified` 统一槽位凭据。
+- **生效版本**：主程序 `3.7.3` 之后的发布版本、更新后的 `agent2api-wasm-antigravity` 与内置「Agent2API 插件制作」Skill（`1.0.11`）。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 不变）；使用 `presence_file` 或向 `keyring` 传 `null` 的新版插件在 `<= 3.7.3` 的旧版主程序上会被校验拒绝，更新插件前请先升级主程序。
+
+### 2026-12（3.6.11 之后）：`wasm.json` 新增静态关键词替换规则声明（`sanitize_rules`）
+
+- **变更内容**：`wasm.json` 新增可选字段 `sanitize_rules`（无需新增 `requires` 能力），允许提供商插件静态声明专属出站关键词替换规则（单插件最多 32 条，`pattern` / `replacement` 各最多 1024 字符，支持 `literal` / `regex`、正则删除重复清理与 `roles` 角色限定）。插件规则仅对该插件自身生效，受全局「关键词替换」开关控制；用户可在「设置 → 安全 → 关键词替换 → 插件自带规则」按来源查看、启停、编辑、删除或一键恢复默认，用户删改不会被插件升级或重启覆盖，卸载插件时自动清理。
+- **生效版本**：主程序 `3.6.11` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.10`）。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 不变，未声明 `sanitize_rules` 默认为空）；声明了 `sanitize_rules` 的新版插件在 `<= 3.6.11` 的旧版主程序上会被严格清单校验拒绝，安装前请先升级主程序。
+
+### 2026-12（3.6.8 之后）：放宽通用网页授权登录回调（多阶段回调、自定义参数/无 `state`、`POST` 表单回调、双通道轮询完成与路径绑定网关回调）
+
+- **变更内容**：主程序扩展 `wasm.json` 的 `managed_login.custom_loopback_profiles`（最多 8 组，仅用自定义配置时可省略顶层 `authorization_origins`），新增可选字段 `callback_method`（`"get"` / `"post_form"`，支持仅限已声明 `authorization_origins` 的 CORS 锁定 `POST` 表单与 `OPTIONS` 预检）、`require_state`（设为 `false` 时强制 `ports: [0]` 随机高位端口）、`state_param`、`code_param`、`redirect_in_query`、`redirect_param` 与 `allow_poll_completion`（允许发布浏览器步骤后由 `login.poll` 原子收尾）；支持在 `login.callback` 消费本步输入后继续链式开启下一阶段监听并发布下一步（单次登录最多切换 6 步）。同时 `login.callback.v1` 新增路径绑定路由 `GET /api/session/login/wasm-callback/{flow}`，并在 `login.start` 中一并注入 `callback_url_with_flow` 与 `callback_origin`。`agent2api-wasm-sdk` 的 `login::managed` 同步新增 `publish_browser_with_options`、`CallbackInput` 与 `take_callback_input`。
+- **生效版本**：主程序 `3.6.8` 之后的发布版本及同步更新后的 `agent2api-wasm-sdk`。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 与既有默认值不变）；使用了新增清单字段或 `/api/session/login/wasm-callback/{flow}` 路由的新版插件在 `<= 3.6.8` 的旧版主程序上会被校验拦截或找不到路由，安装前请先升级主程序。
+
+### 2026-12（3.6.6 之后）：全面开放人机验证、通用二维码、入站图片、验证令牌池与受控本机 OAuth 回调
+
+- **变更内容**：主程序解除多项宿主能力的官方白名单限制，向所有第三方 WASM 插件全面开放：入站对话图片资源通道（`resources.inbound-images.v1`）、通用二维码登录（`login.interaction.v1` `qr` 支持离线 `text`、内联 `imageDataUrl` 与 `origins` 白名单 URL）、登录与短信阿里云 V2/V3 及自定义 `captchaId` 的 Alicom4 验证（`login.captcha.aliyun.v1`、`login.captcha.alicom4.v1`、`login.sms.alicom4.v1`）、账号/模型请求验证令牌池（`verification.account.v1`，三端原生管理界面 + `/api/verification/captcha` 通用接口）以及受控自定义本机 OAuth 回调端口（`wasm.json` `managed_login.custom_loopback_profiles`，移动端同步支持托管登录）。`agent2api-wasm-sdk` 同步新增 `login::AliyunCaptcha`、`login::Alicom4`、`login::Captcha`、`login::Qr` 与 `login::sms::Challenge::Aliyun` 类型。同步将已开放的签到验证（`verification.claim.v1`）、短信/设备码/回调登录、插件周期任务（`tasks.v1`）、按账号动态源（`http.account-origin.v1`）与客户端切号（`desktop.launch.v1`）纳入公开能力列表。
+- **生效版本**：主程序 `3.6.6` 之后的发布版本及更新后的 `agent2api-wasm-sdk`。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 不变）；使用了上述新开放能力的插件在 `<= 3.6.6` 的旧版主程序上会被清单校验拦截，安装前请先升级主程序。
+
+### 2026-12（3.6.6 之后）：`wasm.json` `origins` 新增受控单级子域通配白名单
+
+- **变更内容**：主程序 `wasm.json` 的 `origins` 除精确 `https://host[:port]` 来源外，新增支持受控单级子域通配来源 `https://*.<注册域名>`（仅默认 443 端口、仅匹配单级子域、不匹配裸域或多级子域；拒绝本机/内网/保留后缀、公共二级后缀及常见多租户托管/云平台共享域名；禁止与 `account_origin` 重叠；禁止自动重定向；纯直连时拦截本机/私网/保留段 IP）。第三方目录与 `#agent2api-plugin` 社区巡检同步支持。官方 `wasm/qwenwork-intl` 基于该能力接入桌面 `chat-modes` 模型目录与 MaaS 动态会话通道（`https://*.qwenwork.ai`）。
+- **生效版本**：主程序 `3.6.6` 之后的发布版本及更新后的 `agent2api-wasm-qwenwork-intl`。
+- **兼容性与迁移**：仅声明精确 `origins` 的既有插件 **100% 向后兼容**；声明了 `https://*.<域名>` 的新版插件在 `<= 3.6.6` 的旧版主程序上会被清单校验拒绝，升级插件前需先升级主程序。
 
 ### 2026-12（3.6.2-beta.3 之后）：`desktop.launch.v1` 支持 Linux 命令行切号与远程服务器切号
 

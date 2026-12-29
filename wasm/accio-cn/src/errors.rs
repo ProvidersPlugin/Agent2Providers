@@ -31,34 +31,11 @@ pub fn domestic(mut error: Error) -> Error {
 }
 
 pub fn upstream(status: u16, code: &str, message: &str, secrets: &[&str]) -> Error {
-    // 当前国内 ADK 的 402 可能带 unauthorized 文案，但它是积分闸门，不消耗刷新链。
-    let effective = if status == 402 || (200..300).contains(&status) && code == "402" {
-        429
-    } else {
-        status
-    };
-    domestic(shared_errors::upstream(effective, code, message, secrets))
+    domestic(shared_errors::upstream(status, code, message, secrets))
 }
 
 pub fn classify(status: u16, body: &Value) -> Value {
-    let business = [
-        "upstreamCode",
-        "upstream_code",
-        "code",
-        "errorCode",
-        "error_code",
-    ]
-    .iter()
-    .find_map(|key| shared_errors::number(&body[*key]));
-    let effective = if status == 402 || (200..300).contains(&status) && business == Some(402) {
-        429
-    } else {
-        status
-    };
-    let mut value = shared_errors::classify(effective, body);
-    if business == Some(402) && (200..300).contains(&status) {
-        value["upstream_code"] = json!(402);
-    }
+    let mut value = shared_errors::classify(status, body);
     value["message"] = json!(own_message(value["message"].as_str().unwrap_or("")));
     value
 }

@@ -13,6 +13,13 @@ pub const USER_INFO: &str =
     "/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing";
 pub const USAGE: &str = "/api/v1/adapter/user/account-context?include=user,plan,quota";
 pub const MODELS: &str = "/algo/api/v2/model/list?Encode=1";
+pub const CHAT_MODES: &str = "/api/desktop/chat-modes";
+pub const DESKTOP_SESSIONS: &str = "/api/desktop-sessions";
+pub const MAAS_EXCHANGE_PATH: &str = "/v1/access-tokens/exchange";
+pub const MAAS_CHAT_PATH: &str = "/v1/chat/completions";
+pub const MAAS_MESSAGES_PATH: &str = "/v1/messages";
+pub const MAAS_RESPONSES_PATH: &str = "/v1/responses";
+pub const MAAS_HOST_SUFFIX: &str = ".qwenwork.ai";
 pub const CHAT: &str =
     "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1";
 pub const COSY_VERSION: &str = "1.1.52";
@@ -23,6 +30,12 @@ pub const PRODUCT: &str = "qoder_work";
 pub const BUSINESS_TYPE: &str = "agent";
 pub const STAGE: &str = "processing";
 pub const USER_AGENT: &str = "qoderwork/1.1.0";
+pub const MAAS_CLIENT_VERSION: &str = "1.2.1";
+pub const MAAS_CLIENT_RELEASE: &str = "1.2.1-26092107";
+pub const MAAS_CLIENT_BUILD: &str = "26092107";
+pub const MAAS_USER_AGENT: &str = "qoderwork/1.2.1";
+pub const MAAS_REFRESH_SLACK_MS: i64 = 10 * 60_000;
+pub const MAAS_FALLBACK_TTL_MS: i64 = 60 * 60_000;
 pub const REFRESH_TARGET: &str = "c";
 pub const MAX_TOKEN: usize = 64 * 1024;
 pub const REFRESH_MARGIN: i64 = 60 * 60_000;
@@ -32,5 +45,5 @@ pub const STATIC_CONTEXT: i64 = 131_072;
 pub const REMOTE_CONTEXT_FALLBACK: i64 = 1_024_000;
 pub const MAX_OUTPUT: i64 = 32_768;
 pub const EVIDENCE_NOTE: &str =
-    "国际主机及授权参数有原生来源证据；续期、COSY、目录和额度字段多处沿用原生基线推断，尚未在国际账号实测";
+    "国际主机、授权参数及桌面 chat-modes / MaaS 会话协议已接入，尚未在国际账号完成全链路实测";
 pub const WALLETS_NOTE: &str = "国际钱包接口未取证，本插件不请求或补造分池余额；不代表上游没有钱包";

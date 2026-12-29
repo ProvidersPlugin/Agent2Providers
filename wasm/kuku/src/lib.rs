@@ -26,7 +26,9 @@ mod util;
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 agent2api_wasm_sdk::export_provider!(handle);
 fn metadata() -> Value {
-    use agent2api_wasm_sdk::error_rules::{attach, class};
+    use agent2api_wasm_sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_RELOGIN_REQUIRED,
+    };
     let meta = json!({ "id": endpoints::ID, "label": "KukuAI 库库", "order": 19,
         "capabilities": { "chat": true, "stateful": true, "refresh": false, "model_refresh": true,
             "usage": true, "checkin": true, "claims": false, "web_login": true,
@@ -41,7 +43,7 @@ fn metadata() -> Value {
         "account_features": { "usage": true, "identifier": ["uid"], "expiry": [], "long_lived": false },
         "checkin": { "description": "库库30天签到与已完成旧每日任务领奖；未完成对话任务不会伪报或自动消费", "modes": ["checkin"], "daily": true },
         "default_models": models::fallback()["models"] });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("auth", &[401], &["kuku_auth", "-6", "1000004"]),
@@ -49,6 +51,10 @@ fn metadata() -> Value {
             class("content", &[], &["kuku_content_blocked"]),
         ],
         vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![semantic(SEMANTIC_RELOGIN_REQUIRED, &["kuku_auth"])],
     )
 }
 fn handle(method: &str, params: Value) -> Result<Value> {

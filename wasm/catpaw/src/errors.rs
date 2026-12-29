@@ -5,6 +5,7 @@ use agent2api_wasm_sdk::{json, Error, Value};
 use crate::gates;
 
 pub const INVALID: &str = "catpaw_invalid_request";
+pub const BALANCE: &str = "catpaw_balance";
 
 pub fn invalid(message: &str) -> Error { Error::http(400, message).with_code(INVALID) }
 pub fn protocol(message: &str) -> Error { Error::http(502, message).with_code("catpaw_protocol") }
@@ -116,6 +117,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
         "catpaw_refresh_unavailable" => gates::REFRESH,
         "desktop_credentials_unavailable" => "CatPaw 本机登录态不可读或格式不支持，请先在网关电脑上的官方客户端登录",
         "catpaw_auth" => "CatPaw 登录凭据已失效，请重新登录；本机来源请在网关电脑上的官方客户端重新登录",
+        BALANCE => "CatPaw 当前账号余额不足，请检查可用积分或切换其他账号",
         "catpaw_invalid_request" => "CatPaw 请求格式不符合要求，换账号无法解决",
         code if code.starts_with("catpaw_turn_") || code.starts_with("catpaw_account_") || code.starts_with("catpaw_call_") => &turn_message.message,
         _ => "CatPaw 操作失败，未根据状态码推断额度耗尽或自动续期",

@@ -11,7 +11,8 @@
   "helpers": ["desktop.credentials.loomy.v1"],
   "origins": [
     "https://account.xfinfr.com",
-    "https://loomyad.xunfei.cn"
+    "https://loomyad.xunfei.cn",
+    "https://loomy.xunfei.cn"
   ],
   "memory_mib": 128,
   "concurrency": 8

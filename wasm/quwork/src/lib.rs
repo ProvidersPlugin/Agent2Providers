@@ -21,7 +21,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::{attach, class};
+    use sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_NO_USAGE_RETRY,
+        SEMANTIC_QUOTA_EXHAUSTED, SEMANTIC_RELOGIN_REQUIRED, SEMANTIC_VERIFICATION_REQUIRED,
+    };
     let meta = json!({ "id": "quwork", "label": "QuWork", "order": 33,
         "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": true, "claims": true, "web_login": true,
@@ -33,7 +36,7 @@ fn metadata() -> Value {
             "identifier": ["uid", "phone"], "expiry": ["expiresAt"] },
         "checkin": { "description": "QuWork 每日奖励：先查后领、回查确认；结果不明时不重复提交。", "daily": true, "modes": ["checkin"] },
         "refusal_finishes": ["content_filter"], "refusal_markers": [], "default_models": models::defaults() });
-    attach(
+    let meta = attach(
         meta,
         vec![
             class("balance", &[402], &["quwork_balance"]),
@@ -42,6 +45,18 @@ fn metadata() -> Value {
             class("content", &[], &["quwork_content"]),
         ],
         vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(
+                SEMANTIC_RELOGIN_REQUIRED,
+                &["quwork_model_expired", "quwork_account_expired"],
+            ),
+            semantic(SEMANTIC_VERIFICATION_REQUIRED, &["quwork_captcha"]),
+            semantic(SEMANTIC_QUOTA_EXHAUSTED, &["quwork_balance"]),
+            semantic(SEMANTIC_NO_USAGE_RETRY, &["usage_not_configured"]),
+        ],
     )
 }
 

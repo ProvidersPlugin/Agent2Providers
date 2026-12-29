@@ -142,6 +142,15 @@ pub fn version_refused_error(version: Option<&str>) -> Error {
     Error::http(400, message).with_code("zcode_version_refused")
 }
 
+pub fn risk_message(version: Option<&str>) -> String {
+    match version.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(version) => format!(
+            "ZCode 上游风控拒绝（3012，当前客户端版本 {version}），不是额度耗尽；已停止本次重试，请检查版本设置是否与最新官方客户端一致或到官方客户端核对"
+        ),
+        None => "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请检查版本设置是否与最新官方客户端一致或到官方客户端核对".to_string(),
+    }
+}
+
 pub fn classify(status: u16, body: &Value) -> Value {
     let code = code(body);
     let raw = message(body);
@@ -164,7 +173,7 @@ pub fn classify(status: u16, body: &Value) -> Value {
         (
             "fatal",
             failed,
-            "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请到官方客户端核对",
+            "ZCode 上游风控拒绝（3012），不是额度耗尽；已停止本次重试，请检查版本设置是否与最新官方客户端一致或到官方客户端核对",
         )
     } else if code == Some(3007) {
         (
@@ -273,6 +282,17 @@ pub fn failure(status: u16, body: &Value) -> Error {
     error
 }
 
+pub fn failure_with_version(status: u16, body: &Value, version: Option<&str>) -> Error {
+    if version_refused(status, body) {
+        return version_refused_error(version);
+    }
+    let mut error = failure(status, body);
+    if risk(status, body) {
+        error.message = risk_message(version);
+    }
+    error
+}
+
 pub fn retry(_params: &Value) -> Value {
     json!({ "action": "default" })
 }
@@ -296,4 +316,32 @@ pub fn event(error: &Error) -> Value {
     json!({ "error": { "message": error.message, "code": error.code, "upstreamCode": error.upstream_code,
         "status": error.status.unwrap_or(502), "type": if error.status == Some(429) { "rate_limit_error" }
         else if error.status == Some(401) { "authentication_error" } else { "upstream_error" } } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risk_3012_includes_effective_version_and_preserves_classification() {
+        let body = json!({
+            "code": 3012,
+            "msg": "request has been blocked due to unusual activity."
+        });
+        let err = failure_with_version(405, &body, Some("4.0.0"));
+        assert_eq!(err.status, Some(405));
+        assert_eq!(err.code.as_deref(), Some("3012"));
+        assert_eq!(err.upstream_code, Some(3012));
+        assert!(err.message.contains("3012"));
+        assert!(err.message.contains("4.0.0"));
+        assert!(err.message.contains("版本设置"));
+
+        let classified = classify(405, &body);
+        assert_eq!(classified["kind"], json!("fatal"));
+        assert_eq!(classified["status"], json!(405));
+        assert_eq!(classified["upstream_code"], json!(3012));
+        assert!(classified["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("版本设置")));
+    }
 }

@@ -2,7 +2,7 @@
 //! system_instruction、parameters_json、args_json、response_json、tool_config 都必须保留字符串语义。
 //! 图片 inline_data/file_data 直接交上游；没有已确认的 Accio 文件上传接口，不编造 multipart。
 
-use crate::{credentials::Credentials, endpoints, reasoning, util};
+use crate::{credentials::Credentials, endpoints, network, reasoning, util};
 use agent2api_wasm_sdk::{http, json, Error, Result, Value};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::HashMap;
@@ -171,6 +171,18 @@ fn push(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
 }
 
 pub fn build(body: &Value, entry: &Value, credential: &Credentials) -> Result<Value> {
+    build_with_request_id(body, entry, credential, util::uuid)
+}
+
+fn build_with_request_id<F>(
+    body: &Value,
+    entry: &Value,
+    credential: &Credentials,
+    next_request_id: F,
+) -> Result<Value>
+where
+    F: FnOnce() -> Result<String>,
+{
     let messages = body["messages"]
         .as_array()
         .filter(|messages| !messages.is_empty())
@@ -331,10 +343,25 @@ pub fn build(body: &Value, entry: &Value, credential: &Credentials) -> Result<Va
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Error::http(502, "Accio 目录缺少上游模型标识"))?;
-    let request_id = util::uuid()?;
-    let mut output = json!({ "model": model, "tenant": endpoints::TENANT, "iai_tag": endpoints::IAI_TAG,
-        "empid": "", "request_id": request_id, "message_id": format!("msg-{request_id}"), "token": credential.access,
-        "contents": contents, "system_instruction": system.join("\n\n"), "properties": { "normalized_response": "true" } });
+    let request_id = next_request_id()?;
+    let utdid = network::effective_utdid(credential);
+    let mut output = json!({
+        "model": model,
+        "tenant": endpoints::TENANT,
+        "iai_tag": endpoints::IAI_TAG,
+        "empid": "",
+        "request_id": request_id,
+        "message_id": format!("msg-{request_id}"),
+        "token": credential.access,
+        "contents": contents,
+        "system_instruction": system.join("\n\n"),
+        "properties": {
+            "normalized_response": "true",
+            "utdid": utdid,
+            "version": endpoints::VERSION,
+            "appKey": endpoints::APP_KEY
+        }
+    });
     let mut tools = Vec::new();
     if !choice.is_some_and(|value| value == "none") {
         for tool in body["tools"].as_array().into_iter().flatten() {
@@ -402,4 +429,66 @@ pub fn build(body: &Value, entry: &Value, credential: &Credentials) -> Result<Va
         .with_code("plugin_request_too_large"));
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_with_request_id;
+    use crate::{credentials::Credentials, endpoints, network};
+    use agent2api_wasm_sdk::json;
+
+    fn sample_credential(device: &str) -> Credentials {
+        Credentials {
+            access: "probe-access-token".into(),
+            refresh: String::new(),
+            expires: None,
+            user: "user-1062".into(),
+            email: String::new(),
+            name: String::new(),
+            device: device.into(),
+            sgcookie: String::new(),
+        }
+    }
+
+    #[test]
+    fn build_populates_properties_with_utdid_version_and_app_key() {
+        let credential = sample_credential("desktop-req-utdid");
+        let body = json!({
+            "messages": [{ "role": "user", "content": "hello" }],
+            "reasoning_effort": "high"
+        });
+        let entry = json!({
+            "upstreamKey": "gpt-5.4",
+            "supportsImages": true,
+            "protocolKind": "properties",
+            "reasoningEfforts": ["low", "high"]
+        });
+
+        let built = build_with_request_id(&body, &entry, &credential, || {
+            Ok("00000000-0000-4000-8000-000000001062".into())
+        });
+        assert!(built.is_ok());
+        if let Ok(output) = built {
+            assert_eq!(output["properties"]["normalized_response"], json!("true"));
+            assert_eq!(output["properties"]["utdid"], json!("desktop-req-utdid"));
+            assert_eq!(output["properties"]["version"], json!(endpoints::VERSION));
+            assert_eq!(output["properties"]["appKey"], json!(endpoints::APP_KEY));
+            assert_eq!(output["properties"]["reasoning_effort"], json!("high"));
+            assert_eq!(output["include_thoughts"], json!(true));
+        }
+
+        let missing_device = sample_credential("");
+        let fallback_built = build_with_request_id(&body, &entry, &missing_device, || {
+            Ok("00000000-0000-4000-8000-000000001063".into())
+        });
+        assert!(fallback_built.is_ok());
+        if let Ok(output) = fallback_built {
+            let utdid = output["properties"]["utdid"].as_str().unwrap_or("");
+            assert!(!utdid.is_empty());
+            assert_eq!(utdid, network::effective_utdid(&missing_device));
+            assert_eq!(output["properties"]["normalized_response"], json!("true"));
+            assert_eq!(output["properties"]["version"], json!(endpoints::VERSION));
+            assert_eq!(output["properties"]["appKey"], json!(endpoints::APP_KEY));
+        }
+    }
 }

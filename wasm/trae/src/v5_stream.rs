@@ -17,6 +17,7 @@ use super::{
     agent_v3_tools::{declared_call, OfferedTool},
     client, endpoints, errors,
     stream::{apply_session_cache_backfill, zero_cache_read_tokens, SessionCacheUsage},
+    text_tools::{TextToolCall, TextToolParser},
     util,
     v5::{self, V5ContinuationContext},
     v5_tools::{
@@ -28,6 +29,7 @@ use super::{
 const MAX_ROUNDS: usize = 10;
 const MAX_THOUGHT_RETRIES: usize = 3;
 const MAX_TOOL_REJECT_RETRIES: usize = 2;
+const MAX_TEXT_SEARCH_ROUNDS: usize = 3;
 const MAX_TOOL_SLOTS: usize = 512;
 const MAX_TOOL_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_REASONING_BUFFER: usize = 8 * 1024 * 1024;
@@ -97,10 +99,44 @@ struct RoundResult {
     tool_order: Vec<String>,
     tool_slots: HashMap<String, ToolDeltaSlot>,
     rejected_tools: Vec<String>,
+    text_calls: Vec<TextToolCall>,
+    truncated_text_call: bool,
 }
 
 fn has_at_least_chars(text: &str, min: usize) -> bool {
     text.len() >= min && text.chars().nth(min - 1).is_some()
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// 零拷贝有界扫描 `history.messages` 中的工具拒绝提示，避免对兆级历史数组做全量 JSON 序列化与小写拷贝。
+fn history_mentions_tool_rejected(value: Option<&Value>) -> bool {
+    const NEEDLE: &str = "not available in given tool list";
+    const MAX_SCAN_STR: usize = 256 * 1024;
+    const MAX_LEAF_STR: usize = 8 * 1024;
+    match value {
+        Some(Value::String(s)) => s.len() <= MAX_SCAN_STR && contains_ascii_ignore_case(s, NEEDLE),
+        Some(Value::Array(items)) if items.len() <= 32 => items.iter().any(|item| match item {
+            Value::String(s) => s.len() <= MAX_LEAF_STR && contains_ascii_ignore_case(s, NEEDLE),
+            Value::Object(obj) => ["content", "text", "message", "error"]
+                .iter()
+                .filter_map(|k| obj.get(*k).and_then(Value::as_str))
+                .any(|s| s.len() <= MAX_LEAF_STR && contains_ascii_ignore_case(s, NEEDLE)),
+            _ => false,
+        }),
+        Some(Value::Object(obj)) => ["content", "text", "message", "error"]
+            .iter()
+            .filter_map(|k| obj.get(*k).and_then(Value::as_str))
+            .any(|s| s.len() <= MAX_LEAF_STR && contains_ascii_ignore_case(s, NEEDLE)),
+        _ => false,
+    }
 }
 
 pub struct V5Runner<'a, S: StreamSink> {
@@ -123,6 +159,7 @@ pub struct V5Runner<'a, S: StreamSink> {
     usage_agg: UsageAgg,
     think_retries: usize,
     tool_reject_retries: usize,
+    text_search_retries: usize,
 }
 
 impl<'a, S: StreamSink> V5Runner<'a, S> {
@@ -156,6 +193,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             usage_agg: UsageAgg::default(),
             think_retries: 0,
             tool_reject_retries: 0,
+            text_search_retries: 0,
         })
     }
 
@@ -265,6 +303,20 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
         })
     }
 
+    fn open_user_text_continuation<O: V5ContinuationOpener>(
+        &self,
+        opener: &mut O,
+        text: &str,
+    ) -> Result<O::Reader> {
+        if self.context_id.is_empty() {
+            return Err(Error::http(502, "Trae v5 工具发现阶段缺少会话上下文，无法继续"));
+        }
+        let payload = self.build_continuation_payload(json!({
+            "user_message": { "messages": [{ "type": "text", "text_content": text }] }
+        }));
+        opener.open(&payload)
+    }
+
     fn continue_with_user_text<O: V5ContinuationOpener>(
         &self,
         opener: &mut O,
@@ -307,12 +359,18 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                 return Err(self.fail_and_close(err));
             }
 
-            let parsed: Vec<(String, String, Value)> = round
+            let native_parsed: Vec<(String, String, Value)> = round
                 .tool_order
                 .iter()
                 .filter_map(|key| round.tool_slots.get(key))
                 .filter(|slot| !slot.name.is_empty())
                 .map(|slot| (slot.id.clone(), slot.name.clone(), merge_v5_args(&slot.pieces)))
+                .collect();
+            let text_parsed: Vec<(String, String, Value)> = round
+                .text_calls
+                .into_iter()
+                .filter(|call| !call.name.is_empty())
+                .map(|call| (String::new(), call.name, call.arguments))
                 .collect();
 
             let is_real = |name: &str| {
@@ -322,22 +380,32 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                             || self
                                 .offered
                                 .iter()
-                                .any(|t| t.name.eq_ignore_ascii_case(name))))
+                                .any(|t| t.name.eq_ignore_ascii_case(name))
+                            || resolve_declared(self.offered, name, false).is_some()))
             };
-            let real: Vec<&(String, String, Value)> =
-                parsed.iter().filter(|(_, name, _)| is_real(name)).collect();
-            let searches: Vec<&(String, String, Value)> = parsed
+            let mut real: Vec<&(String, String, Value)> = native_parsed
+                .iter()
+                .filter(|(_, name, _)| is_real(name))
+                .collect();
+            if real.is_empty() {
+                real.extend(text_parsed.iter().filter(|(_, name, _)| is_real(name)));
+            }
+            let native_searches: Vec<&(String, String, Value)> = native_parsed
+                .iter()
+                .filter(|(_, name, _)| name == "ToolSearch")
+                .collect();
+            let text_searches: Vec<&(String, String, Value)> = text_parsed
                 .iter()
                 .filter(|(_, name, _)| name == "ToolSearch")
                 .collect();
 
-            if round.finish == "tool_calls" && !searches.is_empty() && real.is_empty() {
+            if round.finish == "tool_calls" && !native_searches.is_empty() && real.is_empty() {
                 if self.context_id.is_empty() {
                     let err = Error::http(502, "Trae v5 工具发现阶段缺少会话上下文，无法继续");
                     return Err(self.fail_and_close(err));
                 }
-                let mut results = Vec::with_capacity(searches.len());
-                for (cid, _, args) in searches {
+                let mut results = Vec::with_capacity(native_searches.len());
+                for (cid, _, args) in native_searches {
                     let names = extract_search_names(args);
                     let call_id = if cid.is_empty() {
                         format!("call_{}", self.sink.random_hex(8)?)
@@ -365,8 +433,65 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                 continue;
             }
 
-            if round.finish == "tool_calls" && !parsed.is_empty() && real.is_empty() {
+            // 模型把 ToolSearch 以 DSML/XML 文本形式漏进正文流：服务端历史里没有对应
+            // tool_call_id，必须用同一会话上下文的用户续问消息把工具定义直接喂回模型。
+            if !text_searches.is_empty() && real.is_empty() {
+                if self.text_search_retries >= MAX_TEXT_SEARCH_ROUNDS {
+                    let err = Error::http(502, "Trae v5 文本工具发现轮次超出上限");
+                    return Err(self.fail_and_close(err));
+                }
+                let mut requested_names = Vec::new();
+                for (_, _, args) in text_searches {
+                    for name in extract_search_names(args) {
+                        if !requested_names.iter().any(|existing| existing == &name) {
+                            requested_names.push(name);
+                        }
+                    }
+                }
+                let schemas = tool_search_text(&requested_names, self.offered);
+                let follow_up = format!(
+                    "[ToolSearch result]\n{schemas}\n\n\
+The requested tool definitions are provided above. Now invoke the required tool directly with DeferExecuteTool({{\"toolName\":\"<ToolName>\",\"params\":{{<arguments of the tool>}}}}). Do not call ToolSearch again for these tools, and do not output raw DSML or XML markup as plain text."
+                );
+                reader = match self.open_user_text_continuation(opener, &follow_up) {
+                    Ok(next) => next,
+                    Err(err) => return Err(self.fail_and_close(err)),
+                };
+                self.text_search_retries += 1;
+                continue;
+            }
+
+            if round.finish == "tool_calls" && !native_parsed.is_empty() && real.is_empty() {
                 let err = Error::http(502, "Trae v5 调用了客户端未声明的工具，已中止本轮");
+                return Err(self.fail_and_close(err));
+            }
+
+            if real.is_empty() && !text_parsed.is_empty() {
+                let undeclared: Vec<String> = text_parsed
+                    .iter()
+                    .map(|(_, name, _)| name.clone())
+                    .filter(|name| name != "ToolSearch" && !is_real(name))
+                    .take(3)
+                    .collect();
+                if !undeclared.is_empty() {
+                    if self.tool_reject_retries < MAX_TOOL_REJECT_RETRIES {
+                        let reminder = format!(
+                            "Your previous turn tried to invoke undeclared tool(s) {} via text markup. Only tools declared in this session are available, and every call must go through ToolSearch and DeferExecuteTool rather than raw DSML/XML text.",
+                            undeclared.join(", ")
+                        );
+                        if let Some(next) = self.continue_with_user_text(opener, &reminder)? {
+                            self.tool_reject_retries += 1;
+                            reader = next;
+                            continue;
+                        }
+                    }
+                    let err = Error::http(502, "Trae v5 调用了客户端未声明的工具，已中止本轮");
+                    return Err(self.fail_and_close(err));
+                }
+            }
+
+            if real.is_empty() && round.truncated_text_call {
+                let err = Error::http(502, "Trae v5 工具调用在完成前被截断，未提交不完整调用");
                 return Err(self.fail_and_close(err));
             }
 
@@ -512,6 +637,21 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
         let mut tool_slots: HashMap<String, ToolDeltaSlot> = HashMap::new();
         let mut tool_bytes: usize = 0;
         let mut rejected_tools: Vec<String> = Vec::new();
+        let mut text_calls: Vec<TextToolCall> = Vec::new();
+        let mut text_tools = if self.offered.is_empty() && self.declared.is_empty() {
+            TextToolParser::disabled()
+        } else {
+            let mut allowed = Vec::with_capacity(self.declared.len() + self.offered.len() + 2);
+            allowed.push("ToolSearch".to_string());
+            allowed.push("DeferExecuteTool".to_string());
+            for name in self.declared {
+                allowed.push(name.clone());
+            }
+            for tool in self.offered {
+                allowed.push(tool.name.clone());
+            }
+            TextToolParser::new(allowed)
+        };
         let mut last_progress = self.sink.now_ms()?;
 
         let mut process_frames = |runner: &mut Self, frames: Vec<(String, String)>| -> Result<bool> {
@@ -546,6 +686,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                         | "request_completion"
                         | "error"
                         | "token_usage"
+                        | "history"
                 ) {
                     last_progress = now;
                 } else if now.saturating_sub(last_progress) > STALL_TIMEOUT_MS {
@@ -585,17 +726,11 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .trim();
-                        if !src.is_empty() {
-                            let hist_msg = match parsed.pointer("/history/messages") {
-                                Some(Value::String(s)) => s.to_ascii_lowercase(),
-                                Some(v) if !v.is_null() => v.to_string().to_ascii_lowercase(),
-                                _ => String::new(),
-                            };
-                            if hist_msg.contains("not available in given tool list")
-                                && !rejected_tools.iter().any(|existing| existing == src)
-                            {
-                                rejected_tools.push(src.to_string());
-                            }
+                        if !src.is_empty()
+                            && history_mentions_tool_rejected(parsed.pointer("/history/messages"))
+                            && !rejected_tools.iter().any(|existing| existing == src)
+                        {
+                            rejected_tools.push(src.to_string());
                         }
                     }
                     "reasoning_delta" => {
@@ -616,10 +751,19 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            if !delta.trim().is_empty() {
-                                runner.said_text = true;
+                            let out = text_tools.push(delta)?;
+                            if !out.text.is_empty() {
+                                if !out.text.trim().is_empty() {
+                                    runner.said_text = true;
+                                }
+                                runner.emit_frame(json!({ "content": out.text }), None, None)?;
                             }
-                            runner.emit_frame(json!({ "content": delta }), None, None)?;
+                            if !out.calls.is_empty() {
+                                text_calls.extend(out.calls);
+                                runner.keepalive()?;
+                            } else if out.holding_call {
+                                runner.keepalive()?;
+                            }
                         }
                     }
                     "tool_call_delta" => {
@@ -728,7 +872,25 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             );
         };
 
-        Ok(RoundResult { finish, usage, tool_order, tool_slots, rejected_tools })
+        let tail = text_tools.finish()?;
+        if !tail.text.is_empty() {
+            if !tail.text.trim().is_empty() {
+                self.said_text = true;
+            }
+            self.emit_frame(json!({ "content": tail.text }), None, None)?;
+        }
+        text_calls.extend(tail.calls);
+        let truncated_text_call = text_tools.had_truncated_call();
+
+        Ok(RoundResult {
+            finish,
+            usage,
+            tool_order,
+            tool_slots,
+            rejected_tools,
+            text_calls,
+            truncated_text_call,
+        })
     }
 }
 
@@ -830,14 +992,20 @@ mod tests {
         runner
             .run(MemReader::from_str(round1), &mut opener, |sid, input, output| {
                 backfill_ids.push((sid.to_string(), input, output));
-                Some(SessionCacheUsage { input_tokens: input, output_tokens: output, cache_read_tokens: 2816, cache_write_tokens: None })
+                Some(SessionCacheUsage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    cache_read_tokens: 2816,
+                    cache_write_tokens: None,
+                    credits: Some(0.28),
+                })
             })
             .unwrap();
 
         assert_eq!(opener.seen.len(), 1);
         assert_eq!(opener.seen[0]["context_id"], json!("ctx_1"));
         assert_eq!(opener.seen[0]["history_id_list"], json!(["h1"]));
-        assert_eq!(backfill_ids, vec![("umid-1".to_string(), 2906, 12)]);
+        assert_eq!(backfill_ids, vec![("umid-1".to_string(), 6006, 12)]);
 
         let sink = runner.into_sink();
         assert_eq!(sink.head_status, Some(200));
@@ -850,6 +1018,7 @@ mod tests {
         let finish_frame = sink.events.last().unwrap();
         assert_eq!(finish_frame["choices"][0]["finish_reason"], json!("tool_calls"));
         assert_eq!(finish_frame["usage"]["prompt_tokens_details"]["cached_tokens"], json!(2816));
+        assert_eq!(finish_frame["usage"]["credit"], json!(0.28));
     }
 
     #[test]
@@ -905,5 +1074,255 @@ mod tests {
         let err = runner.run(MemReader::from_str(body), &mut opener, |_, _, _| None).expect_err("non-completed status must fail");
         assert_eq!(err.code.as_deref(), Some("trae_v5_incomplete"));
         assert!(err.message.contains("compaction_required"));
+    }
+
+    #[test]
+    fn recovers_dsml_tool_search_then_dsml_defer_execute_without_leaking_tags() {
+        let declared: HashSet<String> = ["pwsh", "mcp__mem0__mem0_search", "read", "write", "edit"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let offered = vec![
+            OfferedTool {
+                name: "pwsh".into(),
+                description: "Run PowerShell command".into(),
+                parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
+            },
+            OfferedTool {
+                name: "read".into(),
+                description: "Read file".into(),
+                parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+            },
+        ];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214",
+            "umid-dsml-1",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+
+        let dsml_search = r#"< | | DSML | | calls> < | | DSML | | invoke name="ToolSearch"> < | | DSML | | parameter name="tool_names" string="false">["pwsh", "mcp__mem0__mem0_search", "read", "write", "edit"]</ | | DSML | | parameter> </ | | DSML | | invoke> </ | | DSML | | calls>"#;
+        let mut round1 = String::from(
+            "event: context_config\ndata: {\"context_id\":\"ctx_dsml\"}\n\n\
+             event: history\ndata: {\"history\":{\"history_id\":\"h_dsml_1\"}}\n\n\
+             event: reasoning_delta\ndata: {\"delta\":\"先查工具\"}\n\n",
+        );
+        for chunk in dsml_search.as_bytes().chunks(11) {
+            let piece = std::str::from_utf8(chunk).unwrap();
+            round1.push_str(&format!(
+                "event: output_text_delta\ndata: {}\n\n",
+                json!({ "delta": piece })
+            ));
+        }
+        round1.push_str(
+            "event: token_usage\ndata: {\"prompt_tokens\":64600,\"completion_tokens\":30}\n\n\
+             event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+
+        let dsml_defer = concat!(
+            "<｜｜DSML｜｜ calls>",
+            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">",
+            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">pwsh</｜｜DSML｜｜ parameter>",
+            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"git status\"}</｜｜DSML｜｜ parameter>",
+            "</｜｜DSML｜｜ invoke>",
+            "</｜｜DSML｜｜ calls>"
+        );
+        let mut round2 = String::new();
+        let chars: Vec<char> = dsml_defer.chars().collect();
+        for chunk in chars.chunks(7) {
+            let piece: String = chunk.iter().collect();
+            round2.push_str(&format!(
+                "event: output_text_delta\ndata: {}\n\n",
+                json!({ "delta": piece })
+            ));
+        }
+        round2.push_str(
+            "event: token_usage\ndata: {\"prompt_tokens\":65000,\"completion_tokens\":25}\n\n\
+             event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+
+        let mut opener = MockOpener {
+            replies: VecDeque::from([MemReader::from_str(&round2)]),
+            seen: Vec::new(),
+        };
+        runner
+            .run(MemReader::from_str(&round1), &mut opener, |_, _, _| None)
+            .unwrap();
+
+        assert_eq!(opener.seen.len(), 1);
+        assert_eq!(opener.seen[0]["context_id"], json!("ctx_dsml"));
+        assert_eq!(opener.seen[0]["history_id_list"], json!(["h_dsml_1"]));
+        let follow_up = opener.seen[0]["input"]["user_message"]["messages"][0]["text_content"]
+            .as_str()
+            .unwrap();
+        assert!(follow_up.contains("[ToolSearch result]"));
+        assert!(follow_up.contains("## pwsh"));
+        assert!(follow_up.contains("## read"));
+
+        let sink = runner.into_sink();
+        let emitted_text: String = sink
+            .events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(emitted_text, "", "不应向客户端泄漏任何 DSML 原文");
+
+        let tc = sink
+            .events
+            .iter()
+            .find_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+            .expect("应产出标准 tool_calls");
+        assert_eq!(tc.len(), 1);
+        assert_eq!(tc[0]["function"]["name"], json!("pwsh"));
+        assert_eq!(
+            serde_json::from_str::<Value>(tc[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({ "command": "git status" })
+        );
+        assert_eq!(
+            sink.events.last().unwrap()["choices"][0]["finish_reason"],
+            json!("tool_calls")
+        );
+    }
+
+    #[test]
+    fn recovers_direct_dsml_client_call_and_strips_stray_closers_beside_native_call() {
+        let declared: HashSet<String> = ["read".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "read".into(),
+            description: "Read file".into(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214",
+            "umid-dsml-2",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let direct = format!(
+            "event: output_text_delta\ndata: {}\n\n\
+             event: request_completion\ndata: {{\"status\":\"completed\",\"finish_reason\":\"stop\"}}\n\n",
+            json!({
+                "delta": "先读文件。\n<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"read\"><｜｜DSML｜｜ parameter name=\"path\" string=\"true\">src/lib.rs</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
+            })
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner
+            .run(MemReader::from_str(&direct), &mut opener, |_, _, _| None)
+            .unwrap();
+        assert!(opener.seen.is_empty());
+        let sink = runner.into_sink();
+        let emitted_text: String = sink
+            .events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(emitted_text, "先读文件。\n");
+        let tc = sink
+            .events
+            .iter()
+            .find_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+            .unwrap();
+        assert_eq!(tc[0]["function"]["name"], json!("read"));
+        assert_eq!(
+            serde_json::from_str::<Value>(tc[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({ "path": "src/lib.rs" })
+        );
+
+        let mut runner2 = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214",
+            "umid-dsml-3",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+        let stray = concat!(
+            "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc1\",\"tool_name\":\"DeferExecuteTool\",\"arguments_delta\":\"{\\\"toolName\\\":\\\"read\\\",\\\"params\\\":{\\\"path\\\":\\\"a.rs\\\"}}\"}\n\n",
+            "event: output_text_delta\ndata: {\"delta\":\"</｜｜DSML｜｜ calls>\"}\n\n",
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n",
+        );
+        let mut opener2 = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner2
+            .run(MemReader::from_str(stray), &mut opener2, |_, _, _| None)
+            .unwrap();
+        let sink2 = runner2.into_sink();
+        let leaked: String = sink2
+            .events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(leaked, "");
+        assert_eq!(
+            sink2.events[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            json!("read")
+        );
+    }
+
+    #[test]
+    fn slow_history_frame_refreshes_stall_clock_while_progress_notice_still_stalls() {
+        struct ClockSink {
+            times: VecDeque<i64>,
+            last: i64,
+            events: Vec<Value>,
+            seq: u64,
+        }
+        impl ClockSink {
+            fn new(times: Vec<i64>) -> Self {
+                let first = *times.first().unwrap_or(&0);
+                Self { times: VecDeque::from(times), last: first, events: Vec::new(), seq: 0 }
+            }
+        }
+        impl StreamSink for ClockSink {
+            fn head(&mut self, _status: u16) -> Result<()> { Ok(()) }
+            fn event(&mut self, value: &Value) -> Result<()> { self.events.push(value.clone()); Ok(()) }
+            fn bytes(&mut self, _data: &[u8]) -> Result<()> { Ok(()) }
+            fn now_ms(&mut self) -> Result<i64> {
+                if let Some(t) = self.times.pop_front() {
+                    self.last = t;
+                }
+                Ok(self.last)
+            }
+            fn random_hex(&mut self, count: usize) -> Result<String> {
+                self.seq += 1;
+                let s = format!("{:0width$x}", self.seq, width = count * 2);
+                Ok(s[s.len() - count * 2..].to_string())
+            }
+        }
+
+        let declared = HashSet::new();
+        let ctx = dummy_ctx();
+        let t0 = 1_766_724_000_000_i64;
+        // 1. 超大 history 帧耗时 95 秒到达不应误杀，随后的 output 正常完成。
+        let ok_sink = ClockSink::new(vec![t0, t0, t0 + 95_000, t0 + 96_000, t0 + 96_500]);
+        let mut runner = V5Runner::new(ok_sink, "deepseek-v4.1-flash-1214-max", "u1", &declared, &[], &ctx).unwrap();
+        let body_ok = concat!(
+            "event: history\ndata: {\"history\":{\"history_id\":\"h1\",\"messages\":[{\"role\":\"user\",\"content\":\"long\"}]}}\n\n",
+            "event: output_text_delta\ndata: {\"delta\":\"ok\"}\n\n",
+            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
+        runner.run(MemReader::from_str(body_ok), &mut opener, |_, _, _| None).unwrap();
+
+        // 2. history 到达并刷新时钟后，再持续 95 秒只发 progress_notice 仍应正常判 trae_v5_stall。
+        let stall_sink = ClockSink::new(vec![t0, t0, t0 + 95_000, t0 + 190_000]);
+        let mut runner2 = V5Runner::new(stall_sink, "deepseek-v4.1-flash-1214-max", "u2", &declared, &[], &ctx).unwrap();
+        let body_stall = concat!(
+            "event: history\ndata: {\"history\":{\"history_id\":\"h1\"}}\n\n",
+            "event: progress_notice\ndata: {\"notice\":\"waiting\"}\n\n",
+        );
+        let err = runner2
+            .run(MemReader::from_str(body_stall), &mut opener, |_, _, _| None)
+            .expect_err("history 后持续 95s 仅 progress_notice 应触发 stall");
+        assert_eq!(err.code.as_deref(), Some("trae_v5_stall"));
     }
 }

@@ -28,6 +28,8 @@ mod payload;
 mod profile;
 mod refresh;
 mod stream;
+mod text_tools;
+mod text_tools_parse;
 mod usage;
 mod usage_packs;
 mod util;

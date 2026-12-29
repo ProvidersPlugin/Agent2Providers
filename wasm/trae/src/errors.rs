@@ -216,8 +216,14 @@ pub fn upstream(status: u16, body: &Value) -> Error {
             _ => "Trae 当前账号目录不支持本次请求所需的模型能力",
         };
         (400, "trae_route_capability", Cow::Borrowed(detail))
+    } else if c == Some(4026) {
+        (
+            413,
+            "trae_input_too_large",
+            Cow::Borrowed("Trae 单轮输入超出当前模型档位上限（4026，可压缩上下文或改用 -max 模型）"),
+        )
     } else if status == 413
-        || matches!(c, Some(4026 | 4000104))
+        || c == Some(4000104)
         || marker == "trae_input_too_large"
         || input_too_large(&text)
     {

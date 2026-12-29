@@ -1,7 +1,14 @@
 //! Trae output/token_usage/done → 标准Chat SSE。usage仅投影已给字段，不估算零值。
 //! 首有效输出（含工具调用）即发head；开始后错误不重放。error后只收真实usage，done/EOF均不改成功。
 
-use super::{errors, events::Event, util};
+use std::collections::HashSet;
+
+use super::{
+    errors,
+    events::Event,
+    text_tools::{TextToolCall, TextToolParser},
+    util,
+};
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
 pub struct Output {
@@ -19,6 +26,9 @@ pub struct Output {
     last_keepalive: Option<i64>,
     tools_seen: bool,
     tool_calls: Vec<ToolCall>,
+    declared_tools: HashSet<String>,
+    text_tools: TextToolParser,
+    text_calls: Vec<TextToolCall>,
     ended: bool,
 }
 
@@ -405,7 +415,17 @@ fn resent_arguments(current: &str, incoming: &str) -> bool {
 }
 
 impl Output {
+    #[allow(dead_code)]
     pub fn new(model: &str) -> Result<Self> {
+        Self::with_tools(model, HashSet::new())
+    }
+
+    pub fn with_tools(model: &str, declared_tools: HashSet<String>) -> Result<Self> {
+        let text_tools = if declared_tools.is_empty() {
+            TextToolParser::disabled()
+        } else {
+            TextToolParser::new(declared_tools.iter().cloned())
+        };
         Ok(Self {
             id: format!("chatcmpl-{}", util::random_hex(16)?),
             model: model.into(),
@@ -421,6 +441,9 @@ impl Output {
             last_keepalive: None,
             tools_seen: false,
             tool_calls: Vec::new(),
+            declared_tools,
+            text_tools,
+            text_calls: Vec::new(),
             ended: false,
         })
     }
@@ -692,8 +715,18 @@ impl Output {
                 tools,
             } if self.failure.is_none() => {
                 let mut delta = json!({});
+                let mut holding_text_tool = false;
                 if !text.is_empty() {
-                    delta["content"] = json!(text);
+                    let parsed = self.text_tools.push(&text)?;
+                    if !parsed.text.is_empty() {
+                        delta["content"] = json!(parsed.text);
+                    }
+                    if !parsed.calls.is_empty() {
+                        self.text_calls.extend(parsed.calls);
+                        holding_text_tool = true;
+                    } else if parsed.holding_call {
+                        holding_text_tool = true;
+                    }
                 }
                 let reasoning = self.reasoning(reasoning)?;
                 if !reasoning.is_empty() {
@@ -706,7 +739,7 @@ impl Output {
                 };
                 if delta.as_object().is_some_and(|v| !v.is_empty()) {
                     self.frame(delta, None, false)?;
-                } else if saw_tools {
+                } else if saw_tools || holding_text_tool {
                     self.keepalive_for_tools()?;
                 }
             }
@@ -729,6 +762,56 @@ impl Output {
                     "stop" | "tool_calls" | "function_call" | "length"
                 ) {
                     self.fail(Error::http(502, "Trae 未给出可识别的结束原因"))?;
+                }
+                if self.failure.is_none() {
+                    match self.text_tools.finish() {
+                        Ok(tail) => {
+                            if !tail.text.is_empty() {
+                                self.frame(json!({ "content": tail.text }), None, false)?;
+                            }
+                            self.text_calls.extend(tail.calls);
+                        }
+                        Err(error) => self.fail(error)?,
+                    }
+                }
+                if self.failure.is_none() && self.tool_calls.is_empty() {
+                    for call in std::mem::take(&mut self.text_calls) {
+                        let Some(matched) = self
+                            .declared_tools
+                            .iter()
+                            .find(|name| name.eq_ignore_ascii_case(&call.name))
+                            .cloned()
+                        else {
+                            continue;
+                        };
+                        let args = if call.arguments.is_object() {
+                            call.arguments.to_string()
+                        } else {
+                            "{}".to_string()
+                        };
+                        let mut tc = ToolCall {
+                            id: String::new(),
+                            upstream_index: None,
+                            name: matched,
+                            arguments: String::new(),
+                            balance: JsonBalance::default(),
+                            complete: None,
+                        };
+                        if let Err(error) = tc.append(&args) {
+                            self.fail(error)?;
+                            break;
+                        }
+                        self.tool_calls.push(tc);
+                    }
+                }
+                if self.failure.is_none()
+                    && self.tool_calls.is_empty()
+                    && self.text_tools.had_truncated_call()
+                {
+                    self.fail(Error::http(
+                        502,
+                        "Trae 工具调用在完成前被截断，未提交不完整调用",
+                    ))?;
                 }
                 if self.failure.is_none() {
                     if let Err(error) = self.flush_tools() {
@@ -767,7 +850,7 @@ impl Output {
     }
 
     pub fn observed_tools(&self) -> bool {
-        !self.tool_calls.is_empty()
+        !self.tool_calls.is_empty() || !self.text_calls.is_empty()
     }
 
     fn cache_backfill_target(&self) -> Option<(String, i64, i64)> {
@@ -804,19 +887,24 @@ impl Output {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionCacheUsage {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: Option<i64>,
+    pub credits: Option<f64>,
 }
 
-#[allow(dead_code)]
-pub(crate) fn zero_cache_read_tokens(usage: &Value) -> Option<(i64, i64)> {
-    let input = usage.get("prompt_tokens").and_then(util::integer).filter(|n| *n > 0)?;
-    let output = usage.get("completion_tokens").and_then(util::integer).filter(|n| *n >= 0)?;
-    let cached = [
+fn positive_credit(usage: &Value) -> bool {
+    usage
+        .get("credit")
+        .and_then(Value::as_f64)
+        .is_some_and(|c| c.is_finite() && c > 0.0)
+}
+
+fn current_cached_read(usage: &Value) -> Option<i64> {
+    [
         usage.pointer("/prompt_tokens_details/cached_tokens"),
         usage.get("cache_read_input_tokens"),
         usage.get("cached_tokens"),
@@ -825,9 +913,51 @@ pub(crate) fn zero_cache_read_tokens(usage: &Value) -> Option<(i64, i64)> {
     .into_iter()
     .flatten()
     .filter_map(util::integer)
-    .max();
-    // 仅当 SSE 明确上报缓存读取为 0（或全部已知缓存字段为 0）时才回填，绝不覆盖非零读数。
-    (cached == Some(0)).then_some((input, output))
+    .max()
+}
+
+#[allow(dead_code)]
+pub(crate) fn zero_cache_read_tokens(usage: &Value) -> Option<(i64, i64)> {
+    let input = usage
+        .get("prompt_tokens")
+        .and_then(util::integer)
+        .filter(|n| *n > 0)?;
+    let output = usage
+        .get("completion_tokens")
+        .and_then(util::integer)
+        .filter(|n| *n >= 0)?;
+    let cached = current_cached_read(usage);
+    // 当缓存字段缺失（None）或为 0，或尚未写入真实积分时均允许查询账单回填；
+    // 真正回填时绝不覆盖已有正数缓存读数或已有正数积分。
+    let needs_cache = cached.is_none() || cached == Some(0);
+    (needs_cache || !positive_credit(usage)).then_some((input, output))
+}
+
+/// 核对上游会话账单读数是否与本轮 SSE 累计用量匹配（带多轮入账容差，防跨会话串数据）。
+#[allow(dead_code)]
+pub fn session_cache_matches(
+    candidate: &SessionCacheUsage,
+    expected_input: i64,
+    expected_output: i64,
+) -> bool {
+    if expected_input <= 0 || expected_output < 0 {
+        return false;
+    }
+    if candidate.input_tokens <= 0 || candidate.output_tokens < 0 {
+        return false;
+    }
+    if candidate.cache_read_tokens < 0 || candidate.cache_read_tokens > candidate.input_tokens {
+        return false;
+    }
+    let out_tol = (expected_output / 20).saturating_add(16) as u64;
+    if candidate.output_tokens.abs_diff(expected_output) > out_tol {
+        return false;
+    }
+    let min_in = expected_input.saturating_sub(expected_input / 20);
+    let max_in = expected_input
+        .saturating_mul(2)
+        .saturating_add(65_536);
+    candidate.input_tokens >= min_in && candidate.input_tokens <= max_in
 }
 
 pub fn parse_session_usage(document: &Value, expected_session_id: &str) -> Option<SessionCacheUsage> {
@@ -875,47 +1005,84 @@ pub fn parse_session_usage(document: &Value, expected_session_id: &str) -> Optio
         .or_else(|| extra.get("cacheWriteToken"))
         .and_then(util::integer)
         .filter(|n| *n >= 0);
+    let credits = session
+        .get("credits_float")
+        .or_else(|| session.get("creditsFloat"))
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        })
+        .filter(|c| c.is_finite() && *c >= 0.0);
     Some(SessionCacheUsage {
         input_tokens,
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        credits,
     })
 }
 
 pub fn apply_session_cache_backfill(usage: &mut Value, candidate: &SessionCacheUsage) -> bool {
-    let Some((input, output)) = zero_cache_read_tokens(usage) else {
+    let Some(input) = usage
+        .get("prompt_tokens")
+        .and_then(util::integer)
+        .filter(|n| *n > 0)
+    else {
         return false;
     };
-    if candidate.input_tokens != input || candidate.output_tokens != output {
+    let Some(output) = usage
+        .get("completion_tokens")
+        .and_then(util::integer)
+        .filter(|n| *n >= 0)
+    else {
+        return false;
+    };
+    if !session_cache_matches(candidate, input, output) {
         return false;
     }
-    if candidate.cache_read_tokens < 0 || candidate.cache_read_tokens > input {
-        return false;
-    }
+
     let mut updated = false;
-    if candidate.cache_read_tokens > 0 {
+    // 积分写入与缓存是否命中解耦：冷请求（cache_read_tokens == 0）同样写入真实扣费积分。
+    if let Some(credits) = candidate.credits.filter(|c| c.is_finite() && *c >= 0.0) {
+        if !positive_credit(usage) {
+            usage["credit"] = json!(credits);
+            updated = true;
+        }
+    }
+
+    let existing_cached = current_cached_read(usage);
+    let needs_cache = existing_cached.is_none() || existing_cached == Some(0);
+    if needs_cache && candidate.cache_read_tokens > 0 {
+        if candidate.input_tokens > input {
+            usage["prompt_tokens"] = json!(candidate.input_tokens);
+            usage["total_tokens"] = json!(candidate.input_tokens.saturating_add(output));
+        }
         usage["cache_read_input_tokens"] = json!(candidate.cache_read_tokens);
         if !usage["prompt_tokens_details"].is_object() {
             usage["prompt_tokens_details"] = json!({});
         }
         usage["prompt_tokens_details"]["cached_tokens"] = json!(candidate.cache_read_tokens);
-        usage.as_object_mut().map(|fields| fields.remove("magpie_cache_unknown"));
+        usage
+            .as_object_mut()
+            .map(|fields| fields.remove("magpie_cache_unknown"));
         updated = true;
     }
-    if let Some(write_tokens) = candidate.cache_write_tokens.filter(|n| *n > 0) {
-        let existing_write = usage
-            .pointer("/prompt_tokens_details/cache_write_tokens")
-            .or_else(|| usage.get("cache_creation_input_tokens"))
-            .and_then(util::integer)
-            .unwrap_or(0);
-        if existing_write == 0 {
-            usage["cache_creation_input_tokens"] = json!(write_tokens);
-            if !usage["prompt_tokens_details"].is_object() {
-                usage["prompt_tokens_details"] = json!({});
+    if needs_cache {
+        if let Some(write_tokens) = candidate.cache_write_tokens.filter(|n| *n > 0) {
+            let existing_write = usage
+                .pointer("/prompt_tokens_details/cache_write_tokens")
+                .or_else(|| usage.get("cache_creation_input_tokens"))
+                .and_then(util::integer)
+                .unwrap_or(0);
+            if existing_write == 0 {
+                usage["cache_creation_input_tokens"] = json!(write_tokens);
+                if !usage["prompt_tokens_details"].is_object() {
+                    usage["prompt_tokens_details"] = json!({});
+                }
+                usage["prompt_tokens_details"]["cache_write_tokens"] = json!(write_tokens);
+                updated = true;
             }
-            usage["prompt_tokens_details"]["cache_write_tokens"] = json!(write_tokens);
-            updated = true;
         }
     }
     updated
@@ -972,6 +1139,9 @@ mod tests {
                 failure: None, usage: None, session_id: None, reasoning: String::new(), reasoning_chars: 0,
                 last_reasoning: String::new(), last_keepalive: None, tools_seen: false, ended: false,
                 tool_calls: vec![ToolCall { name: "Bash".into(), arguments: scalar.into(), ..ToolCall::default() }],
+                declared_tools: HashSet::new(),
+                text_tools: TextToolParser::disabled(),
+                text_calls: Vec::new(),
             };
             assert_eq!(out.flush_tools().expect_err("non-object must fail").status, Some(502));
         }
@@ -991,10 +1161,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_and_applies_session_usage_backfill_only_when_exact_match() {
+    fn parses_and_applies_session_usage_backfill_with_credits_and_missing_cache() {
         let doc = json!({
             "user_usage_group_by_session": {
                 "session_id": "sess-abc",
+                "credits_float": 0.18,
                 "extra_info": {
                     "input_token": 5120,
                     "output_token": 12,
@@ -1007,6 +1178,7 @@ mod tests {
         let parsed = parse_session_usage(&doc, "sess-abc").expect("应解析合法会话用量");
         assert_eq!(parsed.cache_read_tokens, 4096);
         assert_eq!(parsed.cache_write_tokens, Some(128));
+        assert_eq!(parsed.credits, Some(0.18));
 
         let mut u = usage(&json!({
             "prompt_tokens": 5120,
@@ -1019,6 +1191,45 @@ mod tests {
         assert_eq!(u["prompt_tokens_details"]["cached_tokens"], json!(4096));
         assert_eq!(u["cache_creation_input_tokens"], json!(128));
         assert_eq!(u["prompt_tokens_details"]["cache_write_tokens"], json!(128));
+        assert_eq!(u["credit"], json!(0.18));
+
+        // SSE 未上报缓存字段（None）且多轮账单输入略高时，同样回填并校正 prompt_tokens。
+        let mut missing_cache = usage(&json!({
+            "prompt_tokens": 3370,
+            "completion_tokens": 100
+        }))
+        .unwrap();
+        assert!(zero_cache_read_tokens(&missing_cache).is_some());
+        let multi = SessionCacheUsage {
+            input_tokens: 6915,
+            output_tokens: 104,
+            cache_read_tokens: 5504,
+            cache_write_tokens: None,
+            credits: Some(0.28),
+        };
+        assert!(apply_session_cache_backfill(&mut missing_cache, &multi));
+        assert_eq!(missing_cache["prompt_tokens"], json!(6915));
+        assert_eq!(missing_cache["total_tokens"], json!(7015));
+        assert_eq!(missing_cache["cache_read_input_tokens"], json!(5504));
+        assert_eq!(missing_cache["credit"], json!(0.28));
+
+        // 冷请求（cache_read_tokens == 0）也正常写入 credit。
+        let mut cold = usage(&json!({
+            "prompt_tokens": 10000,
+            "completion_tokens": 50,
+            "cache_read_input_tokens": 0
+        }))
+        .unwrap();
+        let cold_bill = SessionCacheUsage {
+            input_tokens: 10000,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_write_tokens: None,
+            credits: Some(0.63),
+        };
+        assert!(apply_session_cache_backfill(&mut cold, &cold_bill));
+        assert_eq!(cold["credit"], json!(0.63));
+        assert_eq!(cold["cache_read_input_tokens"], json!(0));
     }
 
     #[test]
@@ -1028,6 +1239,7 @@ mod tests {
             output_tokens: 12,
             cache_read_tokens: 4096,
             cache_write_tokens: None,
+            credits: None,
         };
         let mut nonzero = usage(&json!({
             "prompt_tokens": 5120,
@@ -1038,13 +1250,31 @@ mod tests {
         assert!(!apply_session_cache_backfill(&mut nonzero, &candidate));
         assert_eq!(nonzero["prompt_tokens_details"]["cached_tokens"], json!(1024));
 
+        // 已有非零缓存但缺 credit 时，只补 credit、绝不覆写缓存。
+        let with_credit = SessionCacheUsage {
+            credits: Some(0.42),
+            ..candidate.clone()
+        };
+        assert!(apply_session_cache_backfill(&mut nonzero, &with_credit));
+        assert_eq!(nonzero["prompt_tokens_details"]["cached_tokens"], json!(1024));
+        assert_eq!(nonzero["credit"], json!(0.42));
+
+        // 账单尚未齐账（首轮部分账单）或输出差超容差时，既不写缓存也不写积分。
         let mut mismatched = usage(&json!({
-            "prompt_tokens": 5120,
-            "completion_tokens": 99,
+            "prompt_tokens": 44_080,
+            "completion_tokens": 304,
             "cache_read_input_tokens": 0
         }))
         .unwrap();
-        assert!(!apply_session_cache_backfill(&mut mismatched, &candidate));
+        let partial = SessionCacheUsage {
+            input_tokens: 21_777,
+            output_tokens: 147,
+            cache_read_tokens: 20_000,
+            cache_write_tokens: None,
+            credits: Some(0.11),
+        };
+        assert!(!apply_session_cache_backfill(&mut mismatched, &partial));
         assert_eq!(mismatched["prompt_tokens_details"]["cached_tokens"], json!(0));
+        assert!(mismatched.get("credit").is_none());
     }
 }

@@ -128,6 +128,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         return Err(Error::http(404, "TRAE 国际版没有可用的模型通道"));
     }
     let mut prepared = payload::Prepared::new(raw_body, &session)?;
+    let declared_tools = prepared.declared_tool_names();
     let mut last = Error::http(404, "TRAE 国际版没有可用的模型通道");
     for route in routes {
         let body = match prepared.for_route(&route) {
@@ -153,7 +154,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 .as_str()
                 .unwrap_or("")
                 .contains("application/json");
-            let mut output = Output::new(&shown)?;
+            let mut output = Output::with_tools(&shown, declared_tools.clone())?;
             let result = if !(200..300).contains(&status) || json_response {
                 match client::read(response) {
                     Ok(reply) => Err(errors::upstream(status, &reply.body)),

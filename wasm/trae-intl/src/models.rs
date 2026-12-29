@@ -17,6 +17,7 @@ const TTL: i64 = 3_600_000;
 pub fn legacy_target(model: &str) -> Option<(&str, bool)> {
     for (suffix, max) in [
         (catalog::LEGACY_MAX_SUFFIX, true),
+        (catalog::MAX_SUFFIX, true),
         (catalog::LEGACY_SUFFIX, false),
     ] {
         if let Some(cut) = model.len().checked_sub(suffix.len()) {

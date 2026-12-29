@@ -9,7 +9,7 @@ use super::{
     agent_v3_stream::{SdkSink, V3Stream},
     catalog::Route,
     client, credentials, device, endpoints, errors, headers, media, models, payload, refresh,
-    stream::{parse_session_usage, SessionCacheUsage},
+    stream::{parse_session_usage, session_cache_matches, SessionCacheUsage},
     util, v5,
     v5_stream::{HttpChunkReader, SdkV5Opener, V5Runner},
 };
@@ -17,8 +17,9 @@ use super::{
 const SHAPE_KEY: &str = "chat-device-shape";
 const V3_PREFER_KEY: &str = "chat-agent-v3-prefer";
 const V3_HOLD_MS: i64 = 60 * 60 * 1000;
-const CACHE_BACKFILL_ATTEMPTS: usize = 2;
-const CACHE_BACKFILL_BUDGET_MS: i64 = 1_500;
+const CACHE_BACKFILL_ATTEMPTS: usize = 10;
+const CACHE_BACKFILL_BUDGET_MS: i64 = 4_000;
+const CACHE_BACKFILL_SINGLE_TIMEOUT_MS: i64 = 2_000;
 const CACHE_BACKFILL_RETRY_DELAY_MS: i64 = 250;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,6 +132,7 @@ pub fn is_request_level_error(error: &Error) -> bool {
                 | "trae_content_blocked"
                 | "trae_route_capability"
                 | "trae_v5_stall"
+                | "trae_v5_event_too_large"
         )
     ) {
         return true;
@@ -148,11 +150,27 @@ pub fn is_request_level_error(error: &Error) -> bool {
     !matches!(status, 401 | 403 | 429) && status < 500
 }
 
+#[cfg(test)]
 pub fn order_v5_routes(routes: &[Route]) -> Vec<Route> {
-    let mut out = Vec::with_capacity(routes.len());
+    order_v5_routes_for(routes, false)
+}
+
+/// 编排 v5 候选路由：
+/// - 已有 `solo_agent` 路由始终最优先；
+/// - 当客户端携带工具定义且目录里只有 `chat_v3` 等非 `solo_agent` 路由时，在队首合成一条 `solo_agent` 优先路由
+///   （避开 `chat_v3` 在 v5 下把工具调用以 DSML 原文输出到正文的问题），同时保留原路由作为 4001/4023/5900000 兜底。
+pub fn order_v5_routes_for(routes: &[Route], has_tools: bool) -> Vec<Route> {
+    let mut out = Vec::with_capacity(routes.len() + usize::from(has_tools));
     for route in routes {
         if route.function == "solo_agent" {
             out.push(route.clone());
+        }
+    }
+    if has_tools && out.is_empty() {
+        if let Some(first) = routes.first() {
+            let mut solo = first.clone();
+            solo.function = "solo_agent".to_string();
+            out.push(solo);
         }
     }
     for route in routes {
@@ -200,8 +218,9 @@ pub fn fetch_session_usage_on(
         let Ok(req_headers) = headers::chat_with_client(secret, false, use_ide_client) else {
             return None;
         };
+        let req_timeout = remaining.min(CACHE_BACKFILL_SINGLE_TIMEOUT_MS) as u64;
         let Ok(response) =
-            http::open_timeout("POST", &url, req_headers, Some(&body), remaining as u64)
+            http::open_timeout("POST", &url, req_headers, Some(&body), req_timeout)
         else {
             continue;
         };
@@ -218,9 +237,7 @@ pub fn fetch_session_usage_on(
             return None;
         }
         if let Some(candidate) = parse_session_usage(&reply.body, session_id) {
-            if candidate.input_tokens == expected_input
-                && candidate.output_tokens == expected_output
-            {
+            if session_cache_matches(&candidate, expected_input, expected_output) {
                 return Some(candidate);
             }
         }
@@ -293,10 +310,18 @@ pub fn try_agent_v5(
     prepared: &payload::Prepared,
     uploaded_images: &HashMap<String, String>,
 ) -> Result<ChannelAttempt> {
-    let ordered = order_v5_routes(routes);
+    let has_tools = !agent_v3::offered_tools(prepared.tools(), prepared.tool_choice()).is_empty();
+    let mut ordered = order_v5_routes_for(routes, has_tools);
     let mut last_error: Option<(Error, bool)> = None;
+    let mut tried_solo_agent = false;
+    let mut idx = 0usize;
 
-    for route in &ordered {
+    while idx < ordered.len() {
+        let route = ordered[idx].clone();
+        idx += 1;
+        if route.function == "solo_agent" {
+            tried_solo_agent = true;
+        }
         if prepared.has_images() && route.supports_images == Some(false) {
             last_error = Some((
                 errors::upstream(
@@ -323,7 +348,7 @@ pub fn try_agent_v5(
             let using_shaped = derived.is_some();
             let active_secret = derived.as_ref().unwrap_or(&secret);
 
-            let Some(req) = v5::build_v5_request(prepared, active_secret, route, uploaded_images)?
+            let Some(req) = v5::build_v5_request(prepared, active_secret, &route, uploaded_images)?
             else {
                 return Ok(ChannelAttempt::Skipped);
             };
@@ -408,7 +433,7 @@ pub fn try_agent_v5(
                     save_shape_mode(&secret, "shaped");
                 }
                 if result.is_ok() {
-                    let _ = models::remember(&record["secret"], model, route);
+                    let _ = models::remember(&record["secret"], model, &route);
                 }
                 return Ok(ChannelAttempt::Handled(result));
             }
@@ -418,7 +443,7 @@ pub fn try_agent_v5(
                     if using_shaped && shape_mode != DeviceShapeMode::Shaped {
                         save_shape_mode(&secret, "shaped");
                     }
-                    let _ = models::remember(&record["secret"], model, route);
+                    let _ = models::remember(&record["secret"], model, &route);
                     return Ok(ChannelAttempt::Handled(Ok(())));
                 }
                 Err(error)
@@ -429,6 +454,14 @@ pub fn try_agent_v5(
                 Err(error) if error.code.as_deref() == Some("trae_session_expired") && !*renewed => {
                     *record = refresh::ensure(true, Some(&record["secret"]))?;
                     *renewed = true;
+                }
+                // 普通 `chat_v3`（约 100k 上限）触发 4026 时，自动补试一次窗口更大的 `solo_agent`（约 168k）。
+                Err(error) if error.upstream_code == Some(4026) && !tried_solo_agent => {
+                    let mut solo = route.clone();
+                    solo.function = "solo_agent".to_string();
+                    ordered.insert(idx, solo);
+                    last_error = Some((error, true));
+                    break;
                 }
                 Err(error) if matches!(error.upstream_code, Some(5900000 | 4001 | 4023)) => {
                     last_error = Some((error, false));
@@ -636,6 +669,9 @@ mod tests {
         assert_eq!(too_large.code.as_deref(), Some("trae_input_too_large"));
         assert!(is_request_level_error(&too_large));
         assert!(is_request_level_error(&errors::upstream(400, &json!({ "providerCode": "trae_v5_stall" }))));
+        assert!(is_request_level_error(
+            &Error::http(502, "too large").with_code("trae_v5_event_too_large")
+        ));
         assert!(is_request_level_error(&errors::upstream(403, &json!({ "providerCode": "trae_content_blocked" }))));
         assert!(!is_request_level_error(&errors::upstream(500, &json!({ "code": 5900000 }))));
         assert!(!is_request_level_error(&errors::upstream(200, &json!({ "code": 4011 }))));
@@ -660,5 +696,9 @@ mod tests {
         let ordered = order_v5_routes(&[make("chat_v3"), make("solo_agent"), make("solo_work_lite")]);
         let names: Vec<&str> = ordered.iter().map(|r| r.function.as_str()).collect();
         assert_eq!(names, vec!["solo_agent", "chat_v3", "solo_work_lite"]);
+
+        let with_tools = order_v5_routes_for(&[make("chat_v3")], true);
+        let tool_names: Vec<&str> = with_tools.iter().map(|r| r.function.as_str()).collect();
+        assert_eq!(tool_names, vec!["solo_agent", "chat_v3"]);
     }
 }

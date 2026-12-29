@@ -30,6 +30,10 @@ mod payload;
 mod refresh;
 #[path = "../../trae/src/stream.rs"]
 mod stream;
+#[path = "../../trae/src/text_tools.rs"]
+mod text_tools;
+#[path = "../../trae/src/text_tools_parse.rs"]
+mod text_tools_parse;
 #[path = "../../trae/src/usage_packs.rs"]
 mod usage_packs;
 

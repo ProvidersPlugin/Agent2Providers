@@ -256,9 +256,10 @@ pub fn parse(groups: &[Value]) -> Catalog {
         // `<id>-max`，只有显式选它才走 Max 路由。旧 `<id>-solo-max` 仍由
         // `legacy_max_routes` 解析。
         let max_id = format!("{id}{MAX_SUFFIX}");
-        let taken = groups
-            .iter()
-            .any(|other| other.config_name.eq_ignore_ascii_case(&max_id));
+        let taken = groups.iter().any(|other| {
+            other.config_name.eq_ignore_ascii_case(&max_id)
+                && other.readings.iter().any(|(_, entry)| is_selectable(entry))
+        });
         if !taken {
             let route = &max_routes[0];
             let mut max = item;
@@ -700,5 +701,43 @@ mod tests {
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0]["supportsReasoning"], json!(false));
         assert_eq!(catalog.models[0]["reasoningEffortLevels"], json!([]));
+    }
+
+    #[test]
+    fn unselectable_custom_model_does_not_shadow_official_max_variant() {
+        let groups = vec![json!({
+            "function": "solo_agent",
+            "config_info_list": [
+                {
+                    "config_name": "glm-5.3-flash",
+                    "display_config": { "display_name": "GLM-5.3-Flash" },
+                    "context_window_tokens": { "dev": 200000, "max": 1000000 },
+                    "model_detail_list": [
+                        { "model_name": "glm-5.3-flash__dev", "max_tokens": 16000 },
+                        { "model_name": "glm-5.3-flash__max", "max_tokens": 32000 }
+                    ]
+                },
+                {
+                    "config_name": "glm-5.3-flash-max",
+                    "config_source": 3,
+                    "display_config": { "display_name": "GLM-5.3-Flash-Max", "is_custom_model": true },
+                    "model_detail_list": [
+                        { "model_name": "glm-5.3-flash-max__dev", "max_tokens": 8192 }
+                    ]
+                }
+            ]
+        })];
+        let catalog = parse(&groups);
+        let ids: Vec<&str> = catalog
+            .models
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["glm-5.3-flash", "glm-5.3-flash-max"]);
+        assert!(catalog.routes.contains_key("glm-5.3-flash-max"));
+        assert_eq!(
+            catalog.routes["glm-5.3-flash-max"][0].model_name.as_deref(),
+            Some("glm-5.3-flash__max")
+        );
     }
 }

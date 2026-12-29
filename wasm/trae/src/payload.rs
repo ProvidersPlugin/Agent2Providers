@@ -222,6 +222,30 @@ impl Prepared {
     pub fn asked_effort(&self) -> Option<&str> {
         self.asked_effort.as_deref()
     }
+
+    pub fn declared_tool_names(&self) -> HashSet<String> {
+        if let Some(choice) = self.tool_choice() {
+            let is_none = choice
+                .as_str()
+                .or_else(|| choice.get("type").and_then(Value::as_str))
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"));
+            if is_none {
+                return HashSet::new();
+            }
+        }
+        self.tools()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                item.pointer("/function/name")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
 }
 
 fn normalize_legacy_functions(obj: &mut Value) -> Result<(), Error> {

@@ -18,6 +18,7 @@ const TTL: i64 = 3_600_000;
 pub fn legacy_target(model: &str) -> Option<(&str, bool)> {
     for (suffix, max) in [
         (catalog::LEGACY_MAX_SUFFIX, true),
+        (catalog::MAX_SUFFIX, true),
         (catalog::LEGACY_SUFFIX, false),
     ] {
         if let Some(cut) = model.len().checked_sub(suffix.len()) {
@@ -324,4 +325,17 @@ pub fn remember(secret: &Value, model: &str, route: &Route) -> Result<()> {
         serde_json::to_value(catalog).map_err(|_| Error::http(502, "Trae 模型路由缓存格式错误"))?;
     let _ = sdk::state::compare_exchange(Scope::Account, KEY, 1, old.revision, value, 0)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_target_resolves_solo_max_before_max_and_solo() {
+        assert_eq!(legacy_target("glm-5.3-flash-solo-max"), Some(("glm-5.3-flash", true)));
+        assert_eq!(legacy_target("glm-5.3-flash-max"), Some(("glm-5.3-flash", true)));
+        assert_eq!(legacy_target("glm-5.3-flash-solo"), Some(("glm-5.3-flash", false)));
+        assert_eq!(legacy_target("glm-5.3-flash"), None);
+    }
 }

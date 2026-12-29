@@ -17,6 +17,7 @@ use super::{
     stream::{
         apply_session_cache_backfill, normalize_usage, zero_cache_read_tokens, SessionCacheUsage,
     },
+    text_tools::{TextToolCall, TextToolParser},
     util,
 };
 
@@ -225,6 +226,8 @@ pub struct V3Stream<'a, S: StreamSink> {
     tool_order: Vec<String>,
     tool_slots: HashMap<String, V3ToolSlot>,
     tool_bytes: usize,
+    text_tools: TextToolParser,
+    text_calls: Vec<TextToolCall>,
     usage_calls: Vec<Value>,
     ended: bool,
 }
@@ -239,6 +242,19 @@ impl<'a, S: StreamSink> V3Stream<'a, S> {
     ) -> Result<Self> {
         let id = format!("chatcmpl-{}", sink.random_hex(16)?);
         let created = sink.now_ms()? / 1000;
+        let text_tools = if declared.is_empty() && offered.is_empty() {
+            TextToolParser::disabled()
+        } else {
+            let mut allowed = Vec::with_capacity(declared.len() + offered.len() + 1);
+            allowed.push("run_mcp".to_string());
+            for name in declared {
+                allowed.push(name.clone());
+            }
+            for tool in offered {
+                allowed.push(tool.name.clone());
+            }
+            TextToolParser::new(allowed)
+        };
         Ok(Self {
             sink, id, model: model.to_string(), created,
             task_session_id: task_session_id.to_string(), declared, offered,
@@ -246,7 +262,8 @@ impl<'a, S: StreamSink> V3Stream<'a, S> {
             done: false, completed: None, finish_reason: String::new(), has_text: false,
             reasoning_buf: String::new(), reasoning_chars: 0, last_reasoning: String::new(),
             last_keepalive: None, tool_order: Vec::new(), tool_slots: HashMap::new(),
-            tool_bytes: 0, usage_calls: Vec::new(), ended: false,
+            tool_bytes: 0, text_tools, text_calls: Vec::new(), usage_calls: Vec::new(),
+            ended: false,
         })
     }
 
@@ -433,12 +450,24 @@ impl<'a, S: StreamSink> V3Stream<'a, S> {
                         .or_else(|| parsed.get("content"))
                         .and_then(Value::as_str)
                 };
+                let mut holding = false;
                 if let Some(t) = text.filter(|s| !s.is_empty()) {
-                    self.has_text = true;
-                    delta.insert("content".to_string(), Value::String(t.to_string()));
+                    let out = self.text_tools.push(t)?;
+                    if !out.text.is_empty() {
+                        self.has_text = true;
+                        delta.insert("content".to_string(), Value::String(out.text));
+                    }
+                    if !out.calls.is_empty() {
+                        self.text_calls.extend(out.calls);
+                        holding = true;
+                    } else if out.holding_call {
+                        holding = true;
+                    }
                 }
                 if !delta.is_empty() {
                     self.emit_frame(Value::Object(delta), None, None)?;
+                } else if holding {
+                    self.keepalive()?;
                 }
             }
             "tool_call" => {
@@ -594,6 +623,22 @@ impl<'a, S: StreamSink> V3Stream<'a, S> {
             return Err(err);
         }
 
+        let tail = match self.text_tools.finish() {
+            Ok(tail) => tail,
+            Err(err) => {
+                self.fail(err.clone())?;
+                if self.started {
+                    let _ = self.sink.bytes(b"data: [DONE]\n\n");
+                }
+                return Err(err);
+            }
+        };
+        if !tail.text.is_empty() {
+            self.has_text = true;
+            self.emit_frame(json!({ "content": tail.text }), None, None)?;
+        }
+        self.text_calls.extend(tail.calls);
+
         let mut out_calls = Vec::new();
         for key in &self.tool_order {
             let Some(slot) = self.tool_slots.get(key) else {
@@ -607,6 +652,33 @@ impl<'a, S: StreamSink> V3Stream<'a, S> {
             if !final_name.is_empty() {
                 out_calls.push((slot.id.clone(), final_name, final_args.to_string()));
             }
+        }
+        if out_calls.is_empty() {
+            for call in std::mem::take(&mut self.text_calls) {
+                let (unwrapped_name, unwrapped_args) =
+                    unwrap_call(&call.name, call.arguments, self.declared);
+                let (final_name, final_args) =
+                    declared_call(unwrapped_name, unwrapped_args, self.declared, self.offered);
+                if !final_name.is_empty()
+                    && (self.declared.contains(&final_name)
+                        || self
+                            .offered
+                            .iter()
+                            .any(|t| t.name.eq_ignore_ascii_case(&final_name)))
+                {
+                    let call_id = format!("call_{}", self.sink.random_hex(12)?);
+                    out_calls.push((call_id, final_name, final_args.to_string()));
+                }
+            }
+        }
+
+        if out_calls.is_empty() && self.text_tools.had_truncated_call() {
+            let err = Error::http(502, "Trae Agent 工具调用在完成前被截断，未提交不完整调用");
+            self.fail(err.clone())?;
+            if self.started {
+                let _ = self.sink.bytes(b"data: [DONE]\n\n");
+            }
+            return Err(err);
         }
 
         if out_calls.is_empty() && !self.has_text {
@@ -787,5 +859,46 @@ mod tests {
         let err = empty.finish(|_, _, _| None).expect_err("空输出必须报错");
         assert_eq!(err.status, Some(502));
         assert!(!empty.started);
+    }
+
+    #[test]
+    fn recovers_dsml_tool_calls_from_v3_text_stream() {
+        let declared: HashSet<String> = ["read_file".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "read_file".into(),
+            description: "Read".into(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }),
+        }];
+        let mut stream =
+            V3Stream::new(MockSink::default(), "deepseek-v4.1-flash-1214", "s3", &declared, &offered)
+                .unwrap();
+        let dsml = "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"run_mcp\"><｜｜DSML｜｜ parameter name=\"tool_name\" string=\"true\">client_read_file</｜｜DSML｜｜ parameter><｜｜DSML｜｜ parameter name=\"args\" string=\"false\">{\"path\":\"Cargo.toml\"}</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>";
+        let sse = format!(
+            "event: thought\ndata: {}\n\nevent: turn_completion\ndata: {{\"finish_reason\":\"stop\",\"task_completion\":true}}\n\n",
+            json!({ "thought": dsml })
+        );
+        stream.push(sse.as_bytes()).unwrap();
+        stream.finish(|_, _, _| None).unwrap();
+        let sink = stream.into_sink();
+        let leaked: String = sink
+            .events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(leaked, "");
+        let tc = sink
+            .events
+            .iter()
+            .find_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+            .expect("应还原为 tool_calls");
+        assert_eq!(tc[0]["function"]["name"], json!("read_file"));
+        assert_eq!(
+            serde_json::from_str::<Value>(tc[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({ "path": "Cargo.toml" })
+        );
+        assert_eq!(
+            sink.events.last().unwrap()["choices"][0]["finish_reason"],
+            json!("tool_calls")
+        );
     }
 }

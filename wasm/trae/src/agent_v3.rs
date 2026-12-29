@@ -363,6 +363,21 @@ fn build_variables(
     Value::Object(map)
 }
 
+/// Trae CN Agent v3 接口要求 `available_tool_list` 至少包含 10 项，空数组会触发 `403 / 4011 [U002]`。
+/// 带客户端工具时首位放置 `run_mcp`，其余使用无副作用占位槽凑足 16 项，避免向模型注入多余 IDE 内置工具定义。
+fn v3_available_tool_list(has_tools: bool) -> Value {
+    let mut list: Vec<String> = Vec::with_capacity(16);
+    if has_tools {
+        list.push("run_mcp".to_string());
+    }
+    let mut idx = 1usize;
+    while list.len() < 16 {
+        list.push(format!("tool_slot_{idx:02}"));
+        idx += 1;
+    }
+    json!(list)
+}
+
 /// 构造 `create_agent_task` 明文 JSON 体及本次工具解包上下文（支持本轮内联图片上传绑定）。
 pub fn build_task_request(
     prepared: &Prepared,
@@ -475,7 +490,7 @@ pub fn build_task_request(
         ),
         ("history_id_list", json!([])),
         ("missing_history", Value::Null),
-        ("available_tool_list", json!([])),
+        ("available_tool_list", v3_available_tool_list(!offered.is_empty())),
         ("mcp_tool_list", mcp_tool_list),
         ("mcp_tool_name", mcp_tool_name),
         (
@@ -656,5 +671,18 @@ mod tests {
             ide_client: false,
         };
         assert_eq!(base_model_name(&native_max), "qwen3-max");
+    }
+
+    #[test]
+    fn v3_available_tool_list_meets_gateway_minimum_without_exposing_ide_tools() {
+        let plain = v3_available_tool_list(false);
+        let plain_arr = plain.as_array().unwrap();
+        assert_eq!(plain_arr.len(), 16);
+        assert!(!plain_arr.iter().any(|v| v == "run_mcp"));
+
+        let with_tools = v3_available_tool_list(true);
+        let tools_arr = with_tools.as_array().unwrap();
+        assert_eq!(tools_arr.len(), 16);
+        assert_eq!(tools_arr[0], json!("run_mcp"));
     }
 }

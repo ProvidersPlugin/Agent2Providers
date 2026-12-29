@@ -250,6 +250,7 @@ pub fn forward(mut params: Value) -> Result<()> {
     }
 
     // 3. 兜底路径：旧通道 `llm_utils_chat`（同时承载外链图片透传）。
+    let declared_tools = prepared.declared_tool_names();
     let mut last = Error::http(404, "Trae 没有可用的模型通道");
     'routes: for route in &routes {
         let body = match prepared.for_route(route) {
@@ -291,7 +292,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                 .as_str()
                 .unwrap_or("")
                 .contains("application/json");
-            let mut output = Output::new(&shown)?;
+            let mut output = Output::with_tools(&shown, declared_tools.clone())?;
             let result = if !(200..300).contains(&status) || json_response {
                 match client::read(response) {
                     Ok(reply) => Err(errors::upstream(status, &reply.body)),

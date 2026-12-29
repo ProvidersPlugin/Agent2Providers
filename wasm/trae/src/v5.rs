@@ -3,7 +3,7 @@
 //! 负责：
 //! - Trae CN 3.4.44（20261222）官方 v5 加密请求头（复用 `agent_v3_crypto::seal`）；
 //! - 隐藏模型别名映射（`Doubao_1_6` / `doubao-for-auto` → `Doubao-Seed-Code`）；
-//! - 长对话输入 token 预算裁剪（CJK 0.6 / 非 CJK 0.4，控制在 180k 以内避免触发 4026 压缩拒绝）；
+//! - 区分普通 `__dev`（`mode_type = 0`）与 `-max`（`mode_type = 2`）档位，不静默裁掉对话历史；
 //! - 客户端工具延迟加载协议封装（`ToolSearch` → `DeferExecuteTool`）与两步调用规则追加；
 //! - 本轮已上传图片 `image_id` 注入。
 
@@ -22,9 +22,8 @@ use super::{
 };
 
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
-const INPUT_TOKEN_BUDGET: usize = 180_000;
-const OMITTED_NOTICE: &str = "[Earlier messages were omitted.]";
-const CUT_START_NOTICE: &str = "[The start of this message was omitted.]\n";
+/// 单次 v5 请求文本硬保护上限（8 MiB，远超 100 万 token 上下文所需字节，防止 3x 嵌套模板 + 加密撑爆 128 MiB WASM 线性内存）。
+const MAX_V5_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct V5ContinuationContext {
     pub turn: Value,
@@ -49,6 +48,27 @@ pub fn resolve_v5_model(route: &Route) -> &str {
         "Doubao_1_6" | "doubao-for-auto" => "Doubao-Seed-Code",
         other => other,
     }
+}
+
+/// 判断当前路由是否应开启 v5 Max 档位（`run_context.agent.mode_type = 2`）。
+/// 显式 `__max` 物理模型名或带 `max_window` 的合成 `-max` 路由返回 `true`；
+/// 显式 `__dev`（如原名带 `-max` 的 `qwen3-max__dev`）返回 `false`；
+/// 兼容上游原生 `-max` 分组（无 `__dev`/`__max` 后缀）。
+pub fn is_max_route(route: &Route) -> bool {
+    if let Some(model_name) = route.model_name.as_deref().map(str::trim) {
+        if model_name.ends_with("__max") {
+            return true;
+        }
+        if model_name.ends_with("__dev") {
+            return false;
+        }
+    }
+    route.max_window.is_some()
+        || route
+            .config_name
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with("-max")
 }
 
 pub fn v5_reasoning_level(asked: Option<&str>, route: &Route) -> &'static str {
@@ -161,38 +181,6 @@ pub fn v5_headers(secret: &Value, sealed: &SealedBody) -> Result<Value> {
         &trae_req_id,
         sealed,
     ))
-}
-
-fn char_token_tenths(ch: char) -> usize {
-    let code = ch as u32;
-    if (0x2E80..=0x9FFF).contains(&code)
-        || (0xF900..=0xFAFF).contains(&code)
-        || (0xFE30..=0xFE4F).contains(&code)
-        || (0xFF00..=0xFFEF).contains(&code)
-    {
-        6 // 0.6 token/char
-    } else {
-        4 // 0.4 token/char（覆盖代码/JSON/工具输出密度，防止越过 ~190k compaction 阈值）
-    }
-}
-
-pub fn estimate_tokens(text: &str) -> usize {
-    let tenths: usize = text.chars().map(char_token_tenths).sum();
-    tenths.div_ceil(10)
-}
-
-fn tail_within_budget(text: &str, token_budget: usize) -> &str {
-    let mut tenths_left = token_budget.saturating_mul(10);
-    let mut start = text.len();
-    for (idx, ch) in text.char_indices().rev() {
-        let cost = char_token_tenths(ch);
-        if cost > tenths_left {
-            break;
-        }
-        tenths_left -= cost;
-        start = idx;
-    }
-    &text[start..]
 }
 
 fn plain_prompt(messages: &[Value]) -> String {
@@ -308,113 +296,6 @@ fn read_v5(
     }
 }
 
-fn fit_v5(
-    messages: &[Value],
-    sees: bool,
-    uploaded_images: &HashMap<String, String>,
-    offered: &[OfferedTool],
-) -> ReadV5 {
-    let all = read_v5(messages, sees, uploaded_images);
-    if all.has_unuploadable {
-        return all;
-    }
-    let tool_bytes: usize = offered
-        .iter()
-        .map(|t| t.name.len() + t.description.len() + t.parameters.to_string().len() + 64)
-        .sum();
-    let tool_overhead = (tool_bytes.saturating_mul(35)).div_ceil(100).saturating_add(200);
-    let budget = INPUT_TOKEN_BUDGET
-        .saturating_sub(tool_overhead)
-        .max(INPUT_TOKEN_BUDGET / 4);
-    if estimate_tokens(&all.whole()) <= budget {
-        return all;
-    }
-
-    let is_sys = |m: &Value| {
-        matches!(
-            m.get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "system" | "developer"
-        )
-    };
-    let sys: Vec<&Value> = messages.iter().filter(|m| m.is_object() && is_sys(m)).collect();
-    let rest: Vec<&Value> = messages
-        .iter()
-        .filter(|m| m.is_object() && !is_sys(m))
-        .collect();
-    let empty_imgs = HashMap::new();
-    let msg_cost = |m: &Value| -> usize {
-        let single = read_v5(std::slice::from_ref(m), false, &empty_imgs);
-        estimate_tokens(&single.whole()).saturating_add(10)
-    };
-    let sys_cost: usize = sys.iter().map(|m| msg_cost(m)).sum();
-    let costs: Vec<usize> = rest.iter().map(|m| msg_cost(m)).collect();
-    let mut left = budget.saturating_sub(sys_cost).saturating_sub(10);
-
-    let mut keep_first = rest.len() > 1 && costs[0] <= left / 4;
-    if keep_first {
-        left = left.saturating_sub(costs[0]);
-    }
-    let mut from = rest.len();
-    while from > usize::from(keep_first) && costs[from - 1] <= left {
-        from -= 1;
-        left = left.saturating_sub(costs[from]);
-    }
-    if !rest.is_empty() && from == rest.len() {
-        from -= 1;
-    }
-
-    let build_slice = |keep_first: bool, from: usize| -> ReadV5 {
-        let mut combined = Vec::with_capacity(sys.len() + rest.len() + 1);
-        for m in &sys {
-            combined.push((*m).clone());
-        }
-        if from > usize::from(keep_first) {
-            combined.push(json!({ "role": "system", "content": OMITTED_NOTICE }));
-        }
-        if keep_first && !rest.is_empty() {
-            combined.push(rest[0].clone());
-        }
-        for m in &rest[from..] {
-            combined.push((*m).clone());
-        }
-        read_v5(&combined, sees, uploaded_images)
-    };
-
-    let mut out = build_slice(keep_first, from);
-    while estimate_tokens(&out.whole()) > budget && (keep_first || from + 1 < rest.len()) {
-        let mut over = estimate_tokens(&out.whole()).saturating_sub(budget);
-        if from + 1 >= rest.len() {
-            keep_first = false;
-        } else {
-            while over > 0 && from + 1 < rest.len() {
-                over = over.saturating_sub(costs[from]);
-                from += 1;
-            }
-        }
-        out = build_slice(keep_first, from);
-    }
-
-    if estimate_tokens(&out.whole()) <= budget {
-        return out;
-    }
-    let sys_tokens = estimate_tokens(&out.system);
-    if !out.system.is_empty() && sys_tokens <= budget / 2 {
-        let tail = tail_within_budget(&out.prompt, budget.saturating_sub(sys_tokens).saturating_sub(20));
-        out.prompt = format!("{CUT_START_NOTICE}{tail}");
-        out
-    } else {
-        let whole = out.whole();
-        let tail = tail_within_budget(&whole, budget.saturating_sub(20));
-        out.system.clear();
-        out.prompt = format!("{CUT_START_NOTICE}{tail}");
-        out
-    }
-}
-
 /// 声明了工具时追加至 prompt 末尾的两步工具调用协议说明，避免模型模仿历史记录直接发裸工具名被 v5 拒绝。
 pub fn tool_rule_text(offered: &[OfferedTool]) -> String {
     let Some(first) = offered.first() else {
@@ -481,7 +362,7 @@ pub fn build_v5_request(
         .collect();
 
     let sees = route.supports_images != Some(false);
-    let fitted = fit_v5(prepared.messages(), sees, uploaded_images, &offered);
+    let fitted = read_v5(prepared.messages(), sees, uploaded_images);
     if fitted.has_unuploadable {
         return Ok(None);
     }
@@ -494,6 +375,13 @@ pub fn build_v5_request(
     } else {
         format!("{base_prompt}{}", tool_rule_text(&offered))
     };
+    if prompt.len() > MAX_V5_PROMPT_BYTES {
+        return Err(Error::http(
+            413,
+            "Trae 请求超出单次输入长度上限，请压缩上下文后重试",
+        )
+        .with_code("trae_input_too_large"));
+    }
 
     let mut body: Value = serde_json::from_str(TEMPLATE_JSON)
         .map_err(|_| Error::http(500, "Trae v5 请求模板解析失败"))?;
@@ -508,10 +396,16 @@ pub fn build_v5_request(
     });
     body["turn"] = turn.clone();
 
-    let fn_name = route.function.trim();
+    let fn_name = if !offered.is_empty() && route.function.trim().is_empty() {
+        "solo_agent"
+    } else {
+        route.function.trim()
+    };
+    let max_mode = is_max_route(route);
     if let Some(agent) = body.pointer_mut("/run_context/agent").and_then(Value::as_object_mut) {
         agent.insert("model_name".to_string(), json!(cfg));
         agent.insert("config_name".to_string(), json!(cfg));
+        agent.insert("mode_type".to_string(), json!(if max_mode { 2 } else { 0 }));
         if !fn_name.is_empty() {
             agent.insert("agent_type".to_string(), json!(fn_name));
             agent.insert("agent_id".to_string(), json!(fn_name));
@@ -682,22 +576,54 @@ mod tests {
     }
 
     #[test]
-    fn fits_dense_long_conversation_within_180k_budget() {
+    fn preserves_long_conversation_without_silent_middle_truncation() {
         let dense = r#"{"k":1234567890,"v":"abcdefghij"},"#.repeat(8_000);
-        let mut messages = vec![json!({ "role": "user", "content": "the main task" })];
+        let mut messages = vec![json!({ "role": "user", "content": "marker-start" })];
         for i in 0..6 {
             messages.push(json!({
                 "role": if i % 2 == 1 { "assistant" } else { "user" },
-                "content": format!("turn {i} {dense}")
+                "content": format!("marker-mid-{i} {dense}")
             }));
         }
-        messages.push(json!({ "role": "user", "content": "final question" }));
+        messages.push(json!({ "role": "user", "content": "marker-end" }));
 
-        let fitted = fit_v5(&messages, true, &HashMap::new(), &[]);
-        let whole = fitted.whole();
-        assert!(whole.contains("final question"));
-        assert!(whole.contains(OMITTED_NOTICE));
-        assert!(estimate_tokens(&whole) <= INPUT_TOKEN_BUDGET);
+        let full = read_v5(&messages, true, &HashMap::new());
+        let whole = full.whole();
+        assert!(whole.contains("marker-start"));
+        for i in 0..6 {
+            assert!(whole.contains(&format!("marker-mid-{i}")));
+        }
+        assert!(whole.contains("marker-end"));
+    }
+
+    #[test]
+    fn detects_max_routes_without_misclassifying_native_dev_max_names() {
+        let make = |cfg: &str, model_name: Option<&str>, max_window: Option<i64>| Route {
+            config_name: cfg.into(),
+            function: "chat_v3".into(),
+            model_name: model_name.map(str::to_string),
+            max_tokens: Some(16_000),
+            max_window,
+            supports_images: Some(false),
+            reasoning: vec![],
+            ide_client: false,
+        };
+        assert!(is_max_route(&make(
+            "deepseek-v4.1-flash-1214",
+            Some("deepseek-v4.1-flash-1214__max"),
+            Some(1_000_000),
+        )));
+        assert!(!is_max_route(&make(
+            "deepseek-v4.1-flash-1214",
+            Some("deepseek-v4.1-flash-1214__dev"),
+            None,
+        )));
+        assert!(!is_max_route(&make(
+            "qwen3-max",
+            Some("qwen3-max__dev"),
+            None,
+        )));
+        assert!(is_max_route(&make("custom-native-max", None, None)));
     }
 
     #[test]

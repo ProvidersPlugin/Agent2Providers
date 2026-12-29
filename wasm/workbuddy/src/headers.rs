@@ -106,6 +106,31 @@ fn framework_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) 
     apply_secret_device_headers(&mut headers, secret);
     Ok(headers)
 }
+
+/// 媒体端点（/v2/images/*、/v2/videos/*）出站头：沿用对话身份，并按 wb_proxy
+/// 的媒体口径补 Accept / X-No-Enterprise-Id（缺这些头上游会直接拒绝）。
+pub fn media(secret: &Value) -> Result<Value> {
+    media_with(secret, &mut util::message_id)
+}
+fn media_with(secret: &Value, next_id: &mut impl FnMut() -> Result<String>) -> Result<Value> {
+    let mut headers = chat_with(secret, next_id)?;
+    headers["Accept"] = json!("application/json, text/plain, */*");
+    let enterprise = util::text(secret, &["enterpriseId"]);
+    if enterprise.is_empty() {
+        headers["X-No-Enterprise-Id"] = json!("1");
+    } else {
+        headers["X-Enterprise-Id"] = json!(enterprise);
+        headers["X-Tenant-Id"] = json!(enterprise);
+    }
+    if let Some(token) = secret["accessToken"]
+        .as_str()
+        .filter(|token| token.starts_with("ck_") || token.starts_with("pt_"))
+    {
+        headers["X-API-Key"] = json!(token);
+    }
+    Ok(headers)
+}
+
 pub fn refresh(secret: &Value) -> Result<Value> {
     refresh_with(secret, &mut util::message_id)
 }
@@ -553,6 +578,30 @@ mod tests {
             s["domain"] = json!(d);
         }
         s
+    }
+
+    #[test]
+    fn media_headers_reuse_chat_identity_and_add_media_markers() {
+        let mut next = || Ok("0".repeat(32));
+        let headers = media_with(&cn_secret(None), &mut next).unwrap();
+        assert_eq!(headers["Accept"], "application/json, text/plain, */*");
+        assert_eq!(headers["X-Requested-With"], "XMLHttpRequest");
+        assert_eq!(headers["X-No-Enterprise-Id"], "1");
+        assert_eq!(headers["X-IDE-Type"], "WorkBuddy");
+        assert_eq!(headers["X-Agent-Intent"], "craft");
+        assert_eq!(headers["Content-Type"], "application/json");
+
+        let mut enterprise = cn_secret(None);
+        enterprise["enterpriseId"] = json!("ent-7");
+        let headers = media_with(&enterprise, &mut || Ok("0".repeat(32))).unwrap();
+        assert_eq!(headers["X-Enterprise-Id"], "ent-7");
+        assert_eq!(headers["X-Tenant-Id"], "ent-7");
+        assert!(headers.get("X-No-Enterprise-Id").is_none());
+
+        let mut api_key = cn_secret(None);
+        api_key["accessToken"] = json!("ck_key_123");
+        let headers = media_with(&api_key, &mut || Ok("0".repeat(32))).unwrap();
+        assert_eq!(headers["X-API-Key"], "ck_key_123");
     }
 
     #[test]

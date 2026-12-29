@@ -25,6 +25,8 @@ mod session;
 mod tasks;
 mod unflag;
 mod util;
+mod video_models;
+mod videos;
 mod web_session;
 
 use agent2api_wasm_sdk::{json, Error, Result, Value};
@@ -116,6 +118,9 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             Ok(Value::Null)
         }
         "images.capabilities" => Ok(json!({ "generation": true, "editing": true })),
+        "videos.capabilities" => Ok(videos::capabilities()),
+        "videos.generate" => videos::generate(&params),
+        "videos.retrieve" => videos::retrieve(&params),
         "images.generate" => images::generate(&params, false),
         "images.edit" => images::generate(&params, true),
         "chat.policy" => Ok(

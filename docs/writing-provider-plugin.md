@@ -125,7 +125,7 @@ my-provider-plugin/
 - `abi`：固定为 `1`。
 - `verified`：完成真实账号全链路验收前必须保持 `false`，不得虚标。
 - `origins`：支持精确 `https://host[:port]` 来源及受控单级子域通配来源 `https://*.<注册域名>`（仅默认 443 端口、仅匹配单级子域，不匹配裸域或多级子域，拒绝本机/内网/保留后缀、公共二级后缀与多租户云/托管平台后缀；不含路径、查询参数或账号密码），插件发起的任何 HTTP 请求都必须在白名单内且不跟随重定向。
-- `requires`：仅声明实际使用到的能力；常用开放能力涵盖网络与流式（`http.v1`、`http.timeout.v1`、`http.account-origin.v1`、`websocket.v1`、`chat.stream.v1`）、账号与目录（`accounts.cas.v1`、`accounts.identity.v1`、`catalog.v1`、`catalog.accounts.v1`）、登录与人机验证（`login.forms.v1`、`login.interaction.v1`、`login.callback.v1`、`login.device.v1`、`login.sms.v1`、`login.managed.v1`、`login.loopback.v1`、`login.captcha.aliyun.v1`、`login.captcha.geetest.v1`、`login.captcha.alicom4.v1`、`login.sms.alicom4.v1`）、签到与令牌池验证（`verification.claim.v1`、`verification.account.v1`）、资源与图片（`resources.v1`、`resources.inbound-images.v1`、`resources.fetch-public.v1`、`images.v1`）、后台任务与客户端切号（`tasks.v1`、`desktop.launch.v1`）以及基础工具（`locks.v1`、`clock.v1`、`random.v1`、`state.v1`、`sessions.v1`、`settings.v1`、`settings.schema.v1`、`runtime.*`、`request.context.v1`、`errors.v1`）。
+- `requires`：仅声明实际使用到的能力；常用开放能力涵盖网络与流式（`http.v1`、`http.timeout.v1`、`http.account-origin.v1`、`websocket.v1`、`chat.stream.v1`）、账号与目录（`accounts.cas.v1`、`accounts.identity.v1`、`catalog.v1`、`catalog.accounts.v1`）、登录与人机验证（`login.forms.v1`、`login.interaction.v1`、`login.callback.v1`、`login.device.v1`、`login.sms.v1`、`login.managed.v1`、`login.loopback.v1`、`login.captcha.aliyun.v1`、`login.captcha.geetest.v1`、`login.captcha.alicom4.v1`、`login.sms.alicom4.v1`）、签到与令牌池验证（`verification.claim.v1`、`verification.account.v1`）、资源与媒体（`resources.v1`、`resources.inbound-images.v1`、`resources.fetch-public.v1`、`images.v1`、`videos.v1`）、后台任务与客户端切号（`tasks.v1`、`desktop.launch.v1`）以及基础工具（`locks.v1`、`clock.v1`、`random.v1`、`state.v1`、`sessions.v1`、`settings.v1`、`settings.schema.v1`、`runtime.*`、`request.context.v1`、`errors.v1`）。
 
 ---
 
@@ -241,6 +241,11 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 8. 协议变更记录
 
+### 2026-12（3.7.8 之后）：`videos.v1` 标准异步视频生成与查询能力
+
+- **变更内容**：主程序 `wasm.json` 的 `requires` 新增 `videos.v1`。声明该能力的插件实现 `videos.capabilities`、`videos.generate` 与 `videos.retrieve` 后，宿主提供 OpenAI 兼容的 `POST /v1/videos`、`GET /v1/videos/{id}`、`GET /v1/videos/{id}/content` 与 `POST /v1/videos/{id}/cancel`，并在本地登记任务与按 API Key 权限校验；模型目录可用 `kind: "video"`、`output_modalities: ["video"]`、`supports_video_generation` 或 `supports_image_to_video` 标记视频模型。官方 WorkBuddy 插件同步新增 `videos.v1` 能力，支持文生视频与图生视频。
+- **生效版本**：主程序 `3.7.8` 之后的发布版本、更新后的 `agent2api-wasm-sdk` 与内置「Agent2API 插件制作」Skill（`1.0.18`）。
+- **兼容性与迁移**：既有插件 **100% 向后兼容**（`protocol: 1`、`abi: 1` 不变）；声明 `videos.v1` 的新版插件在 `<= 3.7.8` 的旧版主程序上会被清单校验拒绝，安装前请先升级主程序。
 ### 2026-12（3.7.8 之后）：`verification.claim.v1` 签到/领取人机验证扩展至全部 10 款跨端内置引擎
 
 - **变更内容**：主程序将 `verification.claim.v1`（宿主租约校验、桌面端/网页端与移动端交互弹窗）从仅支持阿里云 V2/V3 扩展至全部 **10 款跨端内置人机验证引擎**：`aliyun`、`tcaptcha`、`geetest4`、`alicom4`、`geetest`、`yidun`、`dingxiang`、`turnstile`、`recaptcha`、`hcaptcha`（无需新增 `requires`）。`request.config` 的 `skipModelRequest` 放宽为可选布尔值，各引擎专属字段严格对齐 `login.captcha.*.v1` / `sms::Challenge`；`claim.verification.complete` 回传的 `param` 在阿里云保持原字符串，其余 9 款引擎为紧凑 JSON 字符串（如 `tcaptcha`：`{"ticket":"...","randstr":"..."}`、`geetest4`/`alicom4`：`{"lot_number":"...","captcha_output":"...","pass_token":"...","gen_time":"..."}`）；三端界面复用 `/api/plugin-captcha/frame/{engine}` 独立承载页与沙箱弹窗（与定时任务验证共享互斥锁），并在非阿里云回执被接收后自动延展短唤醒窗口以支持动态重发挑战。

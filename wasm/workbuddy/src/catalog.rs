@@ -1,7 +1,7 @@
 //! 公共目录+企业目录均来自当前账号，企业权限单独绑定身份30分钟；展示不等于授权。
 //! 不启用宿主catalog.accounts强闸门，保持原生个人自定义映射语义，企业在包内拒绝未知权限。
 use super::{
-    account, builtin, endpoints, headers, image_models, network, reasoning,
+    account, builtin, endpoints, headers, image_models, network, reasoning, video_models,
     session::{self, Session},
     util,
 };
@@ -16,6 +16,7 @@ const LEDGER: &str = "workbuddy-model-permissions";
 const TTL: i64 = 30 * 60_000;
 pub fn fallback() -> Value {
     let mut models = builtin::builtin_filtered();
+    models.extend(video_models::builtin());
     for model in &mut models {
         reasoning::annotate(model);
     }
@@ -88,11 +89,14 @@ fn parse(payload: &Value, enterprise: bool) -> Result<Vec<Value>> {
                 .as_array()
                 .is_some_and(|v| v.iter().any(|v| v == "chat"))
             && image_models::capabilities(row).is_none()
+            && video_models::capabilities(row).is_none()
         {
             continue;
         }
         let mut model = if let Some(image) = image_models::decorate(row) {
             image
+        } else if let Some(video) = video_models::decorate(row) {
+            video
         } else if builtin::is_chat_model(row) {
             row.clone()
         } else {
@@ -100,7 +104,7 @@ fn parse(payload: &Value, enterprise: bool) -> Result<Vec<Value>> {
         };
         let id = row["id"].as_str().unwrap_or("");
         let auto = id.eq_ignore_ascii_case("auto");
-        if model["kind"] != "image" {
+        if model["kind"] != "image" && model["kind"] != "video" {
             model["isDefault"] = json!(auto);
             model["modelType"] = json!(if auto {
                 "auto"

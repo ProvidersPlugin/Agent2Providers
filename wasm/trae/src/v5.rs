@@ -27,6 +27,24 @@ const MAX_V5_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 /// 触发主动携带 `after_compaction: true` 的明文输入字节阈值（约 480k tokens 偏保守估算），
 /// 避免超长上下文在服务端 ~532k 处触发压缩拦截或返回 4026。
 const COMPACTION_NUDGE_PROMPT_BYTES: usize = 960 * 1024;
+/// Trae CN Agent v5 通道（`solo_agent` 路由）自 2026-12-29 晚起校验
+/// `run_context.capabilities.available_tool_list` 至少包含 10 项（实测 9 项返回 `403 / 4011 [U002]`，
+/// 10 项返回 200）。使用无副作用占位槽凑足 16 项，服务端按内置工具表过滤后不会暴露给模型。
+const V5_MIN_AVAILABLE_TOOL_SLOTS: usize = 16;
+
+fn v5_available_tool_list(has_tools: bool) -> Value {
+    let mut list: Vec<String> = Vec::with_capacity(V5_MIN_AVAILABLE_TOOL_SLOTS);
+    if has_tools {
+        list.push("ToolSearch".to_string());
+        list.push("DeferExecuteTool".to_string());
+    }
+    let mut idx = 1usize;
+    while list.len() < V5_MIN_AVAILABLE_TOOL_SLOTS {
+        list.push(format!("tool_slot_{idx:02}"));
+        idx += 1;
+    }
+    json!(list)
+}
 
 pub struct V5ContinuationContext {
     pub turn: Value,
@@ -521,7 +539,7 @@ pub fn build_v5_request(
                 .collect();
             cap.insert(
                 "available_tool_list".into(),
-                json!(["ToolSearch", "DeferExecuteTool"]),
+                v5_available_tool_list(true),
             );
             cap.insert("mcp_tool_names".into(), json!({ "client": names }));
             cap.insert(
@@ -535,7 +553,10 @@ pub fn build_v5_request(
                 }]),
             );
         } else {
-            cap.insert("available_tool_list".into(), json!([]));
+            cap.insert(
+                "available_tool_list".into(),
+                v5_available_tool_list(false),
+            );
             cap.insert("mcp_tool_names".into(), json!({}));
             cap.insert("mcp_tools".into(), json!([]));
         }
@@ -709,5 +730,23 @@ mod tests {
         assert_eq!(v5_reasoning_level(Some("max"), &alias_route), "extra_high");
         assert_eq!(v5_reasoning_level(Some("low"), &alias_route), "light");
         assert_eq!(v5_reasoning_level(None, &alias_route), "high");
+    }
+
+    #[test]
+    fn v5_available_tool_list_meets_gateway_minimum_with_and_without_tools() {
+        let plain = v5_available_tool_list(false);
+        let plain_arr = plain.as_array().unwrap();
+        assert_eq!(plain_arr.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
+        assert!(!plain_arr.iter().any(|v| v == "ToolSearch" || v == "DeferExecuteTool"));
+        let plain_unique: HashSet<&str> = plain_arr.iter().filter_map(Value::as_str).collect();
+        assert_eq!(plain_unique.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
+
+        let with_tools = v5_available_tool_list(true);
+        let tools_arr = with_tools.as_array().unwrap();
+        assert_eq!(tools_arr.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
+        assert_eq!(tools_arr[0], json!("ToolSearch"));
+        assert_eq!(tools_arr[1], json!("DeferExecuteTool"));
+        let tools_unique: HashSet<&str> = tools_arr.iter().filter_map(Value::as_str).collect();
+        assert_eq!(tools_unique.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
     }
 }

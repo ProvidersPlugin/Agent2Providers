@@ -58,7 +58,11 @@ fn run(force: bool) -> Result<String> {
                 return desktop::synchronize(&initial.record);
             }
             if account::expires(&initial.secret).is_some_and(|at| at <= sdk::now()) {
-                return Err(Error::http(401, "AutoClaw 本机登录态已过期，请授权本机续期或在官方客户端重新登录"));
+                return Err(Error::http(
+                    401,
+                    "AutoClaw 本机登录态已过期，请授权本机续期或在官方客户端重新登录",
+                )
+                .with_code("relogin_required"));
             }
             if force { return desktop::synchronize(&initial.record); }
         }
@@ -81,7 +85,8 @@ fn run(force: bool) -> Result<String> {
         return Err(Error::http(
             401,
             "AutoClaw 这份凭据没有刷新令牌，请重新登录或更新官方客户端登录态",
-        ));
+        )
+        .with_code("refresh_token_expired"));
     }
     let before = util::transient(CONTROL)?;
     if !before.compatible {
@@ -96,13 +101,15 @@ fn run(force: bool) -> Result<String> {
         return Err(Error::http(
             409,
             "AutoClaw 续期仍返回已过期或无法确认有效期的旧凭据，请重新登录",
-        ));
+        )
+        .with_code("refresh_token_expired"));
     }
     if account::expires(&next).is_some_and(|expires| expires <= sdk::now()) {
         return Err(Error::http(
             409,
             "AutoClaw 续期返回了已过期凭据，请重新登录",
-        ));
+        )
+        .with_code("refresh_token_expired"));
     }
     let latest = account::read()?;
     if !account::same(&current, &latest) {
@@ -169,6 +176,15 @@ fn current_token(previous: &account::Snapshot, current: &account::Snapshot) -> R
     Ok(account::access(&current.secret))
 }
 
+/// 续期接口明确返回认证失效（HTTP 401 或 400000/410000/401）时打上标准码，
+/// 让主程序标记「需要重新登录」并暂停每轮后台重复刷新；临时网络错误、限频或签名失败不误标。
+fn mark_relogin_if_auth_failure(mut error: Error) -> Error {
+    if error.status == Some(401) || error.upstream_code.is_some_and(client::auth_code) {
+        error.code = Some("refresh_token_expired".to_string());
+    }
+    error
+}
+
 fn upstream(previous: &Value) -> Result<Value> {
     let mut body =
         json!({ "refresh_token": account::refresh_token(previous), "source_id": "autoclaw" });
@@ -177,11 +193,13 @@ fn upstream(previous: &Value) -> Result<Value> {
         body["device_id"] = json!(device);
     }
     let token = account::access(previous);
-    let mut payload = client::post("/userapi/v1/refresh", &token, &body, "续期")?;
+    let mut payload = client::post("/userapi/v1/refresh", &token, &body, "续期")
+        .map_err(mark_relogin_if_auth_failure)?;
     if util::integer(&payload["code"]) == Some(400_002) {
-        payload = client::post("/userapi/v1/agent-refresh", &token, &body, "备用续期")?;
+        payload = client::post("/userapi/v1/agent-refresh", &token, &body, "备用续期")
+            .map_err(mark_relogin_if_auth_failure)?;
     }
-    client::strict_business(&payload, "续期")?;
+    client::strict_business(&payload, "续期").map_err(mark_relogin_if_auth_failure)?;
     let access = util::strip_bearer(&util::text(&payload["data"], &["access_token"]));
     util::token_valid(&access, false)
         .map_err(|_| Error::http(502, "AutoClaw 续期没有返回有效访问令牌"))?;
@@ -217,4 +235,47 @@ fn upstream(previous: &Value) -> Result<Value> {
     next["expiresAt"] = json!(expires);
     next["tokenExpiresAt"] = json!(expires);
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark_relogin_if_auth_failure;
+    use crate::client;
+    use agent2api_wasm_sdk::{json, Error};
+
+    #[test]
+    fn refresh_auth_business_codes_upgrade_to_refresh_token_expired() {
+        for code in [400_000_i64, 410_000, 401] {
+            let err = client::strict_business(
+                &json!({ "code": code, "msg": "用户未登录，请重新登录" }),
+                "续期",
+            )
+            .expect_err("应识别业务码失败");
+            assert_eq!(err.code.as_deref(), Some(code.to_string().as_str()));
+            let marked = mark_relogin_if_auth_failure(err);
+            assert_eq!(marked.status, Some(401));
+            assert_eq!(marked.code.as_deref(), Some("refresh_token_expired"));
+            assert_eq!(marked.upstream_code, Some(code));
+        }
+
+        let http_401 = mark_relogin_if_auth_failure(Error::http(401, "unauthorized"));
+        assert_eq!(http_401.code.as_deref(), Some("refresh_token_expired"));
+    }
+
+    #[test]
+    fn refresh_transient_and_banned_errors_do_not_mark_relogin() {
+        let sign_err = client::strict_business(&json!({ "code": 400_002, "msg": "签名失败" }), "续期")
+            .expect_err("400002 应报错");
+        let after_sign = mark_relogin_if_auth_failure(sign_err);
+        assert_eq!(after_sign.code.as_deref(), Some("400002"));
+
+        let banned = client::strict_business(&json!({ "code": 410_004, "msg": "账号停用" }), "续期")
+            .expect_err("410004 应报错");
+        let after_banned = mark_relogin_if_auth_failure(banned);
+        assert_eq!(after_banned.status, Some(403));
+        assert_eq!(after_banned.code.as_deref(), Some("410004"));
+
+        let timeout = mark_relogin_if_auth_failure(Error::http(504, "timeout"));
+        assert_eq!(timeout.code, None);
+    }
 }

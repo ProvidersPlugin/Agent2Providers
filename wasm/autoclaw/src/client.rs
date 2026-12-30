@@ -120,6 +120,8 @@ pub fn strict_business(payload: &Value, operation: &str) -> Result<()> {
     }
     let status = if code == Some(410_004) {
         403
+    } else if code == Some(810_000) {
+        429
     } else if code.is_some_and(auth_code) {
         401
     } else {
@@ -137,5 +139,8 @@ pub fn strict_business(payload: &Value, operation: &str) -> Result<()> {
     };
     let mut error = Error::http(status, super::errors::append_detail(base, payload));
     error.upstream_code = code;
+    if let Some(code) = code {
+        error.code = Some(code.to_string());
+    }
     Err(error)
 }

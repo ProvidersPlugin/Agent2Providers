@@ -338,6 +338,7 @@ pub fn try_agent_v5(
     let mut ordered = order_v5_routes_for(routes, has_tools);
     let mut last_error: Option<(Error, bool)> = None;
     let mut tried_solo_agent = false;
+    let mut tried_solo_agent_remote = ordered.iter().any(|r| r.function == "solo_agent_remote");
     let mut idx = 0usize;
 
     while idx < ordered.len() {
@@ -418,14 +419,14 @@ pub fn try_agent_v5(
                 let body = client::read(response)
                     .map(|reply| reply.body)
                     .unwrap_or(Value::Null);
-                let err = errors::upstream(status, &body);
+                let err = errors::upstream_on("v5", status, &body);
                 if is_v5_endpoint_not_found(status, &body) {
                     return Ok(ChannelAttempt::EndpointNotFound(err));
                 }
                 Err(err)
             } else if !(200..300).contains(&status) || json_response {
                 match client::read(response) {
-                    Ok(reply) => Err(errors::upstream(status, &reply.body)),
+                    Ok(reply) => Err(errors::upstream_on("v5", status, &reply.body)),
                     Err(error) => Err(error),
                 }
             } else {
@@ -493,6 +494,15 @@ pub fn try_agent_v5(
                 }
                 Err(error) if matches!(error.upstream_code, Some(5900000 | 4001 | 4023)) => {
                     let request_level = is_request_level_error(&error);
+                    if error.upstream_code == Some(5900000)
+                        && idx == ordered.len()
+                        && !tried_solo_agent_remote
+                    {
+                        let mut remote = route.clone();
+                        remote.function = "solo_agent_remote".to_string();
+                        ordered.push(remote);
+                        tried_solo_agent_remote = true;
+                    }
                     last_error = Some((error, request_level));
                     break;
                 }
@@ -614,7 +624,7 @@ pub fn try_agent_v3(
         let mut started = false;
         let result = if !(200..300).contains(&status) || json_response {
             match client::read(response) {
-                Ok(reply) => Err(errors::upstream(status, &reply.body)),
+                Ok(reply) => Err(errors::upstream_on("v3", status, &reply.body)),
                 Err(error) => Err(error),
             }
         } else {

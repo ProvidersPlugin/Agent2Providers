@@ -4,14 +4,20 @@
 use super::{credentials, endpoints, util};
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
-pub fn platform() -> Result<&'static str> {
-    match sdk::host("runtime.platform", json!({}))?.as_str() {
-        Some("win") => Ok("windows"),
-        Some("mac") => Ok("mac"),
-        Some("linux") => Ok("linux"),
-        Some("other") => Ok("other"),
+/// 将宿主平台归一为 Trae CN 官方桌面客户端支持的平台（仅 `mac` / `windows`）。
+/// Trae 国内版官方桌面端无 Linux 版本；在 Linux / Docker 等服务端环境下归一为 `windows`，
+/// 避免向 Trae 网关发送不存在的 `linux` 平台头。
+pub fn normalize_desktop_platform(raw: &str) -> Result<&'static str> {
+    match raw {
+        "mac" => Ok("mac"),
+        "win" | "linux" | "other" => Ok("windows"),
         _ => Err(Error::http(503, "主程序未提供有效平台类型")),
     }
+}
+
+pub fn platform() -> Result<&'static str> {
+    let raw = sdk::host("runtime.platform", json!({}))?;
+    normalize_desktop_platform(raw.as_str().unwrap_or(""))
 }
 
 pub fn oauth(token: Option<&str>) -> Value {
@@ -39,7 +45,6 @@ pub fn chat_with_client(secret: &Value, stream: bool, use_ide_client: bool) -> R
     let os_family = platform()?;
     let (system_type, os_version) = match os_family {
         "mac" => ("macOS", "macOS"),
-        "linux" => ("Linux", "Linux"),
         _ => ("Windows", "Windows 10"),
     };
     let mut h = json!({ "accept": if stream { "text/event-stream" } else { "application/json" },
@@ -81,4 +86,19 @@ pub fn ug(secret: &Value, device: &str, bearer: bool) -> Result<Value> {
         h["x-device-id"] = json!(util::header(device, 256)?);
     }
     Ok(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_linux_and_other_to_windows_while_keeping_mac() {
+        assert_eq!(normalize_desktop_platform("win").ok(), Some("windows"));
+        assert_eq!(normalize_desktop_platform("linux").ok(), Some("windows"));
+        assert_eq!(normalize_desktop_platform("other").ok(), Some("windows"));
+        assert_eq!(normalize_desktop_platform("mac").ok(), Some("mac"));
+        assert!(normalize_desktop_platform("").is_err());
+        assert!(normalize_desktop_platform("unknown").is_err());
+    }
 }

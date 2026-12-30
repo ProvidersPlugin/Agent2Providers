@@ -162,6 +162,79 @@ fn is_preserved_fallback(message: &str) -> bool {
     saw_http || saw_biz
 }
 
+fn is_safe_reject_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 5 || bytes.len() > 8 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' {
+        return false;
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let alpha_len = inner.iter().take_while(|b| b.is_ascii_uppercase()).count();
+    if !(1..=2).contains(&alpha_len) {
+        return false;
+    }
+    let rest = &inner[alpha_len..];
+    (2..=4).contains(&rest.len()) && rest.iter().all(u8::is_ascii_digit)
+}
+
+fn extract_reject_tag(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|b| *b == b']') {
+                let end = i + 1 + rel_end + 1;
+                if let Some(candidate) = raw.get(i..end) {
+                    if is_safe_reject_tag(candidate) {
+                        return Some(candidate);
+                    }
+                }
+                i = end;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_preserved_access_rejected(message: &str) -> bool {
+    let Some(inner) = message
+        .strip_prefix("Trae 上游拒绝访问（")
+        .and_then(|rest| rest.strip_suffix("），可能是网关校验未通过或账号受限"))
+    else {
+        return false;
+    };
+    let rest = inner
+        .strip_prefix("v5，")
+        .or_else(|| inner.strip_prefix("v3，"))
+        .or_else(|| inner.strip_prefix("legacy，"))
+        .unwrap_or(inner);
+    let Some(after_code) = rest.strip_prefix("HTTP 403，业务码 4011") else {
+        return false;
+    };
+    if after_code.is_empty() {
+        return true;
+    }
+    after_code
+        .strip_prefix(' ')
+        .is_some_and(is_safe_reject_tag)
+}
+
+fn format_access_rejected(channel: Option<&str>, tag: Option<&str>) -> String {
+    let mut detail = String::with_capacity(48);
+    if let Some(ch) = channel.filter(|ch| matches!(*ch, "v5" | "v3" | "legacy")) {
+        detail.push_str(ch);
+        detail.push('，');
+    }
+    detail.push_str("HTTP 403，业务码 4011");
+    if let Some(t) = tag.filter(|t| is_safe_reject_tag(t)) {
+        detail.push(' ');
+        detail.push_str(t);
+    }
+    format!("Trae 上游拒绝访问（{detail}），可能是网关校验未通过或账号受限")
+}
+
 fn fallback_message(status: u16, upstream_code: Option<i64>, body: &Value) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(2);
     if (100..=599).contains(&status) {
@@ -275,11 +348,13 @@ pub fn upstream(status: u16, body: &Value) -> Error {
     } else if marker == "trae_access_rejected"
         || (c == Some(4011) && (status == 403 || text.contains("access_rejected")))
     {
-        (
-            403,
-            "trae_access_rejected",
-            Cow::Borrowed("Trae 上游拒绝访问（HTTP 403，业务码 4011），可能是网关校验未通过或账号受限"),
-        )
+        let raw = raw_message(body);
+        let detail = if marker == "trae_access_rejected" && is_preserved_access_rejected(raw) {
+            Cow::Owned(raw.to_string())
+        } else {
+            Cow::Owned(format_access_rejected(None, extract_reject_tag(raw)))
+        };
+        (403, "trae_access_rejected", detail)
     } else if c == Some(4011) {
         (
             429,
@@ -334,6 +409,19 @@ pub fn upstream(status: u16, body: &Value) -> Error {
     error.upstream_code = c;
     if marker == "trae_session_expired" {
         error.credential_scope = Some("account".into());
+    }
+    error
+}
+
+/// 在保留脱敏边界的前提下，为拒绝访问错误附带白名单通道标签（`v5` / `v3` / `legacy`）。
+#[allow(dead_code)]
+pub fn upstream_on(channel: &'static str, status: u16, body: &Value) -> Error {
+    let mut error = upstream(status, body);
+    if error.code.as_deref() == Some("trae_access_rejected")
+        && matches!(channel, "v5" | "v3" | "legacy")
+    {
+        let tag = extract_reject_tag(&error.message).map(str::to_string);
+        error.message = format_access_rejected(Some(channel), tag.as_deref());
     }
     error
 }
@@ -550,9 +638,31 @@ mod tests {
         assert_eq!(rejected.status, Some(403));
         assert_eq!(rejected.code.as_deref(), Some("trae_access_rejected"));
         assert_eq!(rejected.upstream_code, Some(4011));
-        assert!(rejected.message.contains("403") && rejected.message.contains("4011"));
+        assert_eq!(
+            rejected.message,
+            "Trae 上游拒绝访问（HTTP 403，业务码 4011 [U002]），可能是网关校验未通过或账号受限"
+        );
         assert!(!rejected.message.contains("secret-token"));
-        assert!(!rejected.message.contains("U002"));
+
+        // 带白名单通道标签（v5 / v3 / legacy），且非法标签/长文本绝不回显。
+        let rejected_v5 = upstream_on(
+            "v5",
+            403,
+            &json!({ "code": 4011, "message": "access_rejected [U002] Bearer secret-token" }),
+        );
+        assert_eq!(
+            rejected_v5.message,
+            "Trae 上游拒绝访问（v5，HTTP 403，业务码 4011 [U002]），可能是网关校验未通过或账号受限"
+        );
+        let rejected_unsafe_tag = upstream_on(
+            "v5",
+            403,
+            &json!({ "code": 4011, "message": "access_rejected [BEARER_SECRET]" }),
+        );
+        assert_eq!(
+            rejected_unsafe_tag.message,
+            "Trae 上游拒绝访问（v5，HTTP 403，业务码 4011），可能是网关校验未通过或账号受限"
+        );
 
         let rate = upstream(200, &json!({ "code": 4011, "message": "rate limit" }));
         assert_eq!(rate.status, Some(429));
@@ -569,7 +679,7 @@ mod tests {
         assert_eq!(sse_rejected.code.as_deref(), Some("trae_access_rejected"));
         assert_eq!(sse_rejected.upstream_code, Some(4011));
 
-        // 宿主 classify 与二次 classify 保持幂等且保留 upstream_code。
+        // 宿主 classify 与二次 classify 保持幂等且保留通道名、子码与 upstream_code。
         let classified = classify(
             403,
             &json!({ "code": 4011, "message": "access_rejected [U002]" }),
@@ -579,14 +689,27 @@ mod tests {
         assert_eq!(classified["upstream_code"], json!(4011));
         assert_eq!(classified["message"], json!(rejected.message));
 
-        let reclassified = classify(
+        let reclassified_v5 = classify(
             403,
             &json!({
                 "providerCode": "trae_access_rejected",
                 "upstreamCode": 4011,
-                "message": rejected.message
+                "message": rejected_v5.message
             }),
         );
-        assert_eq!(reclassified, classified);
+        assert_eq!(reclassified_v5["message"], json!(rejected_v5.message));
+
+        let spoofed = classify(
+            403,
+            &json!({
+                "providerCode": "trae_access_rejected",
+                "upstreamCode": 4011,
+                "message": "Trae 上游拒绝访问（evil，HTTP 403，业务码 4011 [SECRET]），可能是网关校验未通过或账号受限"
+            }),
+        );
+        assert_eq!(
+            spoofed["message"],
+            json!("Trae 上游拒绝访问（HTTP 403，业务码 4011），可能是网关校验未通过或账号受限")
+        );
     }
 }

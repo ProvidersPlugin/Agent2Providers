@@ -292,7 +292,7 @@ pub fn forward(mut params: Value) -> Result<()> {
             let mut output = Output::with_tools(&shown, declared_tools.clone())?;
             let result = if !(200..300).contains(&status) || json_response {
                 match client::read(response) {
-                    Ok(reply) => Err(errors::upstream(status, &reply.body)),
+                    Ok(reply) => Err(errors::upstream_on("legacy", status, &reply.body)),
                     Err(error) => Err(error),
                 }
             } else {

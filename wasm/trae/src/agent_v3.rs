@@ -33,10 +33,11 @@ fn build_v3_headers_inner(
     trace: &str, span: &str, req_id: &str, trae_req_id: &str,
     sealed: Option<&SealedBody>, helios: Option<&str>, medusa: Option<&str>,
 ) -> Value {
-    let (os_version, cpu) = match os_family {
-        "mac" => ("macOS", "Apple"),
-        "linux" => ("Linux", "Intel"),
-        _ => ("Windows 11 Pro", "Intel"),
+    let platform = if os_family == "mac" { "mac" } else { "windows" };
+    let (os_version, cpu) = if platform == "mac" {
+        ("macOS", "Apple")
+    } else {
+        ("Windows 11 Pro", "Intel")
     };
     let mut map = serde_json::Map::with_capacity(40);
     let accept = if sealed.is_some() {
@@ -53,7 +54,7 @@ fn build_v3_headers_inner(
         ("x-app-version-code", endpoints::V3_CLIENT_VERSION_CODE), ("x-ide-version-type", "stable"),
         ("x-plugin-channel", "stable_cn"), ("package-type", "stable_cn"),
         ("x-device-id", device_id), ("x-machine-id", machine_id),
-        ("x-device-type", os_family), ("x-device-cpu", cpu), ("x-os-version", os_version),
+        ("x-device-type", platform), ("x-device-cpu", cpu), ("x-os-version", os_version),
         ("x-device-brand", "All%20Series"), ("request-traffic-type", "prod"), ("x-user-region", "CN"),
         ("x-harness", "1"), ("x-bridge-transport", "aha"), ("x-agent-host-type", "0"),
         ("x-lgw-req-sdk-type", "3"), ("x-custom-trace-id", trace),
@@ -296,10 +297,10 @@ fn build_variables(
     os_family: &str,
 ) -> Value {
     let (date, stamp) = beijing_day(now_ms);
-    let (system_type, os_version, shell) = match os_family {
-        "mac" => ("macOS", "macOS", "zsh"),
-        "linux" => ("Linux", "Linux", "bash"),
-        _ => ("Windows", "Windows 11 Pro", "powershell7+"),
+    let (system_type, os_version, shell) = if os_family == "mac" {
+        ("macOS", "macOS", "zsh")
+    } else {
+        ("Windows", "Windows 11 Pro", "powershell7+")
     };
     let unique_user_id = {
         let dev = util::text(secret, &["deviceId"]);

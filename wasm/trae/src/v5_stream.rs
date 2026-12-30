@@ -81,7 +81,7 @@ impl V5ContinuationOpener for SdkV5Opener<'_> {
             .contains("application/json");
         if !(200..300).contains(&status) || json_response {
             let reply = client::read(response)?;
-            return Err(errors::upstream(status, &reply.body));
+            return Err(errors::upstream_on("v5", status, &reply.body));
         }
         Ok(HttpChunkReader(response))
     }
@@ -288,7 +288,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
     }
 
     fn build_continuation_payload(&self, input: Value) -> Value {
-        json!({
+        let mut payload = json!({
             "context_id": self.context_id,
             "history_id_list": self.history_ids,
             "input": input,
@@ -300,7 +300,11 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             "compaction_capabilities": self.continuation.compaction_capabilities,
             "output_length_recovery_supported": true,
             "trustlayer_context": {},
-        })
+        });
+        if self.continuation.after_compaction {
+            payload["after_compaction"] = json!(true);
+        }
+        payload
     }
 
     fn open_user_text_continuation<O: V5ContinuationOpener>(
@@ -663,7 +667,7 @@ The requested tool definitions are provided above. Now invoke the required tool 
                 let parsed: Value = match serde_json::from_str(data_trimmed) {
                     Ok(v) => v,
                     Err(_) if raw_event.eq_ignore_ascii_case("error") => {
-                        return Err(errors::upstream(200, &json!({ "message": data_trimmed })));
+                        return Err(errors::upstream_on("v5", 200, &json!({ "message": data_trimmed })));
                     }
                     Err(_) => continue,
                 };
@@ -697,7 +701,7 @@ The requested tool definitions are provided above. Now invoke the required tool 
                 }
 
                 match ev.as_str() {
-                    "error" => return Err(errors::upstream(200, &parsed)),
+                    "error" => return Err(errors::upstream_on("v5", 200, &parsed)),
                     "context_config" => {
                         if runner.context_id.is_empty() {
                             if let Some(cid) = parsed
@@ -951,7 +955,26 @@ mod tests {
             render_state: json!({}),
             biz_context: json!({}),
             compaction_capabilities: json!({}),
+            after_compaction: false,
         }
+    }
+
+    #[test]
+    fn continuation_payload_carries_after_compaction_when_enabled() {
+        let mut ctx = dummy_ctx();
+        ctx.after_compaction = true;
+        let declared = HashSet::new();
+        let runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214-max",
+            "umid-1",
+            &declared,
+            &[],
+            &ctx,
+        )
+        .unwrap();
+        let payload = runner.build_continuation_payload(json!({ "tool_results": [] }));
+        assert_eq!(payload["after_compaction"], json!(true));
     }
 
     #[test]

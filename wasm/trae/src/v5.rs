@@ -24,6 +24,9 @@ use super::{
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
 /// 单次 v5 请求文本硬保护上限（8 MiB，远超 100 万 token 上下文所需字节，防止 3x 嵌套模板 + 加密撑爆 128 MiB WASM 线性内存）。
 const MAX_V5_PROMPT_BYTES: usize = 8 * 1024 * 1024;
+/// 触发主动携带 `after_compaction: true` 的明文输入字节阈值（约 480k tokens 偏保守估算），
+/// 避免超长上下文在服务端 ~532k 处触发压缩拦截或返回 4026。
+const COMPACTION_NUDGE_PROMPT_BYTES: usize = 960 * 1024;
 
 pub struct V5ContinuationContext {
     pub turn: Value,
@@ -32,6 +35,7 @@ pub struct V5ContinuationContext {
     pub render_state: Value,
     pub biz_context: Value,
     pub compaction_capabilities: Value,
+    pub after_compaction: bool,
 }
 
 pub struct V5Request {
@@ -85,6 +89,10 @@ pub fn v5_reasoning_level(asked: Option<&str>, route: &Route) -> &'static str {
     }
 }
 
+pub fn should_set_after_compaction(max_mode: bool, prompt_bytes: usize) -> bool {
+    max_mode || prompt_bytes >= COMPACTION_NUDGE_PROMPT_BYTES
+}
+
 fn build_v5_headers_inner(
     token: &str,
     device_id: &str,
@@ -96,10 +104,11 @@ fn build_v5_headers_inner(
     trae_req_id: &str,
     sealed: &SealedBody,
 ) -> Value {
-    let (os_version, cpu) = match os_family {
-        "mac" => ("macOS", "Apple"),
-        "linux" => ("Linux", "Intel"),
-        _ => ("Windows 11 Pro", "Intel"),
+    let platform = if os_family == "mac" { "mac" } else { "windows" };
+    let (os_version, cpu) = if platform == "mac" {
+        ("macOS", "Apple")
+    } else {
+        ("Windows 11 Pro", "Intel")
     };
     let span6 = &span[..span.len().min(6)];
     let mut map = serde_json::Map::with_capacity(42);
@@ -119,7 +128,7 @@ fn build_v5_headers_inner(
         ("x-device-id", device_id),
         ("x-device-brand", "All Series"),
         ("x-device-cpu", cpu),
-        ("x-device-type", os_family),
+        ("x-device-type", platform),
         ("x-machine-id", machine_id),
         ("x-os-version", os_version),
         ("x-user-region", "CN"),
@@ -133,7 +142,7 @@ fn build_v5_headers_inner(
         ("x-trae-request-id", trae_req_id),
         ("x-lscbd-aid", "787976"),
         ("x-ss-dp", "787976"),
-        ("x-lscbd-platform", os_family),
+        ("x-lscbd-platform", platform),
         ("x-ahanet-timeout", "86400"),
         ("referer", "https://trae-api-cn.mchost.guru/api/agent/v5/generate"),
         ("x-request-pin", sealed.pin.as_str()),
@@ -402,6 +411,10 @@ pub fn build_v5_request(
         route.function.trim()
     };
     let max_mode = is_max_route(route);
+    let after_compaction = should_set_after_compaction(max_mode, prompt.len());
+    if after_compaction {
+        body["after_compaction"] = json!(true);
+    }
     if let Some(agent) = body.pointer_mut("/run_context/agent").and_then(Value::as_object_mut) {
         agent.insert("model_name".to_string(), json!(cfg));
         agent.insert("config_name".to_string(), json!(cfg));
@@ -412,7 +425,11 @@ pub fn build_v5_request(
             agent.insert("function".to_string(), json!(fn_name));
             agent.insert(
                 "agent_name".to_string(),
-                json!(if fn_name == "solo_agent" { "Agent" } else { fn_name }),
+                json!(if matches!(fn_name, "solo_agent" | "solo_agent_remote") {
+                    "Agent"
+                } else {
+                    fn_name
+                }),
             );
         }
     }
@@ -430,10 +447,10 @@ pub fn build_v5_request(
     let now_ms = util::now()?;
     let (date, stamp) = agent_v3::beijing_day(now_ms);
     let os_family = headers::platform()?;
-    let (system_type, os_version, shell) = match os_family {
-        "mac" => ("macOS", "macOS", "zsh"),
-        "linux" => ("Linux", "Linux", "bash"),
-        _ => ("Windows", "Windows 11 Pro", "powershell5"),
+    let (system_type, os_version, shell) = if os_family == "mac" {
+        ("macOS", "macOS", "zsh")
+    } else {
+        ("Windows", "Windows 11 Pro", "powershell5")
     };
     let unique_user_id = {
         let dev = util::text(secret, &["deviceId"]);
@@ -531,6 +548,7 @@ pub fn build_v5_request(
         render_state: body["render_state"].clone(),
         biz_context: body["biz_context"].clone(),
         compaction_capabilities: body["compaction_capabilities"].clone(),
+        after_compaction,
     };
 
     Ok(Some(V5Request {
@@ -571,8 +589,48 @@ mod tests {
         assert_eq!(h["x-app-version-code"], json!("20261222"));
         assert_eq!(h["x-trae-exec-review-capability"], json!("exec_review_v1"));
         assert_eq!(h["x-request-pin"], json!("0102030405060708"));
+        assert_eq!(h["x-device-type"], json!("windows"));
+        assert_eq!(h["x-lscbd-platform"], json!("windows"));
+        assert_eq!(h["x-os-version"], json!("Windows 11 Pro"));
         assert!(h.get("x-helios").is_none());
         assert!(h.get("x-medusa").is_none());
+
+        // Linux / 未知宿主平台归一为合法 Windows 桌面标识，mac 保持 macOS。
+        let linux_h = build_v5_headers_inner(
+            "tok-1",
+            "123456789012345",
+            &"a".repeat(64),
+            "linux",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef",
+            "req_uuid",
+            "req_abcd",
+            &sealed,
+        );
+        assert_eq!(linux_h["x-device-type"], json!("windows"));
+        assert_eq!(linux_h["x-lscbd-platform"], json!("windows"));
+        assert_eq!(linux_h["x-os-version"], json!("Windows 11 Pro"));
+        assert_eq!(linux_h["x-device-cpu"], json!("Intel"));
+
+        let mac_h = build_v5_headers_inner(
+            "tok-1",
+            "123456789012345",
+            &"a".repeat(64),
+            "mac",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef",
+            "req_uuid",
+            "req_abcd",
+            &sealed,
+        );
+        assert_eq!(mac_h["x-device-type"], json!("mac"));
+        assert_eq!(mac_h["x-lscbd-platform"], json!("mac"));
+        assert_eq!(mac_h["x-os-version"], json!("macOS"));
+        assert_eq!(mac_h["x-device-cpu"], json!("Apple"));
+
+        assert!(should_set_after_compaction(true, 10));
+        assert!(!should_set_after_compaction(false, COMPACTION_NUDGE_PROMPT_BYTES - 1));
+        assert!(should_set_after_compaction(false, COMPACTION_NUDGE_PROMPT_BYTES));
     }
 
     #[test]

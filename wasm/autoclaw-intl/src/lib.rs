@@ -33,7 +33,10 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 sdk::export_provider!(handle);
 
 fn metadata() -> Value {
-    use sdk::error_rules::attach;
+    use sdk::error_rules::{
+        attach, attach_semantics, class, semantic, SEMANTIC_RELOGIN_REQUIRED,
+        SEMANTIC_SERVICE_RESTRICTED,
+    };
     let meta = json!({ "id": endpoints::PROVIDER, "label": "AutoClaw 国际版", "order": 11,
         "capabilities": { "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": true, "claims": true, "web_login": login_host::READY,
@@ -47,7 +50,31 @@ fn metadata() -> Value {
         "checkin": { "description": "国际版连续签到卡片与每日签到任务，核对积分到账并检查登录活跃活动奖励", "modes": ["checkin"], "daily": true },
         "settings_schema": config::schema(), "settings_group": { "label": "AutoClaw 国际版" },
         "default_models": models::defaults() });
-    attach(meta, vec![], vec![])
+    let meta = attach(
+        meta,
+        vec![
+            class("quota", &[], &["810000"]),
+            class("rate_limit", &[429], &["810001"]),
+            class(
+                "auth",
+                &[401],
+                &["400000", "410000", "refresh_token_expired", "relogin_required"],
+            ),
+            class("unsupported", &[403, 501], &["410004"]),
+            class("content", &[], &["content_filter"]),
+        ],
+        vec![],
+    );
+    attach_semantics(
+        meta,
+        vec![
+            semantic(
+                SEMANTIC_RELOGIN_REQUIRED,
+                &["refresh_token_expired", "relogin_required"],
+            ),
+            semantic(SEMANTIC_SERVICE_RESTRICTED, &["410004"]),
+        ],
+    )
 }
 
 fn handle(method: &str, params: Value) -> Result<Value> {
@@ -130,5 +157,44 @@ fn admin(params: &Value) -> Result<Value> {
                 { "name": "OpenClaw", "text": include_str!("../licenses/OpenClaw-MIT.txt") }] }),
         ),
         _ => Err(Error::unsupported()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::metadata;
+
+    #[test]
+    fn metadata_declares_relogin_and_service_restricted_semantics() {
+        let meta = metadata();
+        let semantics = meta["error_semantics"]
+            .as_array()
+            .expect("应声明 error_semantics");
+        let relogin = semantics
+            .iter()
+            .find(|item| item["semantic"] == "relogin_required")
+            .expect("应申报 relogin_required 语义");
+        let codes: Vec<&str> = relogin["codes"]
+            .as_array()
+            .expect("codes 应为数组")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(codes.contains(&"refresh_token_expired"));
+        assert!(codes.contains(&"relogin_required"));
+        assert!(!codes.contains(&"400000"));
+        assert!(!codes.contains(&"410000"));
+
+        let restricted = semantics
+            .iter()
+            .find(|item| item["semantic"] == "service_restricted")
+            .expect("应申报 service_restricted 语义");
+        let restricted_codes: Vec<&str> = restricted["codes"]
+            .as_array()
+            .expect("codes 应为数组")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(restricted_codes.contains(&"410004"));
     }
 }

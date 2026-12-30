@@ -130,12 +130,17 @@ pub fn strict_business(payload: &Value, operation: &str) -> Result<()> {
     let code_text = code
         .map(|code| code.to_string())
         .unwrap_or_else(|| "未返回".into());
-    let base = if status == 401 {
+    let base = if code == Some(410_004) {
+        format!("AutoClaw 国际版账号被上游停用或封禁，请联系官方处理（业务码 {code_text}）")
+    } else if status == 401 {
         format!("AutoClaw 登录态已失效，无法{operation}（业务码 {code_text}）")
     } else {
         format!("AutoClaw {operation}未完成（业务码 {code_text}）")
     };
     let mut error = Error::http(status, super::errors::append_detail(base, payload));
     error.upstream_code = code;
+    if let Some(code) = code {
+        error.code = Some(code.to_string());
+    }
     Err(error)
 }

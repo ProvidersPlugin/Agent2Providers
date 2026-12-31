@@ -43,7 +43,7 @@
     ]
   },
   "origins": [
-    "https://www.workbuddy.cn", "https://copilot.tencent.com", "https://www.codebuddy.cn",
+    "https://www.workbuddy.cn", "https://*.workbuddy.cn", "https://copilot.tencent.com", "https://www.codebuddy.cn",
     "https://wb.tencentbuddy.com", "https://static.workbuddy.cn",
     "https://acc-1258344699.cos.accelerate.myqcloud.com",
     "https://ai-corpus-backup-1258344699.cos.ap-beijing.myqcloud.com"

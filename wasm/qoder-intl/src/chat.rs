@@ -3,7 +3,7 @@
 use super::{
     account, client, config, cosy, endpoints, errors, models,
     output::{self, Event, Output},
-    protocol, queue, refresh, util,
+    protocol, queue, refresh, task_state, util,
 };
 use agent2api_wasm_sdk::{self as sdk, http, json, sse::SseDecoder, Error, Result, Value};
 
@@ -53,6 +53,7 @@ pub fn forward(params: &Value) -> Result<()> {
         let request_id = payload.request_id.clone();
         let request_set_id = payload.request_set_id.clone();
         let session_id = payload.session_id.clone();
+        let prompt_key = payload.prompt_key.clone();
         let model_key = model["upstreamKey"].as_str().unwrap_or("").to_string();
         let raw = serde_json::to_vec(&payload.value)
             .map_err(|_| Error::http(400, "Qoder 请求体无法编码"))?;
@@ -97,6 +98,7 @@ pub fn forward(params: &Value) -> Result<()> {
         };
         match consume(response, model_name, thinking, &snapshot) {
             Ok(()) => {
+                task_state::mark_answered(&session_id, &prompt_key, &request_set_id);
                 if let Some(lease) = active_lease.take() {
                     queue::finish(&lease, &snapshot.credentials);
                 }

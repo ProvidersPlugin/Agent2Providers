@@ -2,8 +2,31 @@
 //! 流开始后的错误携带原业务码与窗口，宿主仅对原账号模型记账，不回滚或重放文本。
 use super::{catalog, errors, headers, network, normalize, reasoning, session, unflag};
 use agent2api_wasm_sdk::{
-    self as sdk, json, protocol::Converter, sse::SseDecoder, Error, Result, Value,
+    self as sdk, chat_content_filter::ChatContentFilter, json, protocol::Converter,
+    sse::SseDecoder, Error, Result, Value,
 };
+
+fn extract_declared_tools(body: &Value) -> Vec<String> {
+    if body["tool_choice"]
+        .as_str()
+        .is_some_and(|choice| choice.eq_ignore_ascii_case("none"))
+    {
+        return Vec::new();
+    }
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            tool["function"]["name"]
+                .as_str()
+                .or_else(|| tool["name"].as_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
 
 fn is_custom_model(model: &str) -> bool {
     model.starts_with("custom:") || model.starts_with("custom-local:")
@@ -61,6 +84,7 @@ pub fn forward(mut params: Value) -> Result<()> {
         None => return Err(Error::http(400, "WorkBuddy请求体必须为对象")),
     };
     drop(params);
+    let declared_tools = extract_declared_tools(&body);
     let report = normalize::normalize_outbound(&mut body, &current.secret);
     unflag::unflag_messages(&mut body);
     body["model"] = json!(model);
@@ -116,7 +140,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                                         unflag::save_mode(key, unflag::PromptMode::Comma);
                                     }
                                 }
-                                return stream_response(retry_resp, &current, &model);
+                                return stream_response(retry_resp, &current, &model, &declared_tools);
                             }
                             reply = network::read(retry_resp, 1024 * 1024)?;
                         }
@@ -144,7 +168,7 @@ pub fn forward(mut params: Value) -> Result<()> {
                             if let Some(key) = sys_key.as_deref() {
                                 unflag::save_mode(key, unflag::PromptMode::Moved);
                             }
-                            return stream_response(retry_resp, &current, &model);
+                            return stream_response(retry_resp, &current, &model, &declared_tools);
                         }
                         reply = network::read(retry_resp, 1024 * 1024)?;
                     }
@@ -163,23 +187,31 @@ pub fn forward(mut params: Value) -> Result<()> {
             &current.secrets(),
         ));
     }
-    stream_response(response, &current, &model)
+    stream_response(response, &current, &model, &declared_tools)
 }
 
 fn stream_response(
     mut response: agent2api_wasm_sdk::http::Response,
     current: &session::Session,
     model: &str,
+    declared_tools: &[String],
 ) -> Result<()> {
     let mut converter = Converter::new("chat", &model)?;
     let mut decoder = SseDecoder::default();
+    let mut filter = ChatContentFilter::with_label(declared_tools.to_vec(), "WorkBuddy");
     let mut started = false;
     let mut done = false;
     let result = (|| {
         while let Some(bytes) = response.read()? {
             let output = converter.push(&bytes)?;
             for event in decoder.push(&output)? {
-                emit(&event, &current.secrets(), &mut started, &mut done)?;
+                emit(
+                    &event,
+                    &current.secrets(),
+                    &mut filter,
+                    &mut started,
+                    &mut done,
+                )?;
             }
             if done {
                 break;
@@ -189,7 +221,13 @@ fn stream_response(
         let mut events = decoder.push(&tail)?;
         events.extend(decoder.push(b"\n\n")?);
         for event in events {
-            emit(&event, &current.secrets(), &mut started, &mut done)?;
+            emit(
+                &event,
+                &current.secrets(),
+                &mut filter,
+                &mut started,
+                &mut done,
+            )?;
         }
         if !done || !started {
             return Err(Error::http(502, "WorkBuddy响应未完整结束"));
@@ -210,23 +248,44 @@ fn stream_response(
     }
     Ok(())
 }
-fn emit(event: &str, secrets: &[&str], started: &mut bool, done: &mut bool) -> Result<()> {
+fn emit(
+    event: &str,
+    secrets: &[&str],
+    filter: &mut ChatContentFilter,
+    started: &mut bool,
+    done: &mut bool,
+) -> Result<()> {
     if *done {
         return Err(Error::http(502, "WorkBuddy结束后出现额外事件"));
     }
     if event.trim() == "[DONE]" {
+        let tail = filter.finish()?;
+        for chunk in tail.chunks {
+            if !*started {
+                sdk::stream_head(200)?;
+                *started = true;
+            }
+            sdk::stream_event(&chunk)?;
+        }
         *done = true;
         return Ok(());
     }
     let value: Value =
         serde_json::from_str(event).map_err(|_| Error::http(502, "WorkBuddy流式JSON无效"))?;
     validate_chunk(&value, secrets)?;
-    if !*started {
-        sdk::stream_head(200)?;
-        *started = true;
+    let filtered = filter.push_chunk(value)?;
+    if filtered.send_keepalive && *started {
+        sdk::stream_bytes(b": keepalive\n\n")?;
     }
-    // 是否剥除纯换行由宿主开关消费sse_strip_newline_chunks，不能在包内无条件吞帧。
-    sdk::stream_event(&value)
+    for chunk in filtered.chunks {
+        if !*started {
+            sdk::stream_head(200)?;
+            *started = true;
+        }
+        // 是否剥除纯换行由宿主开关消费sse_strip_newline_chunks，不能在包内无条件吞帧。
+        sdk::stream_event(&chunk)?;
+    }
+    Ok(())
 }
 
 fn validate_chunk(value: &Value, secrets: &[&str]) -> Result<()> {

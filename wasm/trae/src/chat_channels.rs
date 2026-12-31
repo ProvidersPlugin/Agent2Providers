@@ -269,6 +269,72 @@ pub fn fetch_session_usage_on(
     None
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum UploadErrorAction {
+    FallbackShape,
+    RefreshToken,
+    ReturnError,
+}
+
+fn decide_upload_error(
+    err: &Error,
+    using_shaped: bool,
+    shape_fallback_used: bool,
+    renewed: bool,
+) -> UploadErrorAction {
+    let code = err.code.as_deref();
+    if code == Some("aborted") {
+        return UploadErrorAction::ReturnError;
+    }
+    let shape_rejected = code == Some("trae_session_expired")
+        || code == Some("trae_device_rejected")
+        || matches!(err.upstream_code, Some(20401 | 20405));
+    if using_shaped && !shape_fallback_used && shape_rejected {
+        return UploadErrorAction::FallbackShape;
+    }
+    if code == Some("trae_session_expired") && !renewed {
+        return UploadErrorAction::RefreshToken;
+    }
+    UploadErrorAction::ReturnError
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_image_upload_loop(
+    record: &mut Value,
+    renewed: &mut bool,
+    images: &[media::InlineImage],
+    cache: &mut Option<Option<HashMap<String, String>>>,
+    mut load_attempt: impl FnMut(&Value, bool) -> Result<(Value, Option<Value>)>,
+    mut upload: impl FnMut(&Value, &[media::InlineImage]) -> Result<HashMap<String, String>>,
+    mut save_rejected: impl FnMut(&Value),
+    mut refresh_record: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Option<HashMap<String, String>>> {
+    let mut shape_fallback_used = false;
+    loop {
+        let (secret, derived) = load_attempt(&record["secret"], shape_fallback_used)?;
+        let using_shaped = derived.is_some();
+        let active_secret = derived.as_ref().unwrap_or(&secret);
+        match upload(active_secret, images) {
+            Ok(map) => {
+                *cache = Some(Some(map.clone()));
+                return Ok(Some(map));
+            }
+            Err(err) => match decide_upload_error(&err, using_shaped, shape_fallback_used, *renewed)
+            {
+                UploadErrorAction::FallbackShape => {
+                    shape_fallback_used = true;
+                    save_rejected(&secret);
+                }
+                UploadErrorAction::RefreshToken => {
+                    *record = refresh_record(&record["secret"])?;
+                    *renewed = true;
+                }
+                UploadErrorAction::ReturnError => return Err(err),
+            },
+        }
+    }
+}
+
 pub fn prepare_uploaded_images(
     prepared: &payload::Prepared,
     record: &mut Value,
@@ -296,32 +362,29 @@ pub fn prepare_uploaded_images(
         *cache = Some(Some(empty.clone()));
         return Ok(Some(empty));
     }
-    loop {
-        let secret = credentials::parse(&record["secret"])?;
-        account::unchanged(&record["secret"])?;
-        let shape_mode = load_shape_mode(&secret);
-        let derived = if device::is_old_shape(&secret) && shape_mode != DeviceShapeMode::Rejected {
-            device::chat_device_secret(&secret)
-        } else {
-            None
-        };
-        let active_secret = derived.as_ref().unwrap_or(&secret);
-        match media::upload_images(active_secret, &flat.images) {
-            Ok(map) => {
-                *cache = Some(Some(map.clone()));
-                return Ok(Some(map));
-            }
-            Err(err) if err.code.as_deref() == Some("aborted") => return Err(err),
-            Err(err) if err.code.as_deref() == Some("trae_session_expired") && !*renewed => {
-                *record = refresh::ensure(true, Some(&record["secret"]))?;
-                *renewed = true;
-            }
-            Err(_) => {
-                *cache = Some(None);
-                return Ok(None);
-            }
-        }
-    }
+    run_image_upload_loop(
+        record,
+        renewed,
+        &flat.images,
+        cache,
+        |raw_secret, shape_fallback_used| {
+            let secret = credentials::parse(raw_secret)?;
+            account::unchanged(raw_secret)?;
+            let shape_mode = load_shape_mode(&secret);
+            let derived = if !shape_fallback_used
+                && device::is_old_shape(&secret)
+                && shape_mode != DeviceShapeMode::Rejected
+            {
+                device::chat_device_secret(&secret)
+            } else {
+                None
+            };
+            Ok((secret, derived))
+        },
+        media::upload_images,
+        |secret| save_shape_mode(secret, "rejected"),
+        |raw_secret| refresh::ensure(true, Some(raw_secret)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -781,5 +844,72 @@ mod tests {
                 _ => panic!("expected Return(Err) without fallback"),
             }
         }
+    }
+
+    #[test]
+    fn inline_image_upload_errors_never_fallback_to_legacy() {
+        let aborted = Error::http(499, "cancel").with_code("aborted");
+        assert_eq!(decide_upload_error(&aborted, true, false, false), UploadErrorAction::ReturnError);
+        let upload_4011 = errors::upload_apply_failed(403, &json!({ "code": 4011 }));
+        assert_eq!(decide_upload_error(&upload_4011, true, false, false), UploadErrorAction::ReturnError);
+        let timed_out = Error::http(504, "timeout").with_code("timeout");
+        assert_eq!(decide_upload_error(&timed_out, false, false, false), UploadErrorAction::ReturnError);
+
+        let expired = errors::expired();
+        assert_eq!(decide_upload_error(&expired, true, false, false), UploadErrorAction::FallbackShape);
+        assert_eq!(decide_upload_error(&expired, true, true, false), UploadErrorAction::RefreshToken);
+        assert_eq!(decide_upload_error(&expired, false, false, false), UploadErrorAction::RefreshToken);
+        assert_eq!(decide_upload_error(&expired, false, false, true), UploadErrorAction::ReturnError);
+        let device_20401 = errors::upload_apply_failed(403, &json!({ "code": 20401 }));
+        assert_eq!(decide_upload_error(&device_20401, true, false, false), UploadErrorAction::FallbackShape);
+        assert_eq!(decide_upload_error(&device_20401, false, false, false), UploadErrorAction::ReturnError);
+
+        // 上传失败直接返回 Err 且不将 cache 写成 Some(None)。
+        let mut record = json!({ "secret": { "uid": "u1" } });
+        let mut renewed = false;
+        let mut cache = None;
+        let err = run_image_upload_loop(
+            &mut record,
+            &mut renewed,
+            &[],
+            &mut cache,
+            |secret, _| Ok((secret.clone(), None)),
+            |_, _| Err(errors::upload_apply_failed(403, &json!({ "code": 4011 }))),
+            |_| panic!("must not save rejected"),
+            |_| panic!("must not refresh"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("trae_image_upload_failed"));
+        assert_eq!(err.upstream_code, Some(4011));
+        assert!(cache.is_none());
+
+        // 旧派生形态触发会话过期时先回退原设备形态重传一次，成功即不再刷令牌。
+        let mut rejected = false;
+        let mut calls = 0usize;
+        let res = run_image_upload_loop(
+            &mut record,
+            &mut renewed,
+            &[],
+            &mut cache,
+            |secret, shape_fallback_used| {
+                let derived = (!shape_fallback_used).then(|| json!({ "derived": true }));
+                Ok((secret.clone(), derived))
+            },
+            |active, _| {
+                calls += 1;
+                if active["derived"] == json!(true) {
+                    Err(errors::expired())
+                } else {
+                    Ok(HashMap::from([("h1".to_string(), "img_1".to_string())]))
+                }
+            },
+            |_| rejected = true,
+            |_| panic!("must not refresh after shape fallback succeeds"),
+        )
+        .expect("fallback retry succeeds");
+        assert!(rejected);
+        assert_eq!(calls, 2);
+        assert!(!renewed);
+        assert_eq!(res.unwrap().get("h1").map(String::as_str), Some("img_1"));
     }
 }

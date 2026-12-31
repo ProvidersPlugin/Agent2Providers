@@ -5,7 +5,7 @@ use crate::util;
 use agent2api_wasm_sdk::{json, Error, Result, Value};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub fn name(name: &str) -> String {
     if !name.is_empty()
@@ -162,6 +162,33 @@ pub fn declarations(body: &Value) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
+pub fn required_param_tools(body: &Value) -> HashSet<String> {
+    let mut required = HashSet::new();
+    for tool in body["tools"].as_array().into_iter().flatten() {
+        let function = tool.get("function").unwrap_or(tool);
+        let Some(original) = function.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(schema) = function
+            .get("parameters")
+            .or_else(|| function.get("input_schema"))
+        else {
+            continue;
+        };
+        let has_required = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.as_str().is_some_and(|field| !field.trim().is_empty()))
+            });
+        if has_required {
+            required.insert(name(original));
+        }
+    }
+    required
+}
 pub fn validate_choice(body: &Value) -> Result<()> {
     match body.get("tool_choice") {
         None | Some(Value::Null) => {}
@@ -189,4 +216,76 @@ pub fn validate_choice(body: &Value) -> Result<()> {
         return Err(Error::http(400, "Kiro 未提供禁止并行工具的强制协议字段"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_param_tools_tracks_only_tools_with_non_empty_required_fields() {
+        let body = json!({
+            "tools": [
+                {
+                    "type": "function",
+                    "function": { "name": "no_schema" }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "no_params",
+                        "parameters": { "type": "object", "properties": {} }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "all_optional",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "limit": { "type": "integer" } },
+                            "required": []
+                        }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "blank_required",
+                        "parameters": {
+                            "type": "object",
+                            "required": ["", "   ", 1]
+                        }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ns.with_required",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "path": { "type": "string" } },
+                            "required": ["path"]
+                        }
+                    }
+                },
+                {
+                    "name": "flat_input_schema",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": { "id": { "type": "string" } },
+                        "required": ["id"]
+                    }
+                }
+            ]
+        });
+        let required = required_param_tools(&body);
+        assert!(!required.contains("no_schema"));
+        assert!(!required.contains("no_params"));
+        assert!(!required.contains("all_optional"));
+        assert!(!required.contains("blank_required"));
+        assert!(required.contains(&name("ns.with_required")));
+        assert!(required.contains("flat_input_schema"));
+        assert_eq!(required.len(), 2);
+    }
 }

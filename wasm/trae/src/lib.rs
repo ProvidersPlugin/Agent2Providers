@@ -66,11 +66,13 @@ fn metadata() -> Value {
             class("auth", &[401], &["trae_session_expired"]),
             class("content", &[], &["trae_content_blocked"]),
             class("unsupported", &[400], &["trae_route_capability"]),
+            class("unsupported", &[], &["trae_image_upload_failed"]),
             class_scoped("unsupported", &[403], &["trae_access_rejected"], "account"),
         ],
         vec![
             rule("trae_plan", "套餐或模型额度耗尽", "当前套餐或模型额度不足时冷却该对象并切换可用账号。", "quota", &[], "trae_plan_limit", "switch_account", "fixed", 1800, true, 7200, "model"),
             rule("trae_route_capability", "当前模型能力不支持", "当前账号目录下该模型不支持所需能力（如图片输入）；允许尝试其他兼容提供商，但不对 Trae 整家降权或冷却。", "unsupported", &[400], "trae_route_capability", "switch_provider", "none", 60, false, 60, "model"),
+            rule("trae_image_upload_failed", "图片上传失败", "本轮内联图片上传至 Trae 失败；仅切换其他兼容提供商，不对当前账号整号冷却。", "unsupported", &[], "trae_image_upload_failed", "switch_provider", "none", 60, false, 60, "model"),
             rule("trae_access_rejected", "上游拒绝访问（403 / 4011）", "当前账号触发上游访问拒绝或网关风控拦截时，冷却该账号并立即切换其他可用账号。", "unsupported", &[403], "trae_access_rejected", "switch_account", "fixed", 300, true, 1800, "account"),
         ],
     );
@@ -237,4 +239,46 @@ fn login_stopped(body: &Value) -> bool {
             )
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_registers_image_upload_failed_without_account_cooldown() {
+        let meta = metadata();
+        let classes = meta["error_classifications"].as_array().unwrap();
+        let img_cls = classes
+            .iter()
+            .find(|c| c["codes"] == json!(["trae_image_upload_failed"]))
+            .expect("image upload class registered");
+        assert_eq!(img_cls["kind"], json!("unsupported"));
+        assert_eq!(img_cls["statuses"], json!([]));
+        assert!(img_cls.get("scope").is_none());
+
+        let rules = meta["error_rules"].as_array().unwrap();
+        let img_idx = rules
+            .iter()
+            .position(|r| r["id"] == json!("trae_image_upload_failed"))
+            .expect("image upload rule registered");
+        let reject_idx = rules
+            .iter()
+            .position(|r| r["id"] == json!("trae_access_rejected"))
+            .expect("access rejected rule registered");
+        assert!(img_idx < reject_idx);
+        let img_rule = &rules[img_idx];
+        assert_eq!(img_rule["code"], json!("trae_image_upload_failed"));
+        assert_eq!(img_rule["statuses"], json!([]));
+        assert_eq!(img_rule["action"], json!("switch_provider"));
+        assert_eq!(img_rule["cooldown"], json!("none"));
+        assert_eq!(img_rule["scope"], json!("model"));
+
+        let semantics = meta["error_semantics"].as_array().unwrap();
+        assert!(!semantics.iter().any(|s| {
+            s["codes"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c == "trae_image_upload_failed"))
+        }));
+    }
 }

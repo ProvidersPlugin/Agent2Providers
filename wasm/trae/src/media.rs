@@ -502,54 +502,105 @@ fn find_override_id(value: &Value) -> Option<String> {
 fn build_put_url(host_raw: &str, store_uri: &str) -> Result<String> {
     let uri = store_uri.trim();
     if uri.is_empty() || uri.bytes().any(|b| b.is_ascii_control()) {
-        return Err(Error::http(502, "Trae 图片上传地址无效"));
+        return Err(errors::image_upload_failed(502, "Trae 图片上传地址无效", None));
     }
     if uri.starts_with("https://") {
-        let parsed = url::Url::parse(uri).map_err(|_| Error::http(502, "Trae 图片上传地址无效"))?;
+        let parsed = url::Url::parse(uri)
+            .map_err(|_| errors::image_upload_failed(502, "Trae 图片上传地址无效", None))?;
         if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(Error::http(502, "Trae 图片上传地址不安全"));
+            return Err(errors::image_upload_failed(502, "Trae 图片上传地址不安全", None));
         }
         return Ok(uri.to_string());
     }
     let trimmed_host = host_raw.trim().trim_end_matches('/');
     if trimmed_host.is_empty() || trimmed_host.bytes().any(|b| b.is_ascii_control()) {
-        return Err(Error::http(502, "Trae 图片上传节点缺失"));
+        return Err(errors::image_upload_failed(502, "Trae 图片上传节点缺失", None));
     }
     let base = if trimmed_host.starts_with("https://") {
         trimmed_host.to_string()
     } else if trimmed_host.contains("://") {
-        return Err(Error::http(502, "Trae 图片上传仅支持 HTTPS 节点"));
+        return Err(errors::image_upload_failed(502, "Trae 图片上传仅支持 HTTPS 节点", None));
     } else {
         format!("https://{trimmed_host}")
     };
-    let parsed_base =
-        url::Url::parse(&base).map_err(|_| Error::http(502, "Trae 图片上传节点格式无效"))?;
+    let parsed_base = url::Url::parse(&base)
+        .map_err(|_| errors::image_upload_failed(502, "Trae 图片上传节点格式无效", None))?;
     if parsed_base.scheme() != "https"
         || parsed_base.host_str().is_none()
         || !parsed_base.username().is_empty()
         || parsed_base.password().is_some()
     {
-        return Err(Error::http(502, "Trae 图片上传节点格式无效"));
+        return Err(errors::image_upload_failed(502, "Trae 图片上传节点格式无效", None));
     }
     let clean_uri = uri.trim_start_matches('/');
     if clean_uri.is_empty()
         || clean_uri.contains('\\')
         || clean_uri.split('/').any(|seg| seg == ".." || seg == ".")
     {
-        return Err(Error::http(502, "Trae 图片存储路径无效"));
+        return Err(errors::image_upload_failed(502, "Trae 图片存储路径无效", None));
     }
     Ok(format!("{base}/{clean_uri}"))
+}
+
+fn map_upload_apply_transport(err: Error) -> Error {
+    match err.code.as_deref() {
+        Some("aborted" | "timeout") => errors::transport(err),
+        Some("forbidden") => {
+            errors::image_upload_failed(403, "Trae 图片上传接口未获插件授权", None)
+        }
+        _ => errors::image_upload_failed(502, "Trae 图片上传地址申请失败", None),
+    }
+}
+
+fn map_upload_apply_read_error(status: u16, err: Error) -> Error {
+    if matches!(
+        err.code.as_deref(),
+        Some("aborted" | "timeout" | "trae_session_expired")
+    ) {
+        return err;
+    }
+    errors::upload_apply_failed(status, &Value::Null)
+}
+
+fn map_upload_apply_response(status: u16, body: &Value) -> Error {
+    let mapped = errors::upstream(status, body);
+    if matches!(
+        mapped.code.as_deref(),
+        Some("aborted" | "timeout" | "trae_session_expired")
+    ) {
+        return mapped;
+    }
+    errors::upload_apply_failed(status, body)
+}
+
+fn map_upload_put_transport(err: Error) -> Error {
+    match err.code.as_deref() {
+        Some("aborted" | "timeout") => errors::transport(err),
+        Some("forbidden") => {
+            errors::image_upload_failed(403, "Trae 图片上传目标域名未获插件授权", None)
+        }
+        _ => errors::image_upload_failed(502, "Trae 图片直传失败", None),
+    }
+}
+
+fn map_upload_put_status(put_status: u16) -> Error {
+    let message = if (100..=599).contains(&put_status) {
+        format!("Trae 图片直传失败（HTTP {put_status}）")
+    } else {
+        "Trae 图片直传失败".to_string()
+    };
+    errors::image_upload_failed(502, message, None)
 }
 
 fn post_upload_api(secret: &Value, path: &str, body: &Value, timeout_ms: u64) -> Result<Value> {
     let url = format!("{}{path}", endpoints::BILLING);
     let headers = agent_v3::v3_json_headers(secret)?;
     let response = http::open_timeout("POST", &url, headers, Some(body), timeout_ms)
-        .map_err(errors::transport)?;
+        .map_err(map_upload_apply_transport)?;
     let status = response.status;
-    let reply = client::read(response)?;
+    let reply = client::read(response).map_err(|err| map_upload_apply_read_error(status, err))?;
     if !(200..300).contains(&status) || errors::failed(&reply.body) {
-        return Err(errors::upstream(status, &reply.body));
+        return Err(map_upload_apply_response(status, &reply.body));
     }
     Ok(reply.body)
 }
@@ -568,7 +619,9 @@ fn upload_one(secret: &Value, image: &InlineImage) -> Result<String> {
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .filter(|v| v.is_object())
-        .ok_or_else(|| Error::http(502, "Trae 图片上传申请缺少存储信息"))?;
+        .ok_or_else(|| {
+            errors::image_upload_failed(502, "Trae 图片上传申请缺少存储信息", None)
+        })?;
     let store_uri = util::text(store, &["store_uri", "storeUri"]);
     let auth = util::text(store, &["auth", "Authorization"]);
     let session_key = util::text(info, &["session_key", "sessionKey"]);
@@ -598,11 +651,11 @@ fn upload_one(secret: &Value, image: &InlineImage) -> Result<String> {
         Some(&image.data),
         UPLOAD_PUT_TIMEOUT_MS,
     )
-    .map_err(errors::transport)?;
+    .map_err(map_upload_put_transport)?;
     let put_status = put_resp.status;
     drop(put_resp);
     if !(200..300).contains(&put_status) {
-        return Err(Error::http(502, format!("Trae 图片上传失败（HTTP {put_status}）")));
+        return Err(map_upload_put_status(put_status));
     }
 
     // 提交确认非致命：PUT 已落盘时，commit 失败不撤销已成功上传的图片。
@@ -736,6 +789,67 @@ mod tests {
         );
         assert!(build_put_url("http://insecure.example.com", "a.png").is_err());
         assert!(build_put_url("tos-cn-beijing.volces.com", "../secret").is_err());
-        assert!(build_put_url("user:pass@tos-cn-beijing.volces.com", "a.png").is_err());
+        let bad = build_put_url("user:pass@tos-cn-beijing.volces.com", "a.png").unwrap_err();
+        assert_eq!(bad.code.as_deref(), Some("trae_image_upload_failed"));
+    }
+
+    #[test]
+    fn maps_apply_and_put_upload_errors_by_stage() {
+        // 阶段 1 传输：保留 aborted / timeout，forbidden 提示接口未授权。
+        assert_eq!(
+            map_upload_apply_transport(Error::http(499, "cancel").with_code("aborted"))
+                .code
+                .as_deref(),
+            Some("aborted")
+        );
+        assert_eq!(
+            map_upload_apply_transport(Error::http(504, "timeout").with_code("timeout"))
+                .code
+                .as_deref(),
+            Some("timeout")
+        );
+        let apply_forbidden =
+            map_upload_apply_transport(Error::http(403, "denied").with_code("forbidden"));
+        assert_eq!(apply_forbidden.status, Some(403));
+        assert_eq!(apply_forbidden.code.as_deref(), Some("trae_image_upload_failed"));
+        assert_eq!(apply_forbidden.message, "Trae 图片上传接口未获插件授权");
+
+        // 阶段 1 响应：保留 trae_session_expired，403/4011 等转为 trae_image_upload_failed。
+        assert_eq!(
+            map_upload_apply_response(401, &json!({ "code": 1001 }))
+                .code
+                .as_deref(),
+            Some("trae_session_expired")
+        );
+        let apply_4011 = map_upload_apply_response(
+            403,
+            &json!({ "code": 4011, "message": "access_rejected Bearer tok" }),
+        );
+        assert_eq!(apply_4011.status, Some(403));
+        assert_eq!(apply_4011.code.as_deref(), Some("trae_image_upload_failed"));
+        assert_eq!(apply_4011.upstream_code, Some(4011));
+        assert_eq!(apply_4011.message, "Trae 图片上传地址申请失败（HTTP 403，业务码 4011）");
+
+        let read_html = map_upload_apply_read_error(403, errors::upstream(403, &Value::Null));
+        assert_eq!(read_html.status, Some(403));
+        assert_eq!(read_html.code.as_deref(), Some("trae_image_upload_failed"));
+        assert_eq!(read_html.message, "Trae 图片上传地址申请失败（HTTP 403）");
+
+        // 阶段 2 直传：forbidden 明确提示目标域名未授权，timeout 保留，非 2xx 带 HTTP 码。
+        let put_forbidden =
+            map_upload_put_transport(Error::http(403, "denied").with_code("forbidden"));
+        assert_eq!(put_forbidden.status, Some(403));
+        assert_eq!(put_forbidden.code.as_deref(), Some("trae_image_upload_failed"));
+        assert_eq!(put_forbidden.message, "Trae 图片上传目标域名未获插件授权");
+        assert_eq!(
+            map_upload_put_transport(Error::http(504, "slow").with_code("timeout"))
+                .code
+                .as_deref(),
+            Some("timeout")
+        );
+        let put_503 = map_upload_put_status(503);
+        assert_eq!(put_503.status, Some(502));
+        assert_eq!(put_503.code.as_deref(), Some("trae_image_upload_failed"));
+        assert_eq!(put_503.message, "Trae 图片直传失败（HTTP 503）");
     }
 }

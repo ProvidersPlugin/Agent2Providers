@@ -118,7 +118,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "images.capabilities" => Ok(json!({ "generation": true, "editing": true })),
         "images.generate" => images::generate(&params, false),
         "images.edit" => images::generate(&params, true),
-        "chat.policy" => Ok(json!({ "repairNativeTools": true, "stableConversation": true })),
+        "chat.policy" => Ok(json!({ "stableConversation": true })),
         "reasoning_patch" => Ok(reasoning::patch(
             params["level"].as_str().unwrap_or(""),
             catalog::known(params["model"].as_str().unwrap_or("")).as_ref(),

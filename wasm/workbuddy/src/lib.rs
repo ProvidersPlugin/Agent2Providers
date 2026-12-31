@@ -119,7 +119,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "images.generate" => images::generate(&params, false),
         "images.edit" => images::generate(&params, true),
         "chat.policy" => Ok(
-            json!({ "repairNativeTools": true, "stableConversation": true, "network": endpoints::network_policy() }),
+            json!({ "stableConversation": true, "network": endpoints::network_policy() }),
         ),
         "reasoning_patch" => Ok(reasoning::patch(
             params["level"].as_str().unwrap_or(""),

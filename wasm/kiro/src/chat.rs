@@ -78,6 +78,7 @@ pub fn forward(params: &Value) -> Result<()> {
         .filter(|value| !value.is_empty())
         .unwrap_or("auto");
     let names = tools::restore(input)?;
+    let required_tools = tools::required_param_tools(input);
     let mut session = refresh::ready()?;
     let record = match catalog::for_chat(&session.credentials, model) {
         Err(error) if error.status == Some(401) && !session.credentials.api_key() => {
@@ -96,7 +97,12 @@ pub fn forward(params: &Value) -> Result<()> {
     let (mut decoder, first) = loop {
         let attempt = (|| -> Result<(Decoder, Option<Event>)> {
             let response = ask(&session.credentials, &built.body)?;
-            let mut decoder = Decoder::new(response, built.split_thinking, names.clone());
+            let mut decoder = Decoder::new(
+                response,
+                built.split_thinking,
+                names.clone(),
+                required_tools.clone(),
+            );
             let first = decoder.next(&session.credentials.secrets())?;
             Ok((decoder, first))
         })();

@@ -26,6 +26,7 @@ mod queue;
 mod reasoning;
 mod refresh;
 mod risk;
+mod task_state;
 mod thinking;
 mod usage;
 mod util;

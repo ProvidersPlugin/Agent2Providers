@@ -4,6 +4,7 @@
 
 use crate::util;
 use agent2api_wasm_sdk::{json, Error, Result, Value};
+use std::collections::HashSet;
 
 const MAX_CALLS: usize = 128;
 const MAX_ARGS: usize = 1024 * 1024;
@@ -21,6 +22,7 @@ pub struct Calls {
     calls: Vec<Call>,
     current: Option<usize>,
     bytes: usize,
+    required_tools: HashSet<String>,
 }
 fn bad(message: &str) -> Error {
     Error::http(502, message).with_code("kiro_tool_invalid")
@@ -32,6 +34,12 @@ fn valid(args: &str) -> Result<()> {
     Ok(())
 }
 impl Calls {
+    pub fn with_required_tools(required_tools: HashSet<String>) -> Self {
+        Self {
+            required_tools,
+            ..Self::default()
+        }
+    }
     pub fn push(&mut self, value: &Value) -> Result<()> {
         let id = match value.get("toolUseId") {
             None | Some(Value::Null) => None,
@@ -95,6 +103,13 @@ impl Calls {
         }
         if let Some(input) = input {
             let text = if let Some(text) = input.as_str() {
+                if text.is_empty()
+                    && call.args.is_empty()
+                    && !call.object
+                    && !self.required_tools.contains(&call.name)
+                {
+                    call.empty_input = true;
+                }
                 text.to_string()
             } else if input.as_object().is_some_and(|object| object.is_empty())
                 && call.args.is_empty()
@@ -130,6 +145,12 @@ impl Calls {
             call.args.push_str(&text);
         }
         if value["stop"] == true {
+            if call.args.is_empty()
+                && !call.object
+                && !self.required_tools.contains(&call.name)
+            {
+                call.empty_input = true;
+            }
             valid(if call.args.is_empty() && call.empty_input {
                 "{}"
             } else {
@@ -157,5 +178,113 @@ impl Calls {
                 "function": { "name": call.name, "arguments": args } }))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools;
+
+    #[test]
+    fn zero_arg_tool_empty_string_input_finishes_as_empty_object() {
+        let mut calls = Calls::default();
+        calls
+            .push(&json!({ "toolUseId": "t1", "name": "get_time" }))
+            .unwrap();
+        calls
+            .push(&json!({ "toolUseId": "t1", "input": "" }))
+            .unwrap();
+        let finished = calls.finish().unwrap();
+        assert_eq!(finished[0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn all_optional_tool_empty_string_input_finishes_as_empty_object() {
+        let body = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "list_items",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "limit": { "type": "integer" } },
+                        "required": []
+                    }
+                }
+            }]
+        });
+        let mut calls = Calls::with_required_tools(tools::required_param_tools(&body));
+        calls
+            .push(&json!({ "toolUseId": "t1", "name": "list_items" }))
+            .unwrap();
+        calls
+            .push(&json!({ "toolUseId": "t1", "input": "" }))
+            .unwrap();
+        let finished = calls.finish().unwrap();
+        assert_eq!(finished[0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn zero_arg_tool_omitted_input_with_stop_finishes_as_empty_object() {
+        let mut calls = Calls::default();
+        calls
+            .push(&json!({ "toolUseId": "t1", "name": "ping", "stop": true }))
+            .unwrap();
+        let finished = calls.finish().unwrap();
+        assert_eq!(finished[0]["function"]["arguments"], "{}");
+    }
+
+    #[test]
+    fn empty_string_input_followed_by_json_fragments_preserves_arguments() {
+        let mut calls = Calls::default();
+        calls
+            .push(&json!({ "toolUseId": "t1", "name": "search", "input": "" }))
+            .unwrap();
+        calls
+            .push(&json!({ "toolUseId": "t1", "input": "{\"k\":" }))
+            .unwrap();
+        calls
+            .push(&json!({ "toolUseId": "t1", "input": "\"v\"}" }))
+            .unwrap();
+        let finished = calls.finish().unwrap();
+        assert_eq!(finished[0]["function"]["arguments"], "{\"k\":\"v\"}");
+    }
+
+    #[test]
+    fn required_param_tool_with_only_empty_string_input_is_rejected() {
+        let required = HashSet::from(["read_file".to_string()]);
+        let mut calls = Calls::with_required_tools(required);
+        calls
+            .push(&json!({ "toolUseId": "t1", "name": "read_file" }))
+            .unwrap();
+        calls
+            .push(&json!({ "toolUseId": "t1", "input": "" }))
+            .unwrap();
+        let err = calls.finish().unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("kiro_tool_invalid"));
+    }
+
+    #[test]
+    fn required_param_tool_omitted_input_with_stop_is_rejected() {
+        let required = HashSet::from(["read_file".to_string()]);
+        let mut calls = Calls::with_required_tools(required);
+        let err = calls
+            .push(&json!({ "toolUseId": "t1", "name": "read_file", "stop": true }))
+            .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("kiro_tool_invalid"));
+    }
+
+    #[test]
+    fn truncated_json_input_is_rejected() {
+        let mut calls = Calls::default();
+        calls
+            .push(&json!({ "toolUseId": "t1", "name": "search", "input": "" }))
+            .unwrap();
+        calls
+            .push(&json!({ "toolUseId": "t1", "input": "{\"k\":" }))
+            .unwrap();
+        let err = calls.finish().unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("kiro_tool_invalid"));
     }
 }

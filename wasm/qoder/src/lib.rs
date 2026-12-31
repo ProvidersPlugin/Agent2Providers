@@ -24,6 +24,7 @@ mod protocol;
 mod queue;
 mod reasoning;
 mod refresh;
+mod task_state;
 mod thinking;
 mod usage;
 mod util;

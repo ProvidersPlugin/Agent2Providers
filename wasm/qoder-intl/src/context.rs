@@ -50,7 +50,13 @@ pub fn estimate(messages: &[Value], tools: &[Value]) -> i64 {
     }
     cjk + (total - cjk + 3) / 4
 }
-pub fn apply(payload: &mut Value, config: &Value, messages: &[Value], tools: &[Value]) {
+pub fn apply(
+    payload: &mut Value,
+    config: &Value,
+    messages: &[Value],
+    tools: &[Value],
+    max_tokens: i64,
+) {
     let Some(tiers) = config["tiers"].as_array().filter(|tiers| !tiers.is_empty()) else {
         return;
     };
@@ -66,7 +72,10 @@ pub fn apply(payload: &mut Value, config: &Value, messages: &[Value], tools: &[V
         .filter(|tokens| *tokens > 0)
         .or_else(|| default["tokens"].as_i64())
         .unwrap_or(0);
-    let need = (estimate(messages, tools) as f64 * 1.15).ceil() as i64;
+    let need = (estimate(messages, tools) as f64 * 1.15)
+        .ceil()
+        .max(0.0) as i64;
+    let need = need.saturating_add(max_tokens.max(0));
     if need <= current {
         return;
     }
@@ -87,4 +96,44 @@ pub fn apply(payload: &mut Value, config: &Value, messages: &[Value], tools: &[V
     payload["parameters"]["context_length"] = json!(tokens);
     payload["model_config"]["max_input_tokens"] = json!(tokens);
     payload["chat_context"]["extra"]["ideModelConfigOverride"] = json!({ "max_input_tokens": tokens });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_includes_max_tokens_in_window_budget() {
+        let config = json!({
+            "max_input_tokens": 1000,
+            "tiers": [
+                { "tokens": 1000, "isDefault": true },
+                { "tokens": 4000, "isDefault": false }
+            ]
+        });
+        let messages = vec![json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "x".repeat(2000) }]
+        })];
+        let mut small_reply = json!({
+            "parameters": {},
+            "model_config": {},
+            "chat_context": { "extra": {} }
+        });
+        apply(&mut small_reply, &config, &messages, &[], 100);
+        assert!(small_reply["parameters"].get("context_length").is_none());
+
+        let mut large_reply = json!({
+            "parameters": {},
+            "model_config": {},
+            "chat_context": { "extra": {} }
+        });
+        apply(&mut large_reply, &config, &messages, &[], 500);
+        assert_eq!(large_reply["parameters"]["context_length"], json!(4000));
+        assert_eq!(large_reply["model_config"]["max_input_tokens"], json!(4000));
+        assert_eq!(
+            large_reply["chat_context"]["extra"]["ideModelConfigOverride"]["max_input_tokens"],
+            json!(4000)
+        );
+    }
 }

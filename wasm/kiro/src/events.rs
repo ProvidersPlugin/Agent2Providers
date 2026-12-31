@@ -4,7 +4,7 @@
 
 use crate::{errors, eventstream, thinking, token_usage::Usage, tool_stream::Calls};
 use agent2api_wasm_sdk::{http, json, Error, Result, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub enum Event {
     Delta(Value),
@@ -32,14 +32,19 @@ fn bad(message: &str) -> Error {
     Error::http(502, message).with_code("kiro_eventstream_invalid")
 }
 impl Decoder {
-    pub fn new(response: http::Response, split: bool, names: HashMap<String, String>) -> Self {
+    pub fn new(
+        response: http::Response,
+        split: bool,
+        names: HashMap<String, String>,
+        required_tools: HashSet<String>,
+    ) -> Self {
         Self {
             reader: eventstream::Reader::new(response),
             think: thinking::Parser::default(),
             split,
             pending: VecDeque::new(),
             usage: Usage::default(),
-            calls: Calls::default(),
+            calls: Calls::with_required_tools(required_tools),
             context: None,
             reason: String::new(),
             visible: false,

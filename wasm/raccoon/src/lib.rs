@@ -12,6 +12,7 @@ mod credentials;
 mod desktop;
 mod endpoints;
 mod errors;
+mod expiry;
 mod fallback;
 mod iam;
 mod image_size;
@@ -49,7 +50,7 @@ fn metadata() -> Value {
             { "kind": "token", "label": "登录态JSON", "placeholder": "粘贴auth.json或Access Token", "extra_fields": [] },
             { "kind": "desktop", "button": "导入本机登录态", "hint": "读取所连接网关电脑的官方登录文件；本机续期与安全写回需另行授权，IAM 凭据仍须重新登录" }
         ],
-        "account_features": { "usage": true, "credit_detail": true, "identifier": ["userId", "uid"], "expiry": ["expiresAt", "tokenExpiresAt"] },
+        "account_features": { "usage": true, "credit_detail": true, "credit_expiry": true, "identifier": ["userId", "uid"], "expiry": ["expiresAt", "tokenExpiresAt"] },
         "checkin": { "description": "每日积分领取：支持新版人机验证领取，并在账单核对到账", "daily": true, "modes": ["checkin"], "onboarding": true },
         "usage_query": { "concurrency": 1, "min_interval_ms": 1000 },
         "default_models": fallback::models(), "settings_schema": config::schema(), "settings_group": { "label": "小浣熊" } });
@@ -204,6 +205,7 @@ mod tests {
     #[test]
     fn provider_info_declares_403_classifications_rules_and_semantics() {
         let info = handle("provider.info", json!({})).expect("provider.info 应返回元数据");
+        assert_eq!(info["account_features"]["credit_expiry"], json!(true));
 
         let classes = info["error_classifications"]
             .as_array()

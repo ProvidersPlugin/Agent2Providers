@@ -2,7 +2,7 @@
 //! 每日积分是按天发放的余额，不能宣称每日清零；未知读数不写零。
 //! 上游 /points/v1/balance 受限(403等非401)时，回退读取 setting_info 的 available_points。
 
-use super::{config, credentials::Credential, errors, network, session, util};
+use super::{config, credentials::Credential, errors, expiry, network, session, util};
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
 const COOLDOWN_KEY: &str = "points-balance:cooldown";
@@ -101,15 +101,85 @@ pub fn query() -> Result<Value> {
     let credential = &session.credential;
     let (points, from_setting, points_error) = fetch_points(credential)?;
     let available = available_points(&points);
+    let daily_remaining = util::number(&points["daily_points"]).unwrap_or(0.0);
+    let reward_remaining = util::number(&points["reward_points"]).unwrap_or(0.0);
+    let mut expiry_estimate = None;
+    let mut bills_error = None;
+    if daily_remaining > expiry::EPS || reward_remaining > expiry::EPS {
+        match expiry::fetch_and_estimate(
+            credential,
+            &control_headers()?,
+            daily_remaining,
+            reward_remaining,
+            sdk::now(),
+        ) {
+            Ok(estimate) => expiry_estimate = Some(estimate),
+            Err(error) if error.status == Some(401) => return Err(error),
+            Err(error) => bills_error = Some(error.message),
+        }
+    }
     let mut wallets = Vec::new();
     let mut credits = Vec::new();
     let mut sources = Vec::new();
     for (key, name) in WALLETS {
         if let Some(balance) = util::integer(&points[*key]) {
+            let balance_f = util::number(&points[*key]).unwrap_or(balance as f64);
+            let pool = expiry_estimate.as_ref().and_then(|estimate| match *key {
+                "daily_points" => estimate.daily.as_ref(),
+                "reward_points" => estimate.reward.as_ref(),
+                _ => None,
+            });
             wallets.push(json!({ "type": key, "displayName": name, "balance": balance }));
-            credits.push(json!({ "name": name, "remain": balance }));
-            sources.push(json!({ "id": format!("wallet:{key}"), "label": name, "provider": "raccoon", "unit": "积分",
-                "remaining": balance, "used": null, "total": null, "unlimited": false }));
+            if balance_f <= expiry::EPS {
+                credits.push(json!({ "name": name, "remain": balance }));
+            } else if let Some(pool) = pool {
+                for batch in &pool.batches {
+                    let mut entry = json!({
+                        "name": name,
+                        "remain": expiry::points_json(batch.remain),
+                        "unit": "积分",
+                        "expireAt": batch.expire_at,
+                        "grantReason": "按先到期先扣规则推算"
+                    });
+                    if batch.grant_at > 0 {
+                        entry["grantAt"] = json!(batch.grant_at);
+                    }
+                    credits.push(entry);
+                }
+                if pool.unmatched_remaining > expiry::EPS {
+                    credits.push(json!({
+                        "name": name,
+                        "remain": expiry::points_json(pool.unmatched_remaining),
+                        "unit": "积分",
+                        "grantReason": "无到期信息"
+                    }));
+                }
+            } else {
+                credits.push(json!({
+                    "name": name,
+                    "remain": balance,
+                    "unit": "积分",
+                    "grantReason": "无到期信息"
+                }));
+            }
+            let mut source = json!({
+                "id": format!("wallet:{key}"),
+                "label": name,
+                "provider": "raccoon",
+                "unit": "积分",
+                "remaining": balance,
+                "used": null,
+                "total": null,
+                "unlimited": false
+            });
+            if balance_f > expiry::EPS {
+                if let Some(pool) = pool {
+                    source["expiresAt"] = json!(pool.earliest_expire_at);
+                    source["expiresAmount"] = expiry::points_json(pool.earliest_expire_amount);
+                    source["expiryEstimated"] = json!(true);
+                }
+            }
+            sources.push(source);
         }
     }
     let subscription = network::request(
@@ -127,6 +197,18 @@ pub fn query() -> Result<Value> {
     };
     if let Some(error) = points_error {
         raw["pointsError"] = json!(error);
+    }
+    if let Some(error) = bills_error {
+        raw["billsError"] = json!(error);
+    }
+    if let Some(meta) = &expiry_estimate {
+        raw["expiryMeta"] = json!({
+            "billCount": meta.bill_count,
+            "pages": meta.pages,
+            "hasMore": meta.has_more,
+            "dailyEstimated": meta.daily.is_some(),
+            "rewardEstimated": meta.reward.is_some()
+        });
     }
     let mut result = json!({ "available": available, "unit": "积分", "wallets": wallets, "quotaSources": sources,
         "subscription": null, "raw": raw });

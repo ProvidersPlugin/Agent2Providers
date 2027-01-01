@@ -213,6 +213,12 @@ Install locally via Agent2API → **Plugins** → **More actions** → **Install
 
 ## 8. Protocol Change Log
 
+### `3.8.0` — Allowlisted Creator `funding`, Login Prompt `description` & Clearable Inputs, and Static SMS Login Prompts
+
+- **What changed**: `pack.json` accepts optional `funding` (string, `{ "url", "label"? }`, or up to 3 allowlisted sponsorship URLs across GitHub Sponsors, Afdian, Ko-fi, Buy Me a Coffee, Open Collective, Patreon, Liberapay, Polar; community discovery falls back to `.github/FUNDING.yml`), rendered inside the plugin details dialog only with admin-side hide overrides. Login prompts add optional `description` (alias `hint`, ≤ 500 chars) helper text and native one-click Clear / Restore Default actions for optional non-secret text fields across desktop, web, and mobile. SMS login (`login.sms.v1`) now allows up to 8 static non-secret `prompts` (excluding reserved SMS keys) passed via `params.inputs` to `login.sms.send` and `login.sms.verify`. Community conduct: never silently force-bind referral codes—expose optional referral inputs transparently in login forms with `default` + `description` so users can edit or clear freely.
+- **Effective from**: Agent2API `3.8.0` (built-in Skill `1.0.18`).
+- **Compatibility & migration**: **100% backward-compatible** with existing plugins; older hosts safely ignore `pack.json.funding` and prompt `description`. Plugins declaring `prompts` on an SMS login method must set `"min_app_version": "3.8.0"` and upgrade older hosts first.
+
 ### After `3.7.8` — Multi-Engine Check-In / Claim CAPTCHA (`verification.claim.v1`)
 
 - **What changed**: Expanded `verification.claim.v1` lease validation and desktop/web/mobile check-in verification dialogs from Aliyun V2/V3 only to all **10 built-in cross-platform CAPTCHA engines**: `aliyun`, `tcaptcha`, `geetest4`, `alicom4`, `geetest`, `yidun`, `dingxiang`, `turnstile`, `recaptcha`, and `hcaptcha` (no new `requires` flags). Made `skipModelRequest` optional in `request.config`, aligned engine-specific fields strictly with `login.captcha.*.v1` / `sms::Challenge`, kept `aliyun` `param` opaque while encoding the other 9 engines as compact JSON strings (e.g. `tcaptcha`: `{"ticket":"...","randstr":"..."}`; `geetest4`/`alicom4`: `{"lot_number":"...","captcha_output":"...","pass_token":"...","gen_time":"..."}`), reused `/api/plugin-captcha/frame/{engine}` and `srcDoc` dialogs with shared busy-locking against task CAPTCHAs, and extended a short wake window after accepted non-Aliyun submissions to pick up dynamic re-challenges on fresh leases.

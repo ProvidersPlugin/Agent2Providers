@@ -136,7 +136,7 @@ pub fn generate(params: &Value, editing: bool) -> Result<Value> {
     let response = if let Some(references) = references {
         references.open(
             &current.endpoint()?,
-            headers::framework(&current.secret)?,
+            headers::media(&current.secret)?,
             &body,
         )?
     } else {
@@ -144,7 +144,7 @@ pub fn generate(params: &Value, editing: bool) -> Result<Value> {
             "POST",
             &current.endpoint()?,
             "/v2/images/generations",
-            headers::framework(&current.secret)?,
+            headers::media(&current.secret)?,
             Some(&body),
         )
         .map_err(|_| uncertain())?

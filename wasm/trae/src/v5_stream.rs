@@ -38,6 +38,13 @@ const STALL_TIMEOUT_MS: i64 = 90_000;
 
 const THINK_ON_PROMPT: &str = "Your previous reply ended after reasoning only, before you wrote any answer or made any tool call. Do not start your reasoning over: keep it short and write the answer or make the tool call directly now.";
 
+/// 判断工具名是否为本插件垫齐入口门槛的无副作用占位槽（`__trae_client_tool_slot_<i>`）。
+/// 模型若照抄 `available_tool_list` 调用占位槽，应静默丢弃（不产生 502 / 不续问），
+/// 占位槽永不进入 `declared` / `offered`，因此流内必须先于"未声明工具"判定排除。
+fn is_tool_slot_name(name: &str) -> bool {
+    name.trim().starts_with("__trae_client_tool_slot_")
+}
+
 pub trait V5ChunkReader {
     fn next_chunk(&mut self) -> Result<Option<Vec<u8>>>;
 }
@@ -368,18 +375,22 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                 .iter()
                 .filter_map(|key| round.tool_slots.get(key))
                 .filter(|slot| !slot.name.is_empty())
+                // 占位槽调用（模型照抄 available_tool_list 里的 `__trae_client_tool_slot_<i>`）
+                // 在收集阶段直接丢弃：不算真实工具、不进后续"未声明工具"判定 / 502。
+                .filter(|slot| !is_tool_slot_name(&slot.name))
                 .map(|slot| (slot.id.clone(), slot.name.clone(), merge_v5_args(&slot.pieces)))
                 .collect();
             let text_parsed: Vec<(String, String, Value)> = round
                 .text_calls
                 .into_iter()
-                .filter(|call| !call.name.is_empty())
+                .filter(|call| !call.name.is_empty() && !is_tool_slot_name(&call.name))
                 .map(|call| (String::new(), call.name, call.arguments))
                 .collect();
 
             let is_real = |name: &str| {
                 name == "DeferExecuteTool"
                     || (name != "ToolSearch"
+                        && !is_tool_slot_name(name)
                         && (self.declared.contains(name)
                             || self
                                 .offered
@@ -464,6 +475,8 @@ The requested tool definitions are provided above. Now invoke the required tool 
                 self.text_search_retries += 1;
                 continue;
             }
+
+            // 占位槽调用已在收集阶段过滤（is_tool_slot_name），这里只拦真实的未声明工具。
 
             if round.finish == "tool_calls" && !native_parsed.is_empty() && real.is_empty() {
                 let err = Error::http(502, "Trae v5 调用了客户端未声明的工具，已中止本轮");

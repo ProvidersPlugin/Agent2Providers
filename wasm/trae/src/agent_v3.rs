@@ -19,6 +19,7 @@ use super::{
     credentials, endpoints, headers, media,
     payload::Prepared,
     util,
+    v5::tool_slot_name,
 };
 
 pub struct TaskRequest {
@@ -366,6 +367,7 @@ fn build_variables(
 
 /// Trae CN Agent v3 接口要求 `available_tool_list` 至少包含 10 项，空数组会触发 `403 / 4011 [U002]`。
 /// 带客户端工具时首位放置 `run_mcp`，其余使用无副作用占位槽凑足 16 项，避免向模型注入多余 IDE 内置工具定义。
+/// 占位槽命名沿用 v5 通道统一形态 `__trae_client_tool_slot_<i>`（见 `v5::tool_slot_name`）。
 fn v3_available_tool_list(has_tools: bool) -> Value {
     let mut list: Vec<String> = Vec::with_capacity(16);
     if has_tools {
@@ -373,7 +375,7 @@ fn v3_available_tool_list(has_tools: bool) -> Value {
     }
     let mut idx = 1usize;
     while list.len() < 16 {
-        list.push(format!("tool_slot_{idx:02}"));
+        list.push(tool_slot_name(idx));
         idx += 1;
     }
     json!(list)
@@ -680,6 +682,10 @@ mod tests {
         let plain_arr = plain.as_array().unwrap();
         assert_eq!(plain_arr.len(), 16);
         assert!(!plain_arr.iter().any(|v| v == "run_mcp"));
+        // 占位槽沿用 v5 统一形态 `__trae_client_tool_slot_`。
+        assert!(plain_arr
+            .iter()
+            .all(|v| v.as_str().unwrap_or("").starts_with("__trae_client_tool_slot_")));
 
         let with_tools = v3_available_tool_list(true);
         let tools_arr = with_tools.as_array().unwrap();

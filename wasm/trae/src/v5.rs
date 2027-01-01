@@ -30,7 +30,16 @@ const COMPACTION_NUDGE_PROMPT_BYTES: usize = 960 * 1024;
 /// Trae CN Agent v5 通道（`solo_agent` 路由）自 2026-12-29 晚起校验
 /// `run_context.capabilities.available_tool_list` 至少包含 10 项（实测 9 项返回 `403 / 4011 [U002]`，
 /// 10 项返回 200）。使用无副作用占位槽凑足 16 项，服务端按内置工具表过滤后不会暴露给模型。
+/// 占位槽命名沿用官方客户端客户端工具槽的 `__trae_client_tool_slot_<i>` 形态：
+/// 2027-01-01 21:15 实测（同账号同模型，同网关对照 Magpie `__trae_client_tool_slot_N` 连续 200）
+/// 自造名 `tool_slot_NN` 在 16 项齐全时仍被入口以 `403 / 4011 [U002]` 拒绝，
+/// 疑似入口除数量外还按客户端槽位前缀做形态校验。
 const V5_MIN_AVAILABLE_TOOL_SLOTS: usize = 16;
+
+/// v5 / v3 共用的无副作用占位槽名（与官方客户端客户端工具槽形态一致）。
+pub(crate) fn tool_slot_name(idx: usize) -> String {
+    format!("__trae_client_tool_slot_{}", idx.saturating_sub(1))
+}
 
 fn v5_available_tool_list(has_tools: bool) -> Value {
     let mut list: Vec<String> = Vec::with_capacity(V5_MIN_AVAILABLE_TOOL_SLOTS);
@@ -40,7 +49,7 @@ fn v5_available_tool_list(has_tools: bool) -> Value {
     }
     let mut idx = 1usize;
     while list.len() < V5_MIN_AVAILABLE_TOOL_SLOTS {
-        list.push(format!("tool_slot_{idx:02}"));
+        list.push(tool_slot_name(idx));
         idx += 1;
     }
     json!(list)
@@ -738,6 +747,10 @@ mod tests {
         let plain_arr = plain.as_array().unwrap();
         assert_eq!(plain_arr.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
         assert!(!plain_arr.iter().any(|v| v == "ToolSearch" || v == "DeferExecuteTool"));
+        // 占位槽必须沿用官方客户端槽位前缀 `__trae_client_tool_slot_`（自造名实测仍被 403 拒绝）。
+        assert!(plain_arr
+            .iter()
+            .all(|v| v.as_str().unwrap_or("").starts_with("__trae_client_tool_slot_")));
         let plain_unique: HashSet<&str> = plain_arr.iter().filter_map(Value::as_str).collect();
         assert_eq!(plain_unique.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
 
@@ -746,6 +759,9 @@ mod tests {
         assert_eq!(tools_arr.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
         assert_eq!(tools_arr[0], json!("ToolSearch"));
         assert_eq!(tools_arr[1], json!("DeferExecuteTool"));
+        assert!(tools_arr[2..]
+            .iter()
+            .all(|v| v.as_str().unwrap_or("").starts_with("__trae_client_tool_slot_")));
         let tools_unique: HashSet<&str> = tools_arr.iter().filter_map(Value::as_str).collect();
         assert_eq!(tools_unique.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
     }

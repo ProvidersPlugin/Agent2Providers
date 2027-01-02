@@ -497,6 +497,81 @@ pub fn parse_xml_invoke_body(body: &str, name: &str, end: bool) -> BlockParse {
     }
 }
 
+/// 解析 `<tool_use name="X"><parameter name="k" [string="true|false"]>v</parameter></tool_use>`。
+/// 值与 `string` 属性语义与 `parse_dsml_invoke_body` / `parse_xml_invoke_body` 一致。
+pub fn parse_tool_use_body(body: &str, name: &str, end: bool) -> BlockParse {
+    let Some(close_rel) = body.find("</tool_use>") else {
+        if !end {
+            return BlockParse::Wait;
+        }
+        return BlockParse::Truncated;
+    };
+    let region = &body[..close_rel];
+    let mut args = serde_json::Map::new();
+    let mut pos = 0;
+    while pos < region.len() {
+        let Some(rel) = region[pos..].find('<') else {
+            break;
+        };
+        let at = pos + rel;
+        let rem = &region[at..];
+        let prefix_len = if rem.starts_with("<parameter ") {
+            "<parameter ".len()
+        } else if rem.starts_with("<antml:parameter ") {
+            "<antml:parameter ".len()
+        } else {
+            pos = at + 1;
+            continue;
+        };
+        let Some(head_end) = rem[prefix_len..].find('>') else {
+            if !end {
+                return BlockParse::Wait;
+            }
+            return BlockParse::Truncated;
+        };
+        let attrs = parse_attributes(&rem[prefix_len..prefix_len + head_end]);
+        let val_start = at + prefix_len + head_end + 1;
+        let close_tag = if rem.starts_with("<antml:") {
+            "</antml:parameter>"
+        } else {
+            "</parameter>"
+        };
+        let Some(val_rel) = region[val_start..].find(close_tag) else {
+            if !end {
+                return BlockParse::Wait;
+            }
+            return BlockParse::Truncated;
+        };
+        if let Some(param_name) = attr_value(&attrs, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let raw_val = &region[val_start..val_start + val_rel];
+            let value = decode_param_value(raw_val, attr_value(&attrs, "string"));
+            args.insert(param_name.to_string(), value);
+        }
+        pos = val_start + val_rel + close_tag.len();
+    }
+    BlockParse::Ready {
+        call: TextToolCall {
+            name: name.to_string(),
+            arguments: Value::Object(args),
+        },
+        consumed: close_rel + "</tool_use>".len(),
+    }
+}
+
+/// 解析扁平下划线标签 `<tool_search>{...}</tool_search>` /
+/// `<defer_execute_tool>{...}</defer_execute_tool>` 的 JSON 标签体；工具名由调用方传入规范名。
+pub fn parse_flat_tool_call(region: &str, canonical: &str) -> Option<TextToolCall> {
+    let val = serde_json::from_str::<Value>(region.trim()).ok()?;
+    let obj = val.as_object()?;
+    Some(TextToolCall {
+        name: canonical.to_string(),
+        arguments: Value::Object(obj.clone()),
+    })
+}
+
 pub fn could_start_known_tag(tail: &str) -> bool {
     if !tail.starts_with('<') {
         return false;
@@ -504,7 +579,7 @@ pub fn could_start_known_tag(tail: &str) -> bool {
     if matches!(parse_dsml_tag(tail), DsmlTagMatch::Incomplete) {
         return true;
     }
-    const PREFIXES: [&str; 13] = [
+    const PREFIXES: [&str; 21] = [
         "<tool_call>",
         "<tool_call ",
         "</tool_call>",
@@ -518,6 +593,14 @@ pub fn could_start_known_tag(tail: &str) -> bool {
         "<invoke ",
         "<antml:invoke ",
         "</invoke>",
+        "<tool_use ",
+        "</tool_use>",
+        "<tool_search>",
+        "<tool_search ",
+        "</tool_search>",
+        "<defer_execute_tool>",
+        "<defer_execute_tool ",
+        "</defer_execute_tool>",
     ];
     if PREFIXES.iter().any(|p| p.starts_with(tail)) {
         return true;
@@ -526,9 +609,169 @@ pub fn could_start_known_tag(tail: &str) -> bool {
         && !tail.contains('>')
         && (tail.starts_with("<tool_call ")
             || tail.starts_with("<invoke ")
-            || tail.starts_with("<antml:invoke "))
+            || tail.starts_with("<antml:invoke ")
+            || tail.starts_with("<tool_use ")
+            || tail.starts_with("<tool_search ")
+            || tail.starts_with("<defer_execute_tool "))
     {
         return true;
     }
     false
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_tools::{TextToolCall, TextToolParser};
+
+    fn run_chunks(input: &str, allowed: &[&str], step: usize) -> (String, Vec<TextToolCall>, bool) {
+        let mut parser = TextToolParser::new(allowed.iter().copied());
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        if step == 0 {
+            let out = parser.push(input).unwrap();
+            text.push_str(&out.text);
+            calls.extend(out.calls);
+        } else {
+            let chars: Vec<char> = input.chars().collect();
+            for chunk in chars.chunks(step) {
+                let piece: String = chunk.iter().collect();
+                let out = parser.push(&piece).unwrap();
+                text.push_str(&out.text);
+                calls.extend(out.calls);
+            }
+        }
+        let tail = parser.finish().unwrap();
+        text.push_str(&tail.text);
+        calls.extend(tail.calls);
+        (text, calls, parser.had_truncated_call())
+    }
+
+    #[test]
+    fn parses_flat_underscore_tool_tags_across_arbitrary_splits() {
+        let input = concat!(
+            "先查一下。\n",
+            "<tool_search>\n{\"tool_names\":[\"exec_command\"]}\n</tool_search>\n",
+            "<defer_execute_tool>{\"toolName\":\"exec_command\",\"params\":{\"cmd\":\"ls\",\"max_output_tokens\":5000}}</defer_execute_tool>"
+        );
+        for step in [0, 1, 2, 5, 13] {
+            let (text, calls, trunc) =
+                run_chunks(input, &["ToolSearch", "DeferExecuteTool", "exec_command"], step);
+            assert!(!trunc, "step={step}");
+            assert_eq!(text, "先查一下。\n", "step={step}");
+            assert_eq!(calls.len(), 2, "step={step}");
+            assert_eq!(calls[0].name, "ToolSearch");
+            assert_eq!(calls[0].arguments, json!({ "tool_names": ["exec_command"] }));
+            assert_eq!(calls[1].name, "DeferExecuteTool");
+            assert_eq!(
+                calls[1].arguments,
+                json!({ "toolName": "exec_command", "params": { "cmd": "ls", "max_output_tokens": 5000 } })
+            );
+        }
+    }
+
+    #[test]
+    fn parses_tool_use_xml_form_and_string_attribute_across_splits() {
+        let input = concat!(
+            "开始。\n",
+            "<tool_use name=\"ToolSearch\">\n",
+            "<parameter name=\"tool_names\">[\"exec_command\"]</parameter>\n",
+            "</tool_use>\n",
+            "<tool_use name=\"DeferExecuteTool\">",
+            "<parameter name=\"toolName\" string=\"true\">exec_command</parameter>",
+            "<parameter name=\"params\" string=\"false\">{\"cmd\":\"ls\"}</parameter>",
+            "</tool_use>"
+        );
+        for step in [0, 1, 3, 7] {
+            let (text, calls, trunc) =
+                run_chunks(input, &["ToolSearch", "DeferExecuteTool", "exec_command"], step);
+            assert!(!trunc, "step={step}");
+            assert_eq!(text, "开始。\n", "step={step}");
+            assert_eq!(calls.len(), 2, "step={step}");
+            assert_eq!(calls[0].name, "ToolSearch");
+            assert_eq!(calls[0].arguments, json!({ "tool_names": ["exec_command"] }));
+            assert_eq!(calls[1].name, "DeferExecuteTool");
+            assert_eq!(
+                calls[1].arguments,
+                json!({ "toolName": "exec_command", "params": { "cmd": "ls" } })
+            );
+        }
+    }
+
+    #[test]
+    fn parses_tool_use_inside_function_calls_wrapper() {
+        let input = "<function_calls><tool_use name=\"ToolSearch\"><parameter name=\"tool_names\">[\"exec_command\"]</parameter></tool_use></function_calls>";
+        for step in [0, 1, 4] {
+            let (text, calls, trunc) = run_chunks(input, &["ToolSearch", "exec_command"], step);
+            assert!(!trunc, "step={step}");
+            assert_eq!(text, "", "step={step}");
+            assert_eq!(calls.len(), 1, "step={step}");
+            assert_eq!(calls[0].name, "ToolSearch");
+            assert_eq!(calls[0].arguments, json!({ "tool_names": ["exec_command"] }));
+        }
+    }
+
+    #[test]
+    fn preserves_new_tag_examples_inside_code_fences_backticks_and_quotes() {
+        let sample = "<tool_search>{\"tool_names\":[\"exec_command\"]}</tool_search>";
+        let sample_use = "<tool_use name=\"ToolSearch\"><parameter name=\"tool_names\">[\"exec_command\"]</parameter></tool_use>";
+        for doc in [
+            format!("示例：\n```xml\n{sample}\n{sample_use}\n```\n结束。"),
+            format!("行内 `{sample}` 与 `{sample_use}` 说明。"),
+            format!("引用：\n> {sample}\n> {sample_use}\n完成。"),
+        ] {
+            for step in [0, 1, 7] {
+                let (text, calls, trunc) =
+                    run_chunks(&doc, &["ToolSearch", "DeferExecuteTool", "exec_command"], step);
+                assert!(!trunc, "step={step}");
+                assert!(calls.is_empty(), "代码块/引用内不应误解析为调用: {doc}");
+                assert_eq!(text, doc, "step={step}");
+            }
+        }
+    }
+
+    #[test]
+    fn does_not_convert_undeclared_new_tag_tools() {
+        let flat = "<tool_search>{\"tool_names\":[\"exec_command\"]}</tool_search>";
+        for step in [0, 1, 3] {
+            let (text, calls, trunc) = run_chunks(flat, &["pwsh"], step);
+            assert!(!trunc, "step={step}");
+            assert!(calls.is_empty(), "未声明工具不应被转换: step={step}");
+            assert_eq!(text, flat, "step={step}");
+        }
+        let xml = "<tool_use name=\"ToolSearch\"><parameter name=\"tool_names\">[\"exec_command\"]</parameter></tool_use>";
+        for step in [0, 1, 3] {
+            let (text, calls, trunc) = run_chunks(xml, &["pwsh"], step);
+            assert!(!trunc, "step={step}");
+            assert!(calls.is_empty(), "未声明工具不应被转换: step={step}");
+            assert_eq!(text, xml, "step={step}");
+        }
+    }
+
+    #[test]
+    fn truncated_new_tag_marks_truncated_without_leaking() {
+        let (text, calls, trunc) = run_chunks("<tool_search>{\"tool_names\":[", &["ToolSearch"], 0);
+        assert!(trunc);
+        assert!(calls.is_empty());
+        assert_eq!(text, "");
+
+        let (text2, calls2, trunc2) = run_chunks(
+            "<tool_use name=\"ToolSearch\"><parameter name=\"tool_names\">[\"exec_command\"]",
+            &["ToolSearch"],
+            0,
+        );
+        assert!(trunc2);
+        assert!(calls2.is_empty());
+        assert_eq!(text2, "");
+    }
+
+    #[test]
+    fn strips_stray_new_tag_closers() {
+        let stray = "正文</tool_use></tool_search></defer_execute_tool>";
+        let (text, calls, trunc) = run_chunks(stray, &["ToolSearch", "DeferExecuteTool"], 0);
+        assert!(!trunc);
+        assert!(calls.is_empty());
+        assert_eq!(text, "正文");
+    }
 }

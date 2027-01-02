@@ -40,13 +40,18 @@
               "fields": [
                 "zcodejwttoken",
                 "oauth:active_provider",
+                "oauth:session_revision",
+                "oauth:linked_bigmodel",
                 "oauth:login_attribution",
                 "oauth:bigmodel:access_token",
                 "oauth:bigmodel:refresh_token",
                 "oauth:bigmodel:user_info",
                 "oauth:zai:access_token",
                 "oauth:zai:refresh_token",
-                "oauth:zai:user_info"
+                "oauth:zai:user_info",
+                "oauth:zai_cn:access_token",
+                "oauth:zai_cn:refresh_token",
+                "oauth:zai_cn:user_info"
               ],
               "prefixes": [
                 "account-provider:",
@@ -75,6 +80,7 @@
               "fields": [
                 "providerFamilyDomain",
                 "providerFamilyDomainUpdatedAt",
+                "providerFamilyDomainMigrated",
                 "providerFamilyConnectionSelections",
                 "modelProviderFamilyModes",
                 "modelProviderFamilySelectedKeys"

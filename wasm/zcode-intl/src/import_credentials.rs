@@ -154,6 +154,14 @@ fn has_family_signals(sources: &[&Value], providers: Option<&serde_json::Map<Str
             {
                 return true;
             }
+            if family == OTHER_FAMILY
+                && (key.starts_with("oauth:zai_cn:") || key == "oauth:linked_bigmodel")
+                && value
+                    .as_str()
+                    .is_some_and(|raw| !raw.trim().is_empty())
+            {
+                return true;
+            }
             if key.starts_with("account-provider:")
                 && key.ends_with(":api-key")
                 && key.contains(family)

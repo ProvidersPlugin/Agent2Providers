@@ -61,6 +61,33 @@ function collectLicenses(source) {
   return files.sort(([a], [b]) => a.localeCompare(b))
 }
 
+function validateWasmManifest(provider, permissionsBytes) {
+  let spec
+  try {
+    spec = JSON.parse(permissionsBytes.toString('utf8'))
+  } catch (error) {
+    throw new Error(`wasm.json 解析失败：${error.message}`)
+  }
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    throw new Error('wasm.json 顶层必须是 JSON 对象')
+  }
+  const origins = Array.isArray(spec.origins) ? spec.origins : []
+  const originLimit = provider === 'kiro' ? 42 : 32
+  if (origins.length > originLimit) {
+    throw new Error(`wasm.json 的 origins 声明了 ${origins.length} 条，超过宿主允许上限 ${originLimit} 条（会导致客户端安装校验失败）`)
+  }
+  const seen = new Set()
+  for (const origin of origins) {
+    if (typeof origin !== 'string' || !origin.trim()) {
+      throw new Error('wasm.json 的 origins 包含空项或非字符串项')
+    }
+    if (seen.has(origin)) {
+      throw new Error(`wasm.json 的 origins 存在重复项：${origin}`)
+    }
+    seen.add(origin)
+  }
+}
+
 const root = process.env.AGENT2API_WASM_WORKSPACE
   ? resolve(process.env.AGENT2API_WASM_WORKSPACE)
   : dirname(fileURLToPath(import.meta.url))
@@ -69,6 +96,7 @@ if (!/^[a-z][a-z0-9-]*$/.test(provider)) throw new Error('提供商目录名称�
 const source = join(root, provider)
 const manifest = JSON.parse(readFileSync(join(source, 'pack.json'), 'utf8'))
 const permissions = readFileSync(join(source, 'wasm.json'))
+validateWasmManifest(provider, permissions)
 const icons = collectIcons(source, manifest.icons)
 const licenses = collectLicenses(source)
 const target = 'wasm32-unknown-unknown'

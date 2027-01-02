@@ -23,7 +23,7 @@ use super::{
 
 const TEMPLATE_JSON: &str = include_str!("v5_template.json");
 /// 单次 v5 请求文本硬保护上限（8 MiB，远超 100 万 token 上下文所需字节，防止 3x 嵌套模板 + 加密撑爆 128 MiB WASM 线性内存）。
-const MAX_V5_PROMPT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_V5_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 /// 触发主动携带 `after_compaction: true` 的明文输入字节阈值（约 480k tokens 偏保守估算），
 /// 避免超长上下文在服务端 ~532k 处触发压缩拦截或返回 4026。
 const COMPACTION_NUDGE_PROMPT_BYTES: usize = 960 * 1024;
@@ -210,8 +210,9 @@ pub fn v5_headers(secret: &Value, sealed: &SealedBody) -> Result<Value> {
     ))
 }
 
-fn plain_prompt(messages: &[Value]) -> String {
-    let mut blocks = Vec::new();
+fn plain_prompt(messages: &[Value], max_window_tokens: Option<i64>) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut reasoning: Vec<(usize, String)> = Vec::new();
     for msg in messages {
         let Some(obj) = msg.as_object() else {
             continue;
@@ -223,17 +224,28 @@ fn plain_prompt(messages: &[Value]) -> String {
             .to_ascii_lowercase();
         let text = extract_plain_text(obj.get("content"));
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        let thought = media::assistant_reasoning(msg);
+        if trimmed.is_empty() && thought.is_none() {
             continue;
         }
         if matches!(role.as_str(), "system" | "developer") {
-            blocks.push(trimmed.to_string());
+            if !trimmed.is_empty() {
+                blocks.push(trimmed.to_string());
+            }
         } else if role == "assistant" {
-            blocks.push(format!("Assistant: {trimmed}"));
-        } else {
+            blocks.push(if trimmed.is_empty() {
+                "Assistant:".to_string()
+            } else {
+                format!("Assistant: {trimmed}")
+            });
+            if let Some(thought) = thought {
+                reasoning.push((blocks.len() - 1, thought.to_string()));
+            }
+        } else if !trimmed.is_empty() {
             blocks.push(format!("User: {trimmed}"));
         }
     }
+    media::apply_history_reasoning(&mut blocks, &[], reasoning, max_window_tokens);
     blocks.join("\n\n")
 }
 
@@ -280,8 +292,9 @@ fn read_v5(
     messages: &[Value],
     sees: bool,
     uploaded_images: &HashMap<String, String>,
+    max_window_tokens: Option<i64>,
 ) -> ReadV5 {
-    if let Some(flat) = media::flatten_messages(messages, sees) {
+    if let Some(flat) = media::flatten_messages_for_request(messages, sees, max_window_tokens) {
         if flat.has_unuploadable {
             return ReadV5 {
                 system: flat.system,
@@ -317,7 +330,7 @@ fn read_v5(
     }
     ReadV5 {
         system: String::new(),
-        prompt: plain_prompt(messages),
+        prompt: plain_prompt(messages, max_window_tokens),
         image_ids: Vec::new(),
         has_unuploadable: false,
     }
@@ -389,7 +402,7 @@ pub fn build_v5_request(
         .collect();
 
     let sees = route.supports_images != Some(false);
-    let fitted = read_v5(prepared.messages(), sees, uploaded_images);
+    let fitted = read_v5(prepared.messages(), sees, uploaded_images, route.max_window);
     if fitted.has_unuploadable {
         return Ok(None);
     }
@@ -666,7 +679,7 @@ mod tests {
         }
         messages.push(json!({ "role": "user", "content": "marker-end" }));
 
-        let full = read_v5(&messages, true, &HashMap::new());
+        let full = read_v5(&messages, true, &HashMap::new(), Some(1_000_000));
         let whole = full.whole();
         assert!(whole.contains("marker-start"));
         for i in 0..6 {
@@ -749,4 +762,18 @@ mod tests {
         let tools_unique: HashSet<&str> = tools_arr.iter().filter_map(Value::as_str).collect();
         assert_eq!(tools_unique.len(), V5_MIN_AVAILABLE_TOOL_SLOTS);
     }
+
+    #[test]
+    fn read_v5_carries_history_reasoning_content_into_prompt() {
+        let messages = vec![
+            json!({"role":"user","content":"first"}),
+            json!({"role":"assistant","content":"answer","reasoning_content":"V5-HISTORY-THINK-MARKER"}),
+            json!({"role":"user","content":"next"}),
+        ];
+        let fitted = read_v5(&messages, true, &HashMap::new(), Some(1_000_000));
+        assert!(fitted.whole().contains("V5-HISTORY-THINK-MARKER"));
+        let no_window = read_v5(&messages, true, &HashMap::new(), None);
+        assert!(no_window.whole().contains("V5-HISTORY-THINK-MARKER"));
+    }
+
 }

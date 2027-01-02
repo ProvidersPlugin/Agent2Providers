@@ -75,10 +75,6 @@ fn map_finish_reason(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn has_at_least_chars(text: &str, min: usize) -> bool {
-    text.len() >= min && text.chars().nth(min - 1).is_some()
-}
-
 /// 合并 agent-v3 单轮中多次模型调用上报的 `token_usage`：
 /// - 连续相同 `prompt_tokens` 的重复快照去重（仅保留后一条）；
 /// - 若存在多步调用，`prompt_tokens` 及缓存命中取第一步（避免中间输出被重复算作输入），
@@ -221,7 +217,6 @@ pub struct V3Stream<'a, S: StreamSink> {
     has_text: bool,
     reasoning_buf: String,
     reasoning_chars: usize,
-    last_reasoning: String,
     last_keepalive: Option<i64>,
     tool_order: Vec<String>,
     tool_slots: HashMap<String, V3ToolSlot>,
@@ -260,7 +255,7 @@ impl<'a, S: StreamSink> V3Stream<'a, S> {
             task_session_id: task_session_id.to_string(), declared, offered,
             decoder: RawSseDecoder::default(), started: false, failure: None,
             done: false, completed: None, finish_reason: String::new(), has_text: false,
-            reasoning_buf: String::new(), reasoning_chars: 0, last_reasoning: String::new(),
+            reasoning_buf: String::new(), reasoning_chars: 0,
             last_keepalive: None, tool_order: Vec::new(), tool_slots: HashMap::new(),
             tool_bytes: 0, text_tools, text_calls: Vec::new(), usage_calls: Vec::new(),
             ended: false,
@@ -326,28 +321,25 @@ impl<'a, S: StreamSink> V3Stream<'a, S> {
 
     fn dedup_reasoning(&mut self, incoming: &str) -> Result<String> {
         if incoming.is_empty() {
-            self.last_reasoning.clear();
             return Ok(String::new());
         }
         if incoming.len() > MAX_REASONING_BUFFER {
             return Err(Error::http(502, "Trae Agent v3 思考流超过受控缓冲大小"));
         }
-        let duplicate = (incoming == self.last_reasoning && has_at_least_chars(incoming, 8))
-            || (self.reasoning_chars >= 16
-                && has_at_least_chars(incoming, 16)
-                && self.reasoning_buf.ends_with(incoming));
-        self.last_reasoning.clear();
-        self.last_reasoning.push_str(incoming);
-        if duplicate {
-            return Ok(String::new());
-        }
-        let delta = if self.reasoning_chars >= 16 {
-            incoming
-                .strip_prefix(self.reasoning_buf.as_str())
-                .unwrap_or(incoming)
+        // 只处理真正的累计快照：已累计足够长（>=16 字符）且 incoming 以整个已累计缓冲为前缀。
+        // 完全等于累计缓冲 → 整段重发，返回空；更长 → 只发送新增后缀；
+        // 其它任何情况都按普通 delta 原样透传，不再用“等于上一块(>=8字符)”或
+        // “累计尾部后缀(>=16字符)”猜测重复，避免误删模型合法的重复思考。
+        let delta = if self.reasoning_chars >= 16
+            && incoming.starts_with(self.reasoning_buf.as_str())
+        {
+            &incoming[self.reasoning_buf.len()..]
         } else {
             incoming
         };
+        if delta.is_empty() {
+            return Ok(String::new());
+        }
         if self.reasoning_buf.len().saturating_add(delta.len()) > MAX_REASONING_BUFFER {
             return Err(Error::http(502, "Trae Agent v3 思考流超过受控缓冲大小"));
         }
@@ -901,4 +893,28 @@ mod tests {
             json!("tool_calls")
         );
     }
+
+    #[test]
+    fn dedup_reasoning_preserves_legitimate_repeats_and_dedups_only_cumulative_snapshots() {
+        let declared = HashSet::new();
+        let mut stream = V3Stream::new(MockSink::default(), "m", "s", &declared, &[]).unwrap();
+        let repeated = "这是一段合法重复的思考内容";
+        assert_eq!(stream.dedup_reasoning(repeated).unwrap(), repeated);
+        assert_eq!(stream.dedup_reasoning(repeated).unwrap(), repeated, "连续相同 >=8 字符不得被丢弃");
+
+        let mut stream2 = V3Stream::new(MockSink::default(), "m", "s2", &declared, &[]).unwrap();
+        let head = "0123456789abcdefghij";
+        assert_eq!(stream2.dedup_reasoning(head).unwrap(), head);
+        let suffix = &head[4..];
+        assert_eq!(suffix.chars().count(), 16);
+        assert_eq!(stream2.dedup_reasoning(suffix).unwrap(), suffix, "累计尾部重复 >=16 字符不得被丢弃");
+
+        let mut stream3 = V3Stream::new(MockSink::default(), "m", "s3", &declared, &[]).unwrap();
+        let base = "0123456789abcdef";
+        assert_eq!(stream3.dedup_reasoning(base).unwrap(), base);
+        let snapshot = format!("{base}延伸思考");
+        assert_eq!(stream3.dedup_reasoning(&snapshot).unwrap(), "延伸思考", "累计快照扩展只发后缀");
+        assert_eq!(stream3.dedup_reasoning(&snapshot).unwrap(), "", "整段快照重发应去重");
+    }
+
 }

@@ -11,6 +11,11 @@ const UNCONFIRMED_KEY: &str = "pending";
 const UNCONFIRMED_TTL_MS: i64 = 120_000;
 const CHECKIN_BUDGET_MS: i64 = 110_000;
 const MAX_CAPTCHA_ATTEMPTS: usize = 3;
+const MAX_TOKEN_REFRESH_ATTEMPTS: usize = 2;
+const MAX_TOTAL_SUBMIT_ATTEMPTS: usize = 4;
+const MIN_CAPTCHA_RETRY_REMAINING_MS: i64 = 20_000;
+/// `verification::prepare` 固定预留 25 秒尾留且要求租约不少于 5 秒，总计需 30 秒才能再起一轮验证。
+const MIN_TOKEN_REFRESH_REMAINING_MS: i64 = 30_000;
 
 fn page_headers() -> Result<Value> {
     let mut headers = config::page(false)?;
@@ -249,9 +254,93 @@ enum Preflight {
     },
 }
 
+enum PrepareOutcome {
+    Token {
+        claim_token: String,
+        expected_points: Option<i64>,
+    },
+    Done(Value, &'static str),
+}
+
 enum ClaimSubmit {
     Done(Value, &'static str),
     CaptchaRetry,
+    TokenExpired,
+}
+
+fn prepare_claim_token(
+    credential: &Credential,
+    binding: &str,
+    today: &str,
+    settings: &Value,
+    daily_claim: &Value,
+) -> Result<PrepareOutcome> {
+    let prep_reply = raw_with_iam(
+        "POST",
+        "/api/web/points/v2/daily-claim/prepare",
+        credential,
+        page_headers()?,
+        Some(&json!({})),
+        20_000,
+    )?;
+    if is_auth_reply(&prep_reply) {
+        return Err(errors::upstream(
+            prep_reply.status,
+            &prep_reply.value,
+            &[credential.token.as_str()],
+        ));
+    }
+    if errors::code(&prep_reply.value) == Some(1_000_204) {
+        set_unconfirmed(binding, today, false);
+        let (grants, error) = match bills(credential, today) {
+            Ok(values) => (values, None),
+            Err(error) if error.status == Some(401) => return Err(error),
+            Err(error) => (Vec::new(), Some(error.message)),
+        };
+        let points = sum_points(&grants);
+        let message = if points > 0 {
+            format!("今日积分 +{points}")
+        } else {
+            "今日每日积分已领取".into()
+        };
+        let report = build_report("done", points, true, message, grants, settings, error);
+        return Ok(PrepareOutcome::Done(report, "done"));
+    }
+    let prep_data = match network::data(prep_reply, &[credential.token.as_str()], true) {
+        Ok(data) => data,
+        Err(error) => {
+            let report = build_report(
+                "failed",
+                0,
+                false,
+                format!("获取每日积分领取凭证失败：{}", error.message),
+                Vec::new(),
+                settings,
+                None,
+            );
+            return Ok(PrepareOutcome::Done(report, "failed"));
+        }
+    };
+    let claim_token = util::text(&prep_data, &["claim_token"]);
+    if claim_token.is_empty() {
+        let report = build_report(
+            "failed",
+            0,
+            false,
+            "小浣熊未返回有效的每日积分领取凭证".into(),
+            Vec::new(),
+            settings,
+            None,
+        );
+        return Ok(PrepareOutcome::Done(report, "failed"));
+    }
+    let expected_points = util::integer(&prep_data["points"])
+        .or_else(|| util::integer(&daily_claim["points"]))
+        .filter(|points| *points > 0);
+    Ok(PrepareOutcome::Token {
+        claim_token,
+        expected_points,
+    })
 }
 
 fn preflight_locked(
@@ -364,73 +453,21 @@ fn preflight_locked(
             return Ok(Preflight::Done(report, "confirming"));
         }
 
-        let prep_reply = raw_with_iam(
-            "POST",
-            "/api/web/points/v2/daily-claim/prepare",
-            &current.credential,
-            page_headers()?,
-            Some(&json!({})),
-            20_000,
-        )?;
-        if is_auth_reply(&prep_reply) {
-            return Err(errors::upstream(
-                prep_reply.status,
-                &prep_reply.value,
-                &[current.credential.token.as_str()],
-            ));
-        }
-        if errors::code(&prep_reply.value) == Some(1_000_204) {
-            let (grants, error) = match bills(&current.credential, today) {
-                Ok(values) => (values, None),
-                Err(error) if error.status == Some(401) => return Err(error),
-                Err(error) => (Vec::new(), Some(error.message)),
-            };
-            let points = sum_points(&grants);
-            let message = if points > 0 {
-                format!("今日积分 +{points}")
-            } else {
-                "今日每日积分已领取".into()
-            };
-            let report = build_report("done", points, true, message, grants, &settings, error);
-            return Ok(Preflight::Done(report, "done"));
-        }
-        let prep_data = match network::data(prep_reply, &[current.credential.token.as_str()], true)
-        {
-            Ok(data) => data,
-            Err(error) => {
-                let report = build_report(
-                    "failed",
-                    0,
-                    false,
-                    format!("获取每日积分领取凭证失败：{}", error.message),
-                    Vec::new(),
-                    &settings,
-                    None,
-                );
-                return Ok(Preflight::Done(report, "failed"));
+        match prepare_claim_token(&current.credential, binding, today, &settings, daily_claim)? {
+            PrepareOutcome::Done(report, ledger_status) => {
+                return Ok(Preflight::Done(report, ledger_status));
             }
-        };
-        let claim_token = util::text(&prep_data, &["claim_token"]);
-        if claim_token.is_empty() {
-            let report = build_report(
-                "failed",
-                0,
-                false,
-                "小浣熊未返回有效的每日积分领取凭证".into(),
-                Vec::new(),
-                &settings,
-                None,
-            );
-            return Ok(Preflight::Done(report, "failed"));
+            PrepareOutcome::Token {
+                claim_token,
+                expected_points,
+            } => {
+                return Ok(Preflight::Ready {
+                    claim_token,
+                    expected_points,
+                    settings,
+                });
+            }
         }
-        let expected_points = util::integer(&prep_data["points"])
-            .or_else(|| util::integer(&daily_claim["points"]))
-            .filter(|points| *points > 0);
-        return Ok(Preflight::Ready {
-            claim_token,
-            expected_points,
-            settings,
-        });
     }
 
     // 兼容未切换新版弹窗领取的账号（沿用 setting_info 触发 + 账单核对）
@@ -449,6 +486,14 @@ fn preflight_locked(
     };
     let report = build_report(outcome, points, false, message, grants, &settings, error);
     Ok(Preflight::Done(report, ledger_status))
+}
+
+fn classify_submit_code(code: Option<i64>) -> Option<ClaimSubmit> {
+    match code {
+        Some(1_000_201) => Some(ClaimSubmit::CaptchaRetry),
+        Some(1_000_203 | 1_000_207) => Some(ClaimSubmit::TokenExpired),
+        _ => None,
+    }
 }
 
 fn submit_daily_claim(
@@ -581,6 +626,10 @@ fn submit_daily_claim(
         ));
     }
 
+    if let Some(retry) = classify_submit_code(code) {
+        return Ok(retry);
+    }
+
     match code {
         Some(1_000_204) => {
             set_unconfirmed(binding, today, false);
@@ -600,25 +649,12 @@ fn submit_daily_claim(
                 "done",
             ))
         }
-        Some(1_000_201) => Ok(ClaimSubmit::CaptchaRetry),
         Some(1_000_202) => Ok(ClaimSubmit::Done(
             build_report(
                 "captcha",
                 0,
                 false,
                 "小浣熊验证服务暂不可用，请稍后重试".into(),
-                Vec::new(),
-                settings,
-                None,
-            ),
-            "captcha",
-        )),
-        Some(1_000_203 | 1_000_207) => Ok(ClaimSubmit::Done(
-            build_report(
-                "captcha",
-                0,
-                false,
-                "本次领取凭证已失效，请重新签到".into(),
                 Vec::new(),
                 settings,
                 None,
@@ -679,6 +715,310 @@ fn submit_daily_claim(
     }
 }
 
+trait ClaimRuntime {
+    type Lock;
+
+    fn now(&mut self) -> i64;
+    fn acquire_captcha(&mut self, wait_for_client: bool, deadline: i64) -> Result<String>;
+    fn lock_account(&mut self) -> Result<Self::Lock>;
+    fn completed_today(&mut self, lock: &Self::Lock) -> Result<Option<Value>>;
+    fn submit_claim(
+        &mut self,
+        lock: &Self::Lock,
+        claim_token: &str,
+        captcha_param: &str,
+    ) -> Result<ClaimSubmit>;
+    fn refresh_prepare(&mut self, lock: &Self::Lock) -> Result<PrepareOutcome>;
+    fn fetch_bills(&mut self, lock: &Self::Lock) -> Result<Vec<Value>>;
+    fn clear_unconfirmed(&mut self);
+    fn check_lock_snapshot(&mut self, lock: &Self::Lock) -> Result<()>;
+    fn persist_report(
+        &mut self,
+        lock: &Self::Lock,
+        ledger_status: &'static str,
+        report: &mut Value,
+    ) -> Result<()>;
+}
+
+fn token_expired_fallback<R: ClaimRuntime>(
+    runtime: &mut R,
+    lock: &R::Lock,
+    settings: &Value,
+    fallback_outcome: &'static str,
+    fallback_status: &'static str,
+    fallback_message: String,
+) -> Result<(Value, &'static str)> {
+    let (grants, error) = match runtime.fetch_bills(lock) {
+        Ok(values) => (values, None),
+        Err(error) if error.status == Some(401) => return Err(error),
+        Err(error) => (Vec::new(), Some(error.message)),
+    };
+    let points = sum_points(&grants);
+    if points > 0 {
+        runtime.clear_unconfirmed();
+        return Ok((
+            build_report(
+                "claimed",
+                points,
+                false,
+                format!("今日积分 +{points}"),
+                grants,
+                settings,
+                error,
+            ),
+            "claimed",
+        ));
+    }
+    Ok((
+        build_report(
+            fallback_outcome,
+            0,
+            false,
+            fallback_message,
+            grants,
+            settings,
+            error,
+        ),
+        fallback_status,
+    ))
+}
+
+fn drive_claim_attempts<R: ClaimRuntime>(
+    runtime: &mut R,
+    manual: bool,
+    deadline: i64,
+    mut claim_token: String,
+    settings: &Value,
+) -> Result<Value> {
+    let mut captcha_retries: usize = 0;
+    let mut token_refreshes: usize = 0;
+
+    for total_attempt in 0..MAX_TOTAL_SUBMIT_ATTEMPTS {
+        let wait_for_client = manual || total_attempt > 0;
+        let captcha_param = match runtime.acquire_captcha(wait_for_client, deadline) {
+            Ok(param) => param,
+            Err(error) if error.status == Some(428) => {
+                let lock = runtime.lock_account()?;
+                let mut report = build_report(
+                    "captcha",
+                    0,
+                    false,
+                    error.message,
+                    Vec::new(),
+                    settings,
+                    None,
+                );
+                runtime.persist_report(&lock, "captcha", &mut report)?;
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        };
+
+        let lock = runtime.lock_account()?;
+        if let Some(report) = runtime.completed_today(&lock)? {
+            return Ok(report);
+        }
+
+        match runtime.submit_claim(&lock, &claim_token, &captcha_param)? {
+            ClaimSubmit::Done(mut report, ledger_status) => {
+                runtime.persist_report(&lock, ledger_status, &mut report)?;
+                return Ok(report);
+            }
+            ClaimSubmit::CaptchaRetry => {
+                if captcha_retries + 1 < MAX_CAPTCHA_ATTEMPTS
+                    && total_attempt + 1 < MAX_TOTAL_SUBMIT_ATTEMPTS
+                    && deadline.saturating_sub(runtime.now()) >= MIN_CAPTCHA_RETRY_REMAINING_MS
+                {
+                    captcha_retries += 1;
+                    drop(lock);
+                    continue;
+                }
+                let mut report = build_report(
+                    "captcha",
+                    0,
+                    false,
+                    "人机验证未通过，请重新签到并完成验证".into(),
+                    Vec::new(),
+                    settings,
+                    None,
+                );
+                runtime.persist_report(&lock, "captcha", &mut report)?;
+                return Ok(report);
+            }
+            ClaimSubmit::TokenExpired => {
+                let can_refresh = token_refreshes < MAX_TOKEN_REFRESH_ATTEMPTS
+                    && total_attempt + 1 < MAX_TOTAL_SUBMIT_ATTEMPTS
+                    && deadline.saturating_sub(runtime.now()) >= MIN_TOKEN_REFRESH_REMAINING_MS;
+                if can_refresh {
+                    match runtime.refresh_prepare(&lock) {
+                        Ok(PrepareOutcome::Token {
+                            claim_token: next_token,
+                            ..
+                        }) => {
+                            runtime.check_lock_snapshot(&lock)?;
+                            claim_token = next_token;
+                            token_refreshes += 1;
+                            drop(lock);
+                            continue;
+                        }
+                        Ok(PrepareOutcome::Done(mut report, "done")) => {
+                            runtime.persist_report(&lock, "done", &mut report)?;
+                            return Ok(report);
+                        }
+                        Ok(PrepareOutcome::Done(report, ledger_status)) => {
+                            let message = report["message"]
+                                .as_str()
+                                .unwrap_or("本次领取凭证已失效，请重新签到")
+                                .to_string();
+                            let outcome = if ledger_status == "failed" {
+                                "failed"
+                            } else {
+                                "captcha"
+                            };
+                            let (mut final_report, final_status) = token_expired_fallback(
+                                runtime,
+                                &lock,
+                                settings,
+                                outcome,
+                                ledger_status,
+                                message,
+                            )?;
+                            runtime.persist_report(&lock, final_status, &mut final_report)?;
+                            return Ok(final_report);
+                        }
+                        Err(error) if error.status == Some(401) => return Err(error),
+                        Err(_) => {
+                            let (mut report, ledger_status) = token_expired_fallback(
+                                runtime,
+                                &lock,
+                                settings,
+                                "captcha",
+                                "captcha",
+                                "本次领取凭证已失效，请重新签到".into(),
+                            )?;
+                            runtime.persist_report(&lock, ledger_status, &mut report)?;
+                            return Ok(report);
+                        }
+                    }
+                }
+                let (mut report, ledger_status) = token_expired_fallback(
+                    runtime,
+                    &lock,
+                    settings,
+                    "captcha",
+                    "captcha",
+                    "本次领取凭证已失效，请重新签到".into(),
+                )?;
+                runtime.persist_report(&lock, ledger_status, &mut report)?;
+                return Ok(report);
+            }
+        }
+    }
+
+    Err(Error::http(428, "人机验证未通过，请重新签到并完成验证"))
+}
+
+struct LockedAccount {
+    _guard: AccountLock,
+    session: session::Session,
+}
+
+struct LiveClaimRuntime<'a> {
+    initial: &'a session::Session,
+    binding: &'a str,
+    today: &'a str,
+    plan_id: &'a str,
+    plan_name: &'a str,
+    settings: &'a Value,
+}
+
+impl ClaimRuntime for LiveClaimRuntime<'_> {
+    type Lock = LockedAccount;
+
+    fn now(&mut self) -> i64 {
+        sdk::now()
+    }
+
+    fn acquire_captcha(&mut self, wait_for_client: bool, deadline: i64) -> Result<String> {
+        verification::prepare(self.plan_id, self.plan_name, wait_for_client, deadline)
+    }
+
+    fn lock_account(&mut self) -> Result<Self::Lock> {
+        let guard = AccountLock::acquire()?;
+        let latest = session::ensure_locked(&guard)?;
+        check_identity(&latest, self.initial)?;
+        ledger::check_snapshot(&latest)?;
+        Ok(LockedAccount {
+            _guard: guard,
+            session: latest,
+        })
+    }
+
+    fn completed_today(&mut self, _lock: &Self::Lock) -> Result<Option<Value>> {
+        let old = ledger::scoped("dailyCheckin", self.binding)?;
+        if old["completed"] == true
+            && old["at"].as_i64().is_some_and(|at| util::day(at) == self.today)
+            && old["report"].is_object()
+        {
+            let mut report = old["report"].clone();
+            report["alreadyCompleted"] = json!(true);
+            report["success"] = json!(false);
+            report["outcome"] = json!("done");
+            return Ok(Some(report));
+        }
+        Ok(None)
+    }
+
+    fn submit_claim(
+        &mut self,
+        lock: &Self::Lock,
+        claim_token: &str,
+        captcha_param: &str,
+    ) -> Result<ClaimSubmit> {
+        submit_daily_claim(
+            &lock.session.credential,
+            self.binding,
+            self.today,
+            claim_token,
+            captcha_param,
+            self.settings,
+        )
+    }
+
+    fn refresh_prepare(&mut self, lock: &Self::Lock) -> Result<PrepareOutcome> {
+        prepare_claim_token(
+            &lock.session.credential,
+            self.binding,
+            self.today,
+            self.settings,
+            &self.settings["daily_point_claim"],
+        )
+    }
+
+    fn fetch_bills(&mut self, lock: &Self::Lock) -> Result<Vec<Value>> {
+        bills(&lock.session.credential, self.today)
+    }
+
+    fn clear_unconfirmed(&mut self) {
+        set_unconfirmed(self.binding, self.today, false);
+    }
+
+    fn check_lock_snapshot(&mut self, lock: &Self::Lock) -> Result<()> {
+        ledger::check_snapshot(&lock.session)
+    }
+
+    fn persist_report(
+        &mut self,
+        lock: &Self::Lock,
+        ledger_status: &'static str,
+        report: &mut Value,
+    ) -> Result<()> {
+        ledger::check_snapshot(&lock.session)?;
+        save_daily_ledger(self.binding, ledger_status, report);
+        ledger::check_binding(self.binding)
+    }
+}
+
 pub fn claim(manual: bool) -> Result<Value> {
     let deadline = sdk::now().saturating_add(CHECKIN_BUDGET_MS);
     let initial = session::ensure(false)?;
@@ -707,89 +1047,24 @@ pub fn claim(manual: bool) -> Result<Value> {
     };
 
     // 阶段 2 & 3：阿里云 V2 无痕验证首次可能返回 1000201（要求二次滑块/拼图），
-    // 此时 claim_token 仍有效，须释放账号锁再开一轮租约让前端在同一 SDK 实例里弹出二次挑战。
+    // 或在多轮交互后返回 1000203 / 1000207（claim_token 失效，须在锁内重新 prepare 刷新）。
+    // 发起新一轮人机验证前必须释放账号锁，避免长时间占锁。
     let plan_id = format!("daily_claim:{today}");
     let plan_name = expected_points
         .map(|points| format!("每日积分（+{points} 积分）"))
         .unwrap_or_else(|| "每日积分领取".into());
 
-    for attempt in 0..MAX_CAPTCHA_ATTEMPTS {
-        let wait_for_client = manual || attempt > 0;
-        let captcha_param =
-            match verification::prepare(&plan_id, &plan_name, wait_for_client, deadline) {
-                Ok(param) => param,
-                Err(error) if error.status == Some(428) => {
-                    let _lock = AccountLock::acquire()?;
-                    let current = session::ensure_locked(&_lock)?;
-                    check_identity(&current, &initial)?;
-                    ledger::check_snapshot(&current)?;
-                    let mut report = build_report(
-                        "captcha",
-                        0,
-                        false,
-                        error.message,
-                        Vec::new(),
-                        &settings,
-                        None,
-                    );
-                    save_daily_ledger(&binding, "captcha", &mut report);
-                    ledger::check_binding(&binding)?;
-                    return Ok(report);
-                }
-                Err(error) => return Err(error),
-            };
-
-        let lock = AccountLock::acquire()?;
-        let latest = session::ensure_locked(&lock)?;
-        check_identity(&latest, &initial)?;
-        ledger::check_snapshot(&latest)?;
-        let old = ledger::scoped("dailyCheckin", &binding)?;
-        if old["completed"] == true
-            && old["at"].as_i64().is_some_and(|at| util::day(at) == today)
-            && old["report"].is_object()
-        {
-            let mut report = old["report"].clone();
-            report["alreadyCompleted"] = json!(true);
-            report["success"] = json!(false);
-            report["outcome"] = json!("done");
-            return Ok(report);
-        }
-        match submit_daily_claim(
-            &latest.credential,
-            &binding,
-            &today,
-            &claim_token,
-            &captcha_param,
-            &settings,
-        )? {
-            ClaimSubmit::Done(mut report, ledger_status) => {
-                ledger::check_snapshot(&latest)?;
-                save_daily_ledger(&binding, ledger_status, &mut report);
-                ledger::check_binding(&binding)?;
-                return Ok(report);
-            }
-            ClaimSubmit::CaptchaRetry => {
-                if attempt + 1 < MAX_CAPTCHA_ATTEMPTS && deadline.saturating_sub(sdk::now()) >= 20_000
-                {
-                    drop(lock);
-                    continue;
-                }
-                ledger::check_snapshot(&latest)?;
-                let mut report = build_report(
-                    "captcha",
-                    0,
-                    false,
-                    "人机验证未通过，请重新签到并完成验证".into(),
-                    Vec::new(),
-                    &settings,
-                    None,
-                );
-                save_daily_ledger(&binding, "captcha", &mut report);
-                ledger::check_binding(&binding)?;
-                return Ok(report);
-            }
-        }
-    }
-
-    Err(Error::http(428, "人机验证未通过，请重新签到并完成验证"))
+    let mut runtime = LiveClaimRuntime {
+        initial: &initial,
+        binding: &binding,
+        today: &today,
+        plan_id: &plan_id,
+        plan_name: &plan_name,
+        settings: &settings,
+    };
+    drive_claim_attempts(&mut runtime, manual, deadline, claim_token, &settings)
 }
+
+#[cfg(test)]
+#[path = "checkin_tests.rs"]
+mod tests;

@@ -115,12 +115,13 @@ fn text_code(body: &Value) -> Option<&str> {
     .find(|value| is_safe_code_token(value))
 }
 
-const IMAGE_UPLOAD_FIXED_MESSAGES: [&str; 12] = [
+const IMAGE_UPLOAD_FIXED_MESSAGES: [&str; 13] = [
     "Trae 图片上传失败",
     "Trae 图片上传地址申请失败",
     "Trae 图片直传失败",
     "Trae 图片上传接口未获插件授权",
     "Trae 图片上传目标域名未获插件授权",
+    "Trae 图片上传目标域名解析到受限内网地址，已拦截直连",
     "Trae 图片上传地址无效",
     "Trae 图片上传地址不安全",
     "Trae 图片上传节点缺失",
@@ -129,6 +130,35 @@ const IMAGE_UPLOAD_FIXED_MESSAGES: [&str; 12] = [
     "Trae 图片存储路径无效",
     "Trae 图片上传申请缺少存储信息",
 ];
+
+pub(crate) fn is_safe_host_token(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 || !host.contains('.') || host.contains("..") {
+        return false;
+    }
+    if matches!(bytes[0], b'.' | b'-') || matches!(bytes[bytes.len() - 1], b'.' | b'-') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'-'))
+    {
+        return false;
+    }
+    host.split('.')
+        .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
+}
+
+fn is_safe_host_list(inner: &str) -> bool {
+    let mut count = 0usize;
+    for token in inner.split('、') {
+        count += 1;
+        if count > 3 || !is_safe_host_token(token) {
+            return false;
+        }
+    }
+    count > 0
+}
 
 fn is_valid_http_status_str(http: &str) -> bool {
     http.len() == 3
@@ -187,6 +217,18 @@ fn is_preserved_fallback(message: &str) -> bool {
 fn is_preserved_image_upload_failed(message: &str) -> bool {
     if IMAGE_UPLOAD_FIXED_MESSAGES.contains(&message) {
         return true;
+    }
+    if let Some(inner) = message
+        .strip_prefix("Trae 图片上传目标域名（")
+        .and_then(|rest| rest.strip_suffix("）未获插件授权"))
+    {
+        return is_safe_host_list(inner);
+    }
+    if let Some(inner) = message
+        .strip_prefix("Trae 图片上传目标域名（")
+        .and_then(|rest| rest.strip_suffix("）解析到受限内网地址，已拦截直连"))
+    {
+        return is_safe_host_list(inner);
     }
     if let Some(inner) = message
         .strip_prefix("Trae 图片上传地址申请失败（")
@@ -372,6 +414,15 @@ pub fn upstream(status: u16, body: &Value) -> Error {
             Cow::Borrowed("Trae 图片上传失败")
         };
         (resolved_status, "trae_image_upload_failed", detail)
+    } else if marker == "trae_compaction_required" {
+        // 必须在 status == 413 通用分支之前处理，避免二次 classify 被改写为 trae_input_too_large。
+        (
+            413,
+            "trae_compaction_required",
+            Cow::Borrowed(
+                "Trae v5 上下文触发上游压缩上限（compaction_required），可压缩上下文或改用 -max 模型",
+            ),
+        )
     } else if c == Some(4026) {
         (
             413,
@@ -511,6 +562,15 @@ pub fn upstream_on(channel: &'static str, status: u16, body: &Value) -> Error {
 
 pub fn expired() -> Error {
     upstream(401, &json!({ "code": 1001 }))
+}
+
+#[allow(dead_code)]
+pub(crate) fn compaction_required() -> Error {
+    Error::http(
+        413,
+        "Trae v5 上下文触发上游压缩上限（compaction_required），可压缩上下文或改用 -max 模型",
+    )
+    .with_code("trae_compaction_required")
 }
 
 pub fn classify(status: u16, value: &Value) -> Value {
@@ -840,23 +900,61 @@ mod tests {
         for msg in [
             "Trae 图片上传接口未获插件授权",
             "Trae 图片上传目标域名未获插件授权",
+            "Trae 图片上传目标域名解析到受限内网地址，已拦截直连",
+            "Trae 图片上传目标域名（tos-cn-beijing.ivolces.com）未获插件授权",
+            "Trae 图片上传目标域名（a.volces.com、b.bytetos.com、c.byteimg.com）未获插件授权",
+            "Trae 图片上传目标域名（x.ivolces.com）解析到受限内网地址，已拦截直连",
         ] {
-            assert_eq!(
-                upstream(403, &json!({ "providerCode": "trae_image_upload_failed", "message": msg })).message,
-                msg
+            let built = image_upload_failed(502, msg, None);
+            assert_eq!(built.status, Some(502));
+            assert_eq!(built.message, msg);
+            let again = classify(
+                502,
+                &json!({ "providerCode": "trae_image_upload_failed", "message": built.message }),
             );
+            assert_eq!(again["status"], json!(502));
+            assert_eq!(again["message"], json!(msg));
         }
         for bad in [
             "Bearer secret-token https://tos.example/a?X-Amz-Signature=123",
             "Trae 图片上传地址申请失败（HTTP 403，业务码 Bearer）",
             "Trae 图片直传失败（HTTP 999）",
+            "Trae 图片上传目标域名（a.volces.com/path?sig=1）未获插件授权",
+            "Trae 图片上传目标域名（A.VOLCES.COM）未获插件授权",
+            "Trae 图片上传目标域名（a.com、b.com、c.com、d.com）未获插件授权",
+            "Trae 图片上传目标域名（..evil.com）解析到受限内网地址，已拦截直连",
         ] {
             let sanitized = upstream(
-                403,
+                502,
                 &json!({ "providerCode": "trae_image_upload_failed", "message": bad }),
             );
             assert_eq!(sanitized.code.as_deref(), Some("trae_image_upload_failed"));
             assert_eq!(sanitized.message, "Trae 图片上传失败");
         }
+    }
+
+    #[test]
+    fn compaction_required_preserves_413_code_without_colliding_input_too_large() {
+        let err = compaction_required();
+        assert_eq!(err.status, Some(413));
+        assert_eq!(err.code.as_deref(), Some("trae_compaction_required"));
+        assert!(err.message.contains("compaction_required"));
+
+        // 即使伴随 413 状态码与 too long 文本，二次 classify 仍保留 trae_compaction_required。
+        let up = upstream(
+            413,
+            &json!({ "providerCode": "trae_compaction_required", "message": "input too long" }),
+        );
+        assert_eq!(up.status, Some(413));
+        assert_eq!(up.code.as_deref(), Some("trae_compaction_required"));
+        assert_eq!(up.message, err.message);
+
+        let classified = classify(
+            413,
+            &json!({ "code": "trae_compaction_required", "message": "context length exceeded" }),
+        );
+        assert_eq!(classified["kind"], json!("fatal"));
+        assert_eq!(classified["status"], json!(413));
+        assert_eq!(classified["message"], json!(err.message));
     }
 }

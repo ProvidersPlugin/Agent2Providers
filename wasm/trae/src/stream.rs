@@ -3,13 +3,12 @@
 
 use std::collections::HashSet;
 
-use super::{
-    errors,
-    events::Event,
+use super::{errors, events::Event, util};
+use agent2api_wasm_sdk::{
+    self as sdk, json,
     text_tools::{TextToolCall, TextToolParser},
-    util,
+    Error, Result, Value,
 };
-use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
 pub struct Output {
     id: String,

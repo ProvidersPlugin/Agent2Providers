@@ -12,9 +12,9 @@ use sha2::Digest;
 use super::{
     account,
     chat_channels::{
-        clear_v3_preferred, fetch_session_usage_on, is_v3_preferred, load_shape_mode,
-        prepare_uploaded_images, resolve_v5_attempt, save_shape_mode, try_agent_v3, try_agent_v5,
-        ChannelAttempt, DeviceShapeMode, V5Next,
+        clear_v3_preferred, fetch_session_usage_on, is_request_level_error, is_v3_preferred,
+        load_shape_mode, prepare_uploaded_images, resolve_v5_attempt, save_shape_mode,
+        try_agent_v3, try_agent_v5, ChannelAttempt, DeviceShapeMode, V5Next,
     },
     client, credentials, device, endpoints, errors,
     events::Decoder,
@@ -177,8 +177,9 @@ pub fn forward(mut params: Value) -> Result<()> {
     let uploaded_images =
         prepare_uploaded_images(&prepared, &mut record, &mut renewed, &mut image_upload_cache)?;
 
-    // 1. 首选官方加密 v5 通道（支持纯文本、工具调用与已上传内联图片）；
-    //    仅在请求无法承载（如外链图片）或上游明确返回端点不存在（HTTP 404）时才回退旧通道。
+    // 1. 首选官方加密 v5 通道（支持纯文本、工具调用、已上传内联图片与跨轮会话延续）；
+    //    - 首帧前 403 trae_access_rejected 仅允许受控回退一次 agent_v3（严禁落入 legacy）；
+    //    - 仅在请求无法承载（如外链图片）或上游明确返回端点不存在（HTTP 404）时才回退旧通道。
     let mut v5_pre_error: Option<(Error, bool)> = None;
     if let Some(ref img_map) = uploaded_images {
         let attempt = try_agent_v5(
@@ -186,12 +187,45 @@ pub fn forward(mut params: Value) -> Result<()> {
             &mut renewed,
             &model,
             &shown,
+            &session,
             &routes,
             &prepared,
             img_map,
         )?;
         match resolve_v5_attempt(attempt) {
             V5Next::Return(result) => return result,
+            V5Next::FallbackV3Only(v5_error) => {
+                let v3_route = routes
+                    .iter()
+                    .find(|r| !prepared.has_images() || r.supports_images != Some(false))
+                    .unwrap_or(&routes[0])
+                    .clone();
+                return match try_agent_v3(
+                    &mut record,
+                    &mut renewed,
+                    &model,
+                    &shown,
+                    &session,
+                    &v3_route,
+                    &prepared,
+                    img_map,
+                    false,
+                )? {
+                    ChannelAttempt::Handled(result) => result,
+                    ChannelAttempt::Skipped | ChannelAttempt::EndpointNotFound(_) => Err(v5_error),
+                    ChannelAttempt::PreStreamError { error, .. } => {
+                        if matches!(
+                            error.code.as_deref(),
+                            Some("aborted" | "trae_session_expired")
+                        ) || is_request_level_error(&error)
+                        {
+                            Err(error)
+                        } else {
+                            Err(v5_error)
+                        }
+                    }
+                };
+            }
             V5Next::Fallback(err) => {
                 v5_pre_error = err.map(|error| (error, false));
             }

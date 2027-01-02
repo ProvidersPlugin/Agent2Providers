@@ -2,14 +2,21 @@
 //!
 //! 关键能力：
 //! - 实时透传 `reasoning_delta` / `output_text_delta`（首帧发出后绝不重放）；
-//! - 自动完成 `ToolSearch` 工具发现轮次、`DeferExecuteTool` 解包与裸名工具拒绝提醒续问；
+//! - 自动完成 `ToolSearch` 工具发现轮次、`DeferExecuteTool` 解包（严格白名单校验）与裸名工具拒绝提醒续问；
+//! - 静默过滤占位槽（裸原生 / `DeferExecuteTool` 内层 / 文本解析），纯占位槽回合修正 `finish_reason` 为 `"stop"`，
+//!   同轮含 `ToolSearch` 时补全错误回执防上游 `5300001`；
 //! - 纯推理无正文且无工具调用时同上下文续问（最多 3 次）；
 //! - 仅收到 `progress_notice` 且 90 秒无有效进展时主动报 `400 trae_v5_stall`；
-//! - 流结束前按本轮 `user_message_id` 回填真实提示词缓存命中数。
+//! - `request_completion` 返回 `compaction_required` 时转为 `413 trae_compaction_required`；
+//! - 流结束前按本轮 `user_message_id` 回填真实提示词缓存命中数，并输出跨轮会话快照。
 
 use std::collections::{HashMap, HashSet};
 
-use agent2api_wasm_sdk::{http, json, Error, Result, Value};
+use agent2api_wasm_sdk::{
+    http, json,
+    text_tools::{TextToolCall, TextToolParser},
+    Error, Result, Value,
+};
 
 use super::{
     agent_v3_crypto,
@@ -17,11 +24,12 @@ use super::{
     agent_v3_tools::{declared_call, OfferedTool},
     client, endpoints, errors,
     stream::{apply_session_cache_backfill, zero_cache_read_tokens, SessionCacheUsage},
-    text_tools::{TextToolCall, TextToolParser},
     util,
-    v5::{self, V5ContinuationContext},
+    v5::{self, build_continuation_payload, V5ContinuationContext},
+    v5_session::PendingCall,
     v5_tools::{
-        extract_search_names, map_v5_finish, merge_v5_args, resolve_declared, tool_search_text,
+        extract_search_names, is_defer_execute_name, is_tool_search_name, is_tool_slot_name,
+        map_v5_finish, merge_v5_args, resolve_declared, strip_slot_prefixes, tool_search_text,
         UsageAgg, V5SseDecoder,
     },
 };
@@ -87,10 +95,20 @@ impl V5ContinuationOpener for SdkV5Opener<'_> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct V5SessionSnapshot {
+    pub context_id: String,
+    pub history_ids: Vec<String>,
+    pub pending_calls: Vec<PendingCall>,
+    pub can_continue_user: bool,
+    pub clean_for_session: bool,
+}
+
 struct ToolDeltaSlot {
     id: String,
     name: String,
     pieces: Vec<String>,
+    placeholder: bool,
 }
 
 struct RoundResult {
@@ -101,6 +119,20 @@ struct RoundResult {
     rejected_tools: Vec<String>,
     text_calls: Vec<TextToolCall>,
     truncated_text_call: bool,
+}
+
+struct ResolvedCall {
+    id: String,
+    name: String,
+    args: Value,
+    from_native_defer: bool,
+    upstream_id: String,
+}
+
+enum DeferUnwrap {
+    Valid { name: String, args: Value },
+    Placeholder,
+    Invalid(String),
 }
 
 fn has_at_least_chars(text: &str, min: usize) -> bool {
@@ -150,6 +182,7 @@ pub struct V5Runner<'a, S: StreamSink> {
     continuation: &'a V5ContinuationContext,
     pub started: bool,
     said_text: bool,
+    saw_placeholder_pollution: bool,
     reasoning_buf: String,
     reasoning_chars: usize,
     last_reasoning: String,
@@ -160,6 +193,7 @@ pub struct V5Runner<'a, S: StreamSink> {
     think_retries: usize,
     tool_reject_retries: usize,
     text_search_retries: usize,
+    session_snapshot: V5SessionSnapshot,
 }
 
 impl<'a, S: StreamSink> V5Runner<'a, S> {
@@ -184,6 +218,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             continuation,
             started: false,
             said_text: false,
+            saw_placeholder_pollution: false,
             reasoning_buf: String::new(),
             reasoning_chars: 0,
             last_reasoning: String::new(),
@@ -194,12 +229,149 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             think_retries: 0,
             tool_reject_retries: 0,
             text_search_retries: 0,
+            session_snapshot: V5SessionSnapshot::default(),
         })
+    }
+
+    pub fn with_session_state(mut self, context_id: String, history_ids: Vec<String>) -> Self {
+        self.context_id = context_id;
+        self.history_ids = history_ids;
+        self
+    }
+
+    pub fn session_snapshot(&self) -> &V5SessionSnapshot {
+        &self.session_snapshot
     }
 
     #[cfg(test)]
     pub fn into_sink(self) -> S {
         self.sink
+    }
+
+    fn is_client_declared(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.declared.contains(trimmed)
+            || self
+                .declared
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(trimmed))
+            || self
+                .offered
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(trimmed))
+    }
+
+    fn is_placeholder_slot(&self, name: &str) -> bool {
+        is_tool_slot_name(name)
+            && !self.is_client_declared(name)
+            && !self.is_client_declared(strip_slot_prefixes(name))
+    }
+
+    fn resolve_client_name(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(tool) = resolve_declared(self.offered, trimmed, false) {
+            return Some(tool.name.clone());
+        }
+        if self.declared.contains(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        self.declared
+            .iter()
+            .find(|d| d.eq_ignore_ascii_case(trimmed))
+            .cloned()
+    }
+
+    fn finalize_client_call(&self, raw_name: &str, params: Value) -> Option<(String, Value)> {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty()
+            || is_tool_search_name(trimmed)
+            || is_defer_execute_name(trimmed)
+            || self.is_placeholder_slot(trimmed)
+        {
+            return None;
+        }
+        if let Some(resolved) = self.resolve_client_name(trimmed) {
+            if is_tool_search_name(&resolved)
+                || is_defer_execute_name(&resolved)
+                || self.is_placeholder_slot(&resolved)
+            {
+                return None;
+            }
+            let (final_name, final_args) =
+                declared_call(resolved, params, self.declared, self.offered);
+            if !final_name.is_empty()
+                && !is_tool_search_name(&final_name)
+                && !is_defer_execute_name(&final_name)
+                && !self.is_placeholder_slot(&final_name)
+                && self.resolve_client_name(&final_name).is_some()
+            {
+                return Some((final_name, final_args));
+            }
+            return None;
+        }
+        let (mapped_name, mapped_args) =
+            declared_call(trimmed.to_string(), params, self.declared, self.offered);
+        if mapped_name.is_empty()
+            || is_tool_search_name(&mapped_name)
+            || is_defer_execute_name(&mapped_name)
+            || self.is_placeholder_slot(&mapped_name)
+        {
+            return None;
+        }
+        self.resolve_client_name(&mapped_name)
+            .map(|canonical| (canonical, mapped_args))
+    }
+
+    fn unwrap_defer_execute(&self, args: &Value) -> DeferUnwrap {
+        let map = args.as_object();
+        let tn = map
+            .and_then(|m| {
+                m.get("toolName")
+                    .or_else(|| m.get("tool_name"))
+                    .or_else(|| m.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("")
+            .trim();
+        if tn.is_empty() {
+            return DeferUnwrap::Invalid(String::new());
+        }
+        if self.is_placeholder_slot(tn) {
+            return DeferUnwrap::Placeholder;
+        }
+        if is_tool_search_name(tn) || is_defer_execute_name(tn) {
+            return DeferUnwrap::Invalid(tn.to_string());
+        }
+        let raw_params = map.and_then(|m| {
+            m.get("params")
+                .or_else(|| m.get("arguments"))
+                .or_else(|| m.get("input"))
+                .or_else(|| m.get("args"))
+        });
+        let params = match raw_params {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({ "input": s })),
+            Some(Value::Object(obj)) => Value::Object(obj.clone()),
+            _ => json!({}),
+        };
+        match self.finalize_client_call(tn, params) {
+            Some((name, args)) => DeferUnwrap::Valid { name, args },
+            None => DeferUnwrap::Invalid(tn.to_string()),
+        }
+    }
+
+    fn reset_round_reasoning(&mut self) {
+        self.reasoning_buf.clear();
+        self.reasoning_chars = 0;
+        self.last_reasoning.clear();
     }
 
     fn ensure_head(&mut self) -> Result<()> {
@@ -261,16 +433,16 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
         if incoming.len() > MAX_REASONING_BUFFER {
             return Err(Error::http(502, "Trae v5 思考流超过受控缓冲大小"));
         }
-        let duplicate = (incoming == self.last_reasoning && has_at_least_chars(incoming, 8))
-            || (self.reasoning_chars >= 16
-                && has_at_least_chars(incoming, 16)
+        let duplicate = (incoming == self.last_reasoning && has_at_least_chars(incoming, 64))
+            || (self.reasoning_chars >= 64
+                && has_at_least_chars(incoming, 64)
                 && self.reasoning_buf.ends_with(incoming));
         self.last_reasoning.clear();
         self.last_reasoning.push_str(incoming);
         if duplicate {
             return Ok(String::new());
         }
-        let delta = if self.reasoning_chars >= 16 {
+        let delta = if self.reasoning_chars >= 32 {
             incoming
                 .strip_prefix(self.reasoning_buf.as_str())
                 .unwrap_or(incoming)
@@ -280,31 +452,15 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
         if self.reasoning_buf.len().saturating_add(delta.len()) > MAX_REASONING_BUFFER {
             return Err(Error::http(502, "Trae v5 思考流超过受控缓冲大小"));
         }
-        if self.reasoning_chars < 16 {
-            self.reasoning_chars += delta.chars().take(16 - self.reasoning_chars).count();
+        if self.reasoning_chars < 64 {
+            self.reasoning_chars += delta.chars().take(64 - self.reasoning_chars).count();
         }
         self.reasoning_buf.push_str(delta);
         Ok(delta.to_string())
     }
 
     fn build_continuation_payload(&self, input: Value) -> Value {
-        let mut payload = json!({
-            "context_id": self.context_id,
-            "history_id_list": self.history_ids,
-            "input": input,
-            "turn_context": self.continuation.turn_context,
-            "options": self.continuation.options,
-            "render_state": self.continuation.render_state,
-            "turn": self.continuation.turn,
-            "biz_context": self.continuation.biz_context,
-            "compaction_capabilities": self.continuation.compaction_capabilities,
-            "output_length_recovery_supported": true,
-            "trustlayer_context": {},
-        });
-        if self.continuation.after_compaction {
-            payload["after_compaction"] = json!(true);
-        }
-        payload
+        build_continuation_payload(&self.context_id, &self.history_ids, self.continuation, input)
     }
 
     fn open_user_text_continuation<O: V5ContinuationOpener>(
@@ -351,6 +507,7 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
     {
         let mut reader = initial;
         for _round in 0..MAX_ROUNDS {
+            self.reset_round_reasoning();
             let round = match self.consume_round(&mut reader) {
                 Ok(r) => r,
                 Err(err) => return Err(self.fail_and_close(err)),
@@ -363,64 +520,166 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                 return Err(self.fail_and_close(err));
             }
 
-            let native_parsed: Vec<(String, String, Value)> = round
-                .tool_order
-                .iter()
-                .filter_map(|key| round.tool_slots.get(key))
-                .filter(|slot| !slot.name.is_empty())
-                .map(|slot| (slot.id.clone(), slot.name.clone(), merge_v5_args(&slot.pieces)))
-                .collect();
-            let text_parsed: Vec<(String, String, Value)> = round
-                .text_calls
-                .into_iter()
-                .filter(|call| !call.name.is_empty())
-                .map(|call| (String::new(), call.name, call.arguments))
-                .collect();
+            let mut native_real: Vec<ResolvedCall> = Vec::new();
+            let mut native_searches: Vec<(String, Value)> = Vec::new();
+            let mut undeclared_native: Vec<String> = Vec::new();
+            let mut dropped_native_placeholders: Vec<(String, String)> = Vec::new();
+            let mut dropped_placeholder = false;
 
-            let is_real = |name: &str| {
-                name == "DeferExecuteTool"
-                    || (name != "ToolSearch"
-                        && (self.declared.contains(name)
-                            || self
-                                .offered
-                                .iter()
-                                .any(|t| t.name.eq_ignore_ascii_case(name))
-                            || resolve_declared(self.offered, name, false).is_some()))
-            };
-            let mut real: Vec<&(String, String, Value)> = native_parsed
-                .iter()
-                .filter(|(_, name, _)| is_real(name))
-                .collect();
-            if real.is_empty() {
-                real.extend(text_parsed.iter().filter(|(_, name, _)| is_real(name)));
+            for key in &round.tool_order {
+                let Some(slot) = round.tool_slots.get(key) else {
+                    continue;
+                };
+                if slot.name.is_empty() {
+                    continue;
+                }
+                if slot.placeholder || self.is_placeholder_slot(&slot.name) {
+                    dropped_placeholder = true;
+                    dropped_native_placeholders.push((slot.id.clone(), slot.name.clone()));
+                    continue;
+                }
+                let merged = merge_v5_args(&slot.pieces);
+                if is_tool_search_name(&slot.name) {
+                    native_searches.push((slot.id.clone(), merged));
+                } else if is_defer_execute_name(&slot.name) {
+                    match self.unwrap_defer_execute(&merged) {
+                        DeferUnwrap::Valid { name, args } => {
+                            native_real.push(ResolvedCall {
+                                id: slot.id.clone(),
+                                name,
+                                args,
+                                from_native_defer: true,
+                                upstream_id: slot.id.clone(),
+                            });
+                        }
+                        DeferUnwrap::Placeholder => {
+                            dropped_placeholder = true;
+                            dropped_native_placeholders.push((slot.id.clone(), slot.name.clone()));
+                        }
+                        DeferUnwrap::Invalid(bad) => {
+                            undeclared_native.push(if bad.is_empty() {
+                                slot.name.clone()
+                            } else {
+                                bad
+                            });
+                        }
+                    }
+                } else {
+                    let params = if merged.is_object() {
+                        merged
+                    } else {
+                        json!({})
+                    };
+                    if let Some((name, args)) = self.finalize_client_call(&slot.name, params) {
+                        native_real.push(ResolvedCall {
+                            id: slot.id.clone(),
+                            name,
+                            args,
+                            from_native_defer: false,
+                            upstream_id: slot.id.clone(),
+                        });
+                    } else {
+                        undeclared_native.push(slot.name.clone());
+                    }
+                }
             }
-            let native_searches: Vec<&(String, String, Value)> = native_parsed
-                .iter()
-                .filter(|(_, name, _)| name == "ToolSearch")
-                .collect();
-            let text_searches: Vec<&(String, String, Value)> = text_parsed
-                .iter()
-                .filter(|(_, name, _)| name == "ToolSearch")
-                .collect();
+
+            let mut text_real: Vec<ResolvedCall> = Vec::new();
+            let mut text_searches: Vec<Value> = Vec::new();
+            let mut undeclared_text: Vec<String> = Vec::new();
+
+            for call in round.text_calls {
+                if call.name.is_empty() {
+                    continue;
+                }
+                if self.is_placeholder_slot(&call.name) {
+                    dropped_placeholder = true;
+                    continue;
+                }
+                if is_tool_search_name(&call.name) {
+                    text_searches.push(call.arguments);
+                } else if is_defer_execute_name(&call.name) {
+                    match self.unwrap_defer_execute(&call.arguments) {
+                        DeferUnwrap::Valid { name, args } => {
+                            text_real.push(ResolvedCall {
+                                id: String::new(),
+                                name,
+                                args,
+                                from_native_defer: false,
+                                upstream_id: String::new(),
+                            });
+                        }
+                        DeferUnwrap::Placeholder => {
+                            dropped_placeholder = true;
+                        }
+                        DeferUnwrap::Invalid(bad) => {
+                            undeclared_text.push(if bad.is_empty() { call.name } else { bad });
+                        }
+                    }
+                } else {
+                    let params = if call.arguments.is_object() {
+                        call.arguments
+                    } else {
+                        json!({})
+                    };
+                    if let Some((name, args)) = self.finalize_client_call(&call.name, params) {
+                        text_real.push(ResolvedCall {
+                            id: String::new(),
+                            name,
+                            args,
+                            from_native_defer: false,
+                            upstream_id: String::new(),
+                        });
+                    } else {
+                        undeclared_text.push(call.name);
+                    }
+                }
+            }
+
+            if dropped_placeholder {
+                self.saw_placeholder_pollution = true;
+            }
+
+            let real = if !native_real.is_empty() {
+                native_real
+            } else {
+                text_real
+            };
 
             if round.finish == "tool_calls" && !native_searches.is_empty() && real.is_empty() {
                 if self.context_id.is_empty() {
                     let err = Error::http(502, "Trae v5 工具发现阶段缺少会话上下文，无法继续");
                     return Err(self.fail_and_close(err));
                 }
-                let mut results = Vec::with_capacity(native_searches.len());
-                for (cid, _, args) in native_searches {
-                    let names = extract_search_names(args);
+                let mut results =
+                    Vec::with_capacity(native_searches.len() + dropped_native_placeholders.len());
+                for (cid, args) in native_searches {
+                    let names = extract_search_names(&args);
                     let call_id = if cid.is_empty() {
                         format!("call_{}", self.sink.random_hex(8)?)
                     } else {
-                        cid.clone()
+                        cid
                     };
                     results.push(json!({
                         "tool_call_id": call_id,
                         "tool_name": "ToolSearch",
                         "status": "success",
                         "content": tool_search_text(&names, self.offered),
+                        "is_truncated": false,
+                    }));
+                }
+                // 防上游 5300001：若同轮存在被丢弃的原生占位槽调用，必须补全 error 回执覆盖全部 source calls。
+                for (cid, orig_name) in dropped_native_placeholders {
+                    let call_id = if cid.is_empty() {
+                        format!("call_{}", self.sink.random_hex(8)?)
+                    } else {
+                        cid
+                    };
+                    results.push(json!({
+                        "tool_call_id": call_id,
+                        "tool_name": orig_name,
+                        "status": "error",
+                        "content": "This placeholder slot is not callable.",
                         "is_truncated": false,
                     }));
                 }
@@ -445,8 +704,8 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
                     return Err(self.fail_and_close(err));
                 }
                 let mut requested_names = Vec::new();
-                for (_, _, args) in text_searches {
-                    for name in extract_search_names(args) {
+                for args in text_searches {
+                    for name in extract_search_names(&args) {
                         if !requested_names.iter().any(|existing| existing == &name) {
                             requested_names.push(name);
                         }
@@ -465,33 +724,26 @@ The requested tool definitions are provided above. Now invoke the required tool 
                 continue;
             }
 
-            if round.finish == "tool_calls" && !native_parsed.is_empty() && real.is_empty() {
+            if !undeclared_native.is_empty() && real.is_empty() {
                 let err = Error::http(502, "Trae v5 调用了客户端未声明的工具，已中止本轮");
                 return Err(self.fail_and_close(err));
             }
 
-            if real.is_empty() && !text_parsed.is_empty() {
-                let undeclared: Vec<String> = text_parsed
-                    .iter()
-                    .map(|(_, name, _)| name.clone())
-                    .filter(|name| name != "ToolSearch" && !is_real(name))
-                    .take(3)
-                    .collect();
-                if !undeclared.is_empty() {
-                    if self.tool_reject_retries < MAX_TOOL_REJECT_RETRIES {
-                        let reminder = format!(
-                            "Your previous turn tried to invoke undeclared tool(s) {} via text markup. Only tools declared in this session are available, and every call must go through ToolSearch and DeferExecuteTool rather than raw DSML/XML text.",
-                            undeclared.join(", ")
-                        );
-                        if let Some(next) = self.continue_with_user_text(opener, &reminder)? {
-                            self.tool_reject_retries += 1;
-                            reader = next;
-                            continue;
-                        }
+            if real.is_empty() && !undeclared_text.is_empty() {
+                let undeclared: Vec<String> = undeclared_text.into_iter().take(3).collect();
+                if self.tool_reject_retries < MAX_TOOL_REJECT_RETRIES {
+                    let reminder = format!(
+                        "Your previous turn tried to invoke undeclared tool(s) {} via text markup. Only tools declared in this session are available, and every call must go through ToolSearch and DeferExecuteTool rather than raw DSML/XML text.",
+                        undeclared.join(", ")
+                    );
+                    if let Some(next) = self.continue_with_user_text(opener, &reminder)? {
+                        self.tool_reject_retries += 1;
+                        reader = next;
+                        continue;
                     }
-                    let err = Error::http(502, "Trae v5 调用了客户端未声明的工具，已中止本轮");
-                    return Err(self.fail_and_close(err));
                 }
+                let err = Error::http(502, "Trae v5 调用了客户端未声明的工具，已中止本轮");
+                return Err(self.fail_and_close(err));
             }
 
             if real.is_empty() && round.truncated_text_call {
@@ -499,7 +751,9 @@ The requested tool definitions are provided above. Now invoke the required tool 
                 return Err(self.fail_and_close(err));
             }
 
+            let pure_placeholder_turn = dropped_placeholder && round.rejected_tools.is_empty();
             if real.is_empty()
+                && !pure_placeholder_turn
                 && (!round.rejected_tools.is_empty() || round.finish == "tool_calls")
                 && self.tool_reject_retries < MAX_TOOL_REJECT_RETRIES
             {
@@ -536,54 +790,25 @@ The requested tool definitions are provided above. Now invoke the required tool 
                 }
             }
 
-            let mut out_calls = Vec::new();
-            for (cid, name, args) in real {
-                let (unwrapped_name, unwrapped_args) = if name == "DeferExecuteTool" {
-                    let map = args.as_object();
-                    let tn = map
-                        .and_then(|m| {
-                            m.get("toolName")
-                                .or_else(|| m.get("tool_name"))
-                                .or_else(|| m.get("name"))
-                                .and_then(Value::as_str)
-                        })
-                        .unwrap_or("")
-                        .trim();
-                    let raw_params = map.and_then(|m| {
-                        m.get("params")
-                            .or_else(|| m.get("arguments"))
-                            .or_else(|| m.get("input"))
-                            .or_else(|| m.get("args"))
-                    });
-                    let params = match raw_params {
-                        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-                            .ok()
-                            .filter(Value::is_object)
-                            .unwrap_or_else(|| json!({ "input": s })),
-                        Some(Value::Object(obj)) => Value::Object(obj.clone()),
-                        _ => json!({}),
-                    };
-                    let resolved = resolve_declared(self.offered, tn, false)
-                        .map(|t| t.name.clone())
-                        .unwrap_or_else(|| tn.to_string());
-                    (resolved, params)
+            let all_native_defer = !real.is_empty()
+                && real
+                    .iter()
+                    .all(|call| call.from_native_defer && !call.upstream_id.is_empty());
+            let mut out_calls = Vec::with_capacity(real.len());
+            let mut pending_calls = Vec::new();
+            for call in real {
+                let call_id = if call.id.is_empty() {
+                    format!("call_{}", self.sink.random_hex(8)?)
                 } else {
-                    let resolved = resolve_declared(self.offered, name, false)
-                        .map(|t| t.name.clone())
-                        .unwrap_or_else(|| name.clone());
-                    let params = if args.is_object() { args.clone() } else { json!({}) };
-                    (resolved, params)
+                    call.id
                 };
-                let (final_name, final_args) =
-                    declared_call(unwrapped_name, unwrapped_args, self.declared, self.offered);
-                if !final_name.is_empty() && final_name != "DeferExecuteTool" {
-                    let call_id = if cid.is_empty() {
-                        format!("call_{}", self.sink.random_hex(8)?)
-                    } else {
-                        cid.clone()
-                    };
-                    out_calls.push((call_id, final_name, final_args.to_string()));
+                if all_native_defer {
+                    pending_calls.push(PendingCall {
+                        client_id: call_id.clone(),
+                        upstream_id: call.upstream_id,
+                    });
                 }
+                out_calls.push((call_id, call.name, call.args.to_string()));
             }
 
             if out_calls.is_empty() && !self.said_text {
@@ -620,11 +845,33 @@ The requested tool definitions are provided above. Now invoke the required tool 
 
             let final_reason = if !out_calls.is_empty() && round.finish != "length" {
                 "tool_calls"
+            } else if out_calls.is_empty() && round.finish == "tool_calls" {
+                "stop"
             } else {
                 round.finish
             };
             self.emit_frame(json!({}), Some(final_reason), final_usage)?;
             self.sink.bytes(b"data: [DONE]\n\n")?;
+
+            let can_cache_base = !self.saw_placeholder_pollution
+                && !self.context_id.is_empty()
+                && !self.history_ids.is_empty();
+            let (clean_for_session, saved_pending, can_continue_user) = if !can_cache_base {
+                (false, Vec::new(), false)
+            } else if final_reason == "tool_calls" && !pending_calls.is_empty() {
+                (true, pending_calls, false)
+            } else if final_reason == "stop" && out_calls.is_empty() {
+                (true, Vec::new(), true)
+            } else {
+                (false, Vec::new(), false)
+            };
+            self.session_snapshot = V5SessionSnapshot {
+                context_id: self.context_id.clone(),
+                history_ids: self.history_ids.clone(),
+                pending_calls: saved_pending,
+                can_continue_user,
+                clean_for_session,
+            };
             return Ok(());
         }
 
@@ -667,7 +914,11 @@ The requested tool definitions are provided above. Now invoke the required tool 
                 let parsed: Value = match serde_json::from_str(data_trimmed) {
                     Ok(v) => v,
                     Err(_) if raw_event.eq_ignore_ascii_case("error") => {
-                        return Err(errors::upstream_on("v5", 200, &json!({ "message": data_trimmed })));
+                        return Err(errors::upstream_on(
+                            "v5",
+                            200,
+                            &json!({ "message": data_trimmed }),
+                        ));
                     }
                     Err(_) => continue,
                 };
@@ -731,6 +982,7 @@ The requested tool definitions are provided above. Now invoke the required tool 
                             .unwrap_or("")
                             .trim();
                         if !src.is_empty()
+                            && !runner.is_placeholder_slot(src)
                             && history_mentions_tool_rejected(parsed.pointer("/history/messages"))
                             && !rejected_tools.iter().any(|existing| existing == src)
                         {
@@ -745,7 +997,11 @@ The requested tool definitions are provided above. Now invoke the required tool 
                         {
                             let piece = runner.dedup_reasoning(delta)?;
                             if !piece.is_empty() {
-                                runner.emit_frame(json!({ "reasoning_content": piece }), None, None)?;
+                                runner.emit_frame(
+                                    json!({ "reasoning_content": piece }),
+                                    None,
+                                    None,
+                                )?;
                             }
                         }
                     }
@@ -791,18 +1047,32 @@ The requested tool definitions are provided above. Now invoke the required tool 
                             if tool_slots.len() >= MAX_TOOL_SLOTS {
                                 return Err(Error::http(502, "Trae v5 工具调用数量超过限制"));
                             }
+                            let is_ph = !name.is_empty() && runner.is_placeholder_slot(&name);
                             tool_order.push(key.clone());
                             tool_slots.insert(
                                 key.clone(),
-                                ToolDeltaSlot { id: id.clone(), name: name.clone(), pieces: Vec::new() },
+                                ToolDeltaSlot {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    pieces: Vec::new(),
+                                    placeholder: is_ph,
+                                },
                             );
                         }
                         let slot = tool_slots.get_mut(&key).unwrap();
                         if !name.is_empty() {
                             slot.name = name;
+                            if runner.is_placeholder_slot(&slot.name) {
+                                slot.placeholder = true;
+                                slot.pieces.clear();
+                            }
                         }
                         if !id.is_empty() && slot.id.is_empty() {
                             slot.id = id;
+                        }
+                        if slot.placeholder {
+                            runner.keepalive()?;
+                            continue;
                         }
                         if let Some(delta) = parsed
                             .get("arguments_delta")
@@ -827,11 +1097,13 @@ The requested tool definitions are provided above. Now invoke the required tool 
                         {
                             status = st.to_string();
                         }
-                        let raw_finish = util::text(&parsed, &["finish_reason", "stop_reason"]);
-                        if !raw_finish.is_empty() {
-                            finish = Some(map_v5_finish(&raw_finish));
-                        } else if status.eq_ignore_ascii_case("completed") {
-                            finish = Some("stop");
+                        if !status.eq_ignore_ascii_case("compaction_required") {
+                            let raw_finish = util::text(&parsed, &["finish_reason", "stop_reason"]);
+                            if !raw_finish.is_empty() {
+                                finish = Some(map_v5_finish(&raw_finish));
+                            } else if status.eq_ignore_ascii_case("completed") {
+                                finish = Some("stop");
+                            }
                         }
                         return Ok(true);
                     }
@@ -857,6 +1129,9 @@ The requested tool definitions are provided above. Now invoke the required tool 
         }
 
         let Some(finish) = finish else {
+            if status.eq_ignore_ascii_case("compaction_required") {
+                return Err(errors::compaction_required());
+            }
             if !status.is_empty() && !status.eq_ignore_ascii_case("completed") {
                 let safe_status: String = status
                     .chars()
@@ -899,453 +1174,5 @@ The requested tool definitions are provided above. Now invoke the required tool 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::VecDeque;
-
-    #[derive(Default)]
-    struct MockSink {
-        head_status: Option<u16>,
-        events: Vec<Value>,
-        raw_bytes: Vec<String>,
-        seq: u64,
-    }
-
-    impl StreamSink for MockSink {
-        fn head(&mut self, status: u16) -> Result<()> {
-            assert!(self.head_status.is_none());
-            self.head_status = Some(status);
-            Ok(())
-        }
-        fn event(&mut self, value: &Value) -> Result<()> { self.events.push(value.clone()); Ok(()) }
-        fn bytes(&mut self, data: &[u8]) -> Result<()> { self.raw_bytes.push(String::from_utf8_lossy(data).to_string()); Ok(()) }
-        fn now_ms(&mut self) -> Result<i64> { Ok(1_766_724_000_000) }
-        fn random_hex(&mut self, count: usize) -> Result<String> {
-            self.seq += 1;
-            let s = format!("{:0width$x}", self.seq, width = count * 2);
-            Ok(s[s.len() - count * 2..].to_string())
-        }
-    }
-
-    struct MemReader(VecDeque<Vec<u8>>);
-    impl MemReader {
-        fn from_str(s: &str) -> Self { Self(VecDeque::from([s.as_bytes().to_vec()])) }
-    }
-    impl V5ChunkReader for MemReader {
-        fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> { Ok(self.0.pop_front()) }
-    }
-
-    struct MockOpener {
-        replies: VecDeque<MemReader>,
-        seen: Vec<Value>,
-    }
-    impl V5ContinuationOpener for MockOpener {
-        type Reader = MemReader;
-        fn open(&mut self, payload: &Value) -> Result<Self::Reader> {
-            self.seen.push(payload.clone());
-            self.replies.pop_front().ok_or_else(|| Error::http(502, "no more mock replies"))
-        }
-    }
-
-    fn dummy_ctx() -> V5ContinuationContext {
-        V5ContinuationContext {
-            turn: json!({ "user_message_id": "umid-1", "conversation_id": "conv-1", "agent_run_id": "arun_1" }),
-            turn_context: json!({}),
-            options: json!({ "reasoning_effort_level": "high" }),
-            render_state: json!({}),
-            biz_context: json!({}),
-            compaction_capabilities: json!({}),
-            after_compaction: false,
-        }
-    }
-
-    #[test]
-    fn continuation_payload_carries_after_compaction_when_enabled() {
-        let mut ctx = dummy_ctx();
-        ctx.after_compaction = true;
-        let declared = HashSet::new();
-        let runner = V5Runner::new(
-            MockSink::default(),
-            "deepseek-v4.1-flash-1214-max",
-            "umid-1",
-            &declared,
-            &[],
-            &ctx,
-        )
-        .unwrap();
-        let payload = runner.build_continuation_payload(json!({ "tool_results": [] }));
-        assert_eq!(payload["after_compaction"], json!(true));
-    }
-
-    #[test]
-    fn bridges_tool_search_then_defer_execute_and_backfills_cache_by_umid() {
-        let declared: HashSet<String> = ["bash".to_string()].into_iter().collect();
-        let offered = vec![OfferedTool {
-            name: "bash".into(),
-            description: "run cmd".into(),
-            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
-        }];
-        let ctx = dummy_ctx();
-        let mut runner = V5Runner::new(
-            MockSink::default(),
-            "deepseek-v4.1-flash",
-            "umid-1",
-            &declared,
-            &offered,
-            &ctx,
-        )
-        .unwrap();
-
-        let round1 = concat!(
-            "event: context_config\ndata: {\"context_id\":\"ctx_1\"}\n\n",
-            "event: history\ndata: {\"history\":{\"history_id\":\"h1\"}}\n\n",
-            "event: tool_call_delta\ndata: {\"tool_call_id\":\"ts1\",\"tool_name\":\"ToolSearch\",\"arguments_delta\":\"{\\\"tool_names\\\":[\\\"bash\\\"]}\"}\n\n",
-            "event: token_usage\ndata: {\"prompt_tokens\":2906,\"completion_tokens\":5,\"cache_read_input_tokens\":0}\n\n",
-            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n",
-        );
-        let round2 = concat!(
-            "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc1\",\"tool_name\":\"DeferExecuteTool\",\"arguments_delta\":\"{\\\"toolName\\\":\\\"bash\\\",\\\"params\\\":{\\\"command\\\":\\\"echo \\\"}}\"}\n\n",
-            "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc1\",\"tool_name\":\"DeferExecuteTool\",\"arguments_delta\":\"{\\\"params\\\":{\\\"command\\\":\\\"hi\\\"}}\"}\n\n",
-            "event: token_usage\ndata: {\"prompt_tokens\":3100,\"completion_tokens\":7,\"cache_read_input_tokens\":0}\n\n",
-            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n",
-        );
-
-        let mut opener = MockOpener { replies: VecDeque::from([MemReader::from_str(round2)]), seen: Vec::new() };
-        let mut backfill_ids = Vec::new();
-        runner
-            .run(MemReader::from_str(round1), &mut opener, |sid, input, output| {
-                backfill_ids.push((sid.to_string(), input, output));
-                Some(SessionCacheUsage {
-                    input_tokens: input,
-                    output_tokens: output,
-                    cache_read_tokens: 2816,
-                    cache_write_tokens: None,
-                    credits: Some(0.28),
-                })
-            })
-            .unwrap();
-
-        assert_eq!(opener.seen.len(), 1);
-        assert_eq!(opener.seen[0]["context_id"], json!("ctx_1"));
-        assert_eq!(opener.seen[0]["history_id_list"], json!(["h1"]));
-        assert_eq!(backfill_ids, vec![("umid-1".to_string(), 6006, 12)]);
-
-        let sink = runner.into_sink();
-        assert_eq!(sink.head_status, Some(200));
-        let tc = &sink.events[0]["choices"][0]["delta"]["tool_calls"][0];
-        assert_eq!(tc["function"]["name"], json!("bash"));
-        assert_eq!(
-            serde_json::from_str::<Value>(tc["function"]["arguments"].as_str().unwrap()).unwrap(),
-            json!({ "command": "echo hi" })
-        );
-        let finish_frame = sink.events.last().unwrap();
-        assert_eq!(finish_frame["choices"][0]["finish_reason"], json!("tool_calls"));
-        assert_eq!(finish_frame["usage"]["prompt_tokens_details"]["cached_tokens"], json!(2816));
-        assert_eq!(finish_frame["usage"]["credit"], json!(0.28));
-    }
-
-    #[test]
-    fn continues_reasoning_only_and_bare_tool_rejection_rounds() {
-        let declared: HashSet<String> = ["bash".to_string()].into_iter().collect();
-        let offered = vec![OfferedTool {
-            name: "bash".into(),
-            description: "run".into(),
-            parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
-        }];
-        let ctx = dummy_ctx();
-
-        let mut runner = V5Runner::new(MockSink::default(), "glm-5.3", "umid-2", &declared, &offered, &ctx).unwrap();
-        let r1 = concat!(
-            "event: context_config\ndata: {\"context_id\":\"ctx_t\"}\n\n",
-            "event: history\ndata: {\"history\":{\"history_id\":\"h1\"}}\n\n",
-            "event: reasoning_delta\ndata: {\"delta\":\"thinking...\"}\n\n",
-            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
-        );
-        let r2 = concat!(
-            "event: output_text_delta\ndata: {\"delta\":\"final answer\"}\n\n",
-            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
-        );
-        let mut opener = MockOpener { replies: VecDeque::from([MemReader::from_str(r2)]), seen: Vec::new() };
-        runner.run(MemReader::from_str(r1), &mut opener, |_, _, _| None).unwrap();
-        assert_eq!(opener.seen.len(), 1);
-        assert!(runner.into_sink().events.iter().any(|e| e["choices"][0]["delta"]["content"] == json!("final answer")));
-
-        let mut runner2 = V5Runner::new(MockSink::default(), "glm-5.3", "umid-3", &declared, &offered, &ctx).unwrap();
-        let bad_r1 = concat!(
-            "event: context_config\ndata: {\"context_id\":\"ctx_r\"}\n\n",
-            "event: history\ndata: {\"history\":{\"history_id\":\"h1\",\"source\":\"bash\",\"messages\":\"Tool's name bash is not available in given tool list\"}}\n\n",
-            "event: output_text_delta\ndata: {\"delta\":\"checking\"}\n\n",
-            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n",
-        );
-        let fix_r2 = concat!(
-            "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc9\",\"tool_name\":\"DeferExecuteTool\",\"arguments_delta\":\"{\\\"toolName\\\":\\\"bash\\\",\\\"params\\\":{\\\"command\\\":\\\"ls\\\"}}\"}\n\n",
-            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n",
-        );
-        let mut opener2 = MockOpener { replies: VecDeque::from([MemReader::from_str(fix_r2)]), seen: Vec::new() };
-        runner2.run(MemReader::from_str(bad_r1), &mut opener2, |_, _, _| None).unwrap();
-        assert_eq!(opener2.seen.len(), 1);
-        assert!(runner2.into_sink().events.iter().any(|e| e["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == json!("bash")));
-    }
-
-    #[test]
-    fn reports_non_completed_status_instead_of_generic_cut_stream() {
-        let declared = HashSet::new();
-        let ctx = dummy_ctx();
-        let mut runner = V5Runner::new(MockSink::default(), "deepseek-v4.1-flash", "umid-4", &declared, &[], &ctx).unwrap();
-        let body = "event: context_config\ndata: {\"context_id\":\"ctx_c\"}\n\nevent: request_completion\ndata: {\"status\":\"compaction_required\"}\n\n";
-        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
-        let err = runner.run(MemReader::from_str(body), &mut opener, |_, _, _| None).expect_err("non-completed status must fail");
-        assert_eq!(err.code.as_deref(), Some("trae_v5_incomplete"));
-        assert!(err.message.contains("compaction_required"));
-    }
-
-    #[test]
-    fn recovers_dsml_tool_search_then_dsml_defer_execute_without_leaking_tags() {
-        let declared: HashSet<String> = ["pwsh", "mcp__mem0__mem0_search", "read", "write", "edit"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let offered = vec![
-            OfferedTool {
-                name: "pwsh".into(),
-                description: "Run PowerShell command".into(),
-                parameters: json!({ "type": "object", "properties": { "command": { "type": "string" } } }),
-            },
-            OfferedTool {
-                name: "read".into(),
-                description: "Read file".into(),
-                parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
-            },
-        ];
-        let ctx = dummy_ctx();
-        let mut runner = V5Runner::new(
-            MockSink::default(),
-            "deepseek-v4.1-flash-1214",
-            "umid-dsml-1",
-            &declared,
-            &offered,
-            &ctx,
-        )
-        .unwrap();
-
-        let dsml_search = r#"< | | DSML | | calls> < | | DSML | | invoke name="ToolSearch"> < | | DSML | | parameter name="tool_names" string="false">["pwsh", "mcp__mem0__mem0_search", "read", "write", "edit"]</ | | DSML | | parameter> </ | | DSML | | invoke> </ | | DSML | | calls>"#;
-        let mut round1 = String::from(
-            "event: context_config\ndata: {\"context_id\":\"ctx_dsml\"}\n\n\
-             event: history\ndata: {\"history\":{\"history_id\":\"h_dsml_1\"}}\n\n\
-             event: reasoning_delta\ndata: {\"delta\":\"先查工具\"}\n\n",
-        );
-        for chunk in dsml_search.as_bytes().chunks(11) {
-            let piece = std::str::from_utf8(chunk).unwrap();
-            round1.push_str(&format!(
-                "event: output_text_delta\ndata: {}\n\n",
-                json!({ "delta": piece })
-            ));
-        }
-        round1.push_str(
-            "event: token_usage\ndata: {\"prompt_tokens\":64600,\"completion_tokens\":30}\n\n\
-             event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
-        );
-
-        let dsml_defer = concat!(
-            "<｜｜DSML｜｜ calls>",
-            "<｜｜DSML｜｜ invoke name=\"DeferExecuteTool\">",
-            "<｜｜DSML｜｜ parameter name=\"toolName\" string=\"true\">pwsh</｜｜DSML｜｜ parameter>",
-            "<｜｜DSML｜｜ parameter name=\"params\" string=\"false\">{\"command\":\"git status\"}</｜｜DSML｜｜ parameter>",
-            "</｜｜DSML｜｜ invoke>",
-            "</｜｜DSML｜｜ calls>"
-        );
-        let mut round2 = String::new();
-        let chars: Vec<char> = dsml_defer.chars().collect();
-        for chunk in chars.chunks(7) {
-            let piece: String = chunk.iter().collect();
-            round2.push_str(&format!(
-                "event: output_text_delta\ndata: {}\n\n",
-                json!({ "delta": piece })
-            ));
-        }
-        round2.push_str(
-            "event: token_usage\ndata: {\"prompt_tokens\":65000,\"completion_tokens\":25}\n\n\
-             event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
-        );
-
-        let mut opener = MockOpener {
-            replies: VecDeque::from([MemReader::from_str(&round2)]),
-            seen: Vec::new(),
-        };
-        runner
-            .run(MemReader::from_str(&round1), &mut opener, |_, _, _| None)
-            .unwrap();
-
-        assert_eq!(opener.seen.len(), 1);
-        assert_eq!(opener.seen[0]["context_id"], json!("ctx_dsml"));
-        assert_eq!(opener.seen[0]["history_id_list"], json!(["h_dsml_1"]));
-        let follow_up = opener.seen[0]["input"]["user_message"]["messages"][0]["text_content"]
-            .as_str()
-            .unwrap();
-        assert!(follow_up.contains("[ToolSearch result]"));
-        assert!(follow_up.contains("## pwsh"));
-        assert!(follow_up.contains("## read"));
-
-        let sink = runner.into_sink();
-        let emitted_text: String = sink
-            .events
-            .iter()
-            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
-            .collect();
-        assert_eq!(emitted_text, "", "不应向客户端泄漏任何 DSML 原文");
-
-        let tc = sink
-            .events
-            .iter()
-            .find_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
-            .expect("应产出标准 tool_calls");
-        assert_eq!(tc.len(), 1);
-        assert_eq!(tc[0]["function"]["name"], json!("pwsh"));
-        assert_eq!(
-            serde_json::from_str::<Value>(tc[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
-            json!({ "command": "git status" })
-        );
-        assert_eq!(
-            sink.events.last().unwrap()["choices"][0]["finish_reason"],
-            json!("tool_calls")
-        );
-    }
-
-    #[test]
-    fn recovers_direct_dsml_client_call_and_strips_stray_closers_beside_native_call() {
-        let declared: HashSet<String> = ["read".to_string()].into_iter().collect();
-        let offered = vec![OfferedTool {
-            name: "read".into(),
-            description: "Read file".into(),
-            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
-        }];
-        let ctx = dummy_ctx();
-
-        let mut runner = V5Runner::new(
-            MockSink::default(),
-            "deepseek-v4.1-flash-1214",
-            "umid-dsml-2",
-            &declared,
-            &offered,
-            &ctx,
-        )
-        .unwrap();
-        let direct = format!(
-            "event: output_text_delta\ndata: {}\n\n\
-             event: request_completion\ndata: {{\"status\":\"completed\",\"finish_reason\":\"stop\"}}\n\n",
-            json!({
-                "delta": "先读文件。\n<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"read\"><｜｜DSML｜｜ parameter name=\"path\" string=\"true\">src/lib.rs</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
-            })
-        );
-        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
-        runner
-            .run(MemReader::from_str(&direct), &mut opener, |_, _, _| None)
-            .unwrap();
-        assert!(opener.seen.is_empty());
-        let sink = runner.into_sink();
-        let emitted_text: String = sink
-            .events
-            .iter()
-            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
-            .collect();
-        assert_eq!(emitted_text, "先读文件。\n");
-        let tc = sink
-            .events
-            .iter()
-            .find_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
-            .unwrap();
-        assert_eq!(tc[0]["function"]["name"], json!("read"));
-        assert_eq!(
-            serde_json::from_str::<Value>(tc[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
-            json!({ "path": "src/lib.rs" })
-        );
-
-        let mut runner2 = V5Runner::new(
-            MockSink::default(),
-            "deepseek-v4.1-flash-1214",
-            "umid-dsml-3",
-            &declared,
-            &offered,
-            &ctx,
-        )
-        .unwrap();
-        let stray = concat!(
-            "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc1\",\"tool_name\":\"DeferExecuteTool\",\"arguments_delta\":\"{\\\"toolName\\\":\\\"read\\\",\\\"params\\\":{\\\"path\\\":\\\"a.rs\\\"}}\"}\n\n",
-            "event: output_text_delta\ndata: {\"delta\":\"</｜｜DSML｜｜ calls>\"}\n\n",
-            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n",
-        );
-        let mut opener2 = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
-        runner2
-            .run(MemReader::from_str(stray), &mut opener2, |_, _, _| None)
-            .unwrap();
-        let sink2 = runner2.into_sink();
-        let leaked: String = sink2
-            .events
-            .iter()
-            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
-            .collect();
-        assert_eq!(leaked, "");
-        assert_eq!(
-            sink2.events[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
-            json!("read")
-        );
-    }
-
-    #[test]
-    fn slow_history_frame_refreshes_stall_clock_while_progress_notice_still_stalls() {
-        struct ClockSink {
-            times: VecDeque<i64>,
-            last: i64,
-            events: Vec<Value>,
-            seq: u64,
-        }
-        impl ClockSink {
-            fn new(times: Vec<i64>) -> Self {
-                let first = *times.first().unwrap_or(&0);
-                Self { times: VecDeque::from(times), last: first, events: Vec::new(), seq: 0 }
-            }
-        }
-        impl StreamSink for ClockSink {
-            fn head(&mut self, _status: u16) -> Result<()> { Ok(()) }
-            fn event(&mut self, value: &Value) -> Result<()> { self.events.push(value.clone()); Ok(()) }
-            fn bytes(&mut self, _data: &[u8]) -> Result<()> { Ok(()) }
-            fn now_ms(&mut self) -> Result<i64> {
-                if let Some(t) = self.times.pop_front() {
-                    self.last = t;
-                }
-                Ok(self.last)
-            }
-            fn random_hex(&mut self, count: usize) -> Result<String> {
-                self.seq += 1;
-                let s = format!("{:0width$x}", self.seq, width = count * 2);
-                Ok(s[s.len() - count * 2..].to_string())
-            }
-        }
-
-        let declared = HashSet::new();
-        let ctx = dummy_ctx();
-        let t0 = 1_766_724_000_000_i64;
-        // 1. 超大 history 帧耗时 95 秒到达不应误杀，随后的 output 正常完成。
-        let ok_sink = ClockSink::new(vec![t0, t0, t0 + 95_000, t0 + 96_000, t0 + 96_500]);
-        let mut runner = V5Runner::new(ok_sink, "deepseek-v4.1-flash-1214-max", "u1", &declared, &[], &ctx).unwrap();
-        let body_ok = concat!(
-            "event: history\ndata: {\"history\":{\"history_id\":\"h1\",\"messages\":[{\"role\":\"user\",\"content\":\"long\"}]}}\n\n",
-            "event: output_text_delta\ndata: {\"delta\":\"ok\"}\n\n",
-            "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
-        );
-        let mut opener = MockOpener { replies: VecDeque::new(), seen: Vec::new() };
-        runner.run(MemReader::from_str(body_ok), &mut opener, |_, _, _| None).unwrap();
-
-        // 2. history 到达并刷新时钟后，再持续 95 秒只发 progress_notice 仍应正常判 trae_v5_stall。
-        let stall_sink = ClockSink::new(vec![t0, t0, t0 + 95_000, t0 + 190_000]);
-        let mut runner2 = V5Runner::new(stall_sink, "deepseek-v4.1-flash-1214-max", "u2", &declared, &[], &ctx).unwrap();
-        let body_stall = concat!(
-            "event: history\ndata: {\"history\":{\"history_id\":\"h1\"}}\n\n",
-            "event: progress_notice\ndata: {\"notice\":\"waiting\"}\n\n",
-        );
-        let err = runner2
-            .run(MemReader::from_str(body_stall), &mut opener, |_, _, _| None)
-            .expect_err("history 后持续 95s 仅 progress_notice 应触发 stall");
-        assert_eq!(err.code.as_deref(), Some("trae_v5_stall"));
-    }
-}
+#[path = "v5_stream_tests.rs"]
+mod tests;

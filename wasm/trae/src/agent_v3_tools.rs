@@ -86,7 +86,15 @@ pub fn unwrap_call(name: &str, args: Value, declared: &HashSet<String>) -> (Stri
         _ => return (name.to_string(), json!({})),
     };
     if name != "run_mcp" {
-        return (name.to_string(), Value::Object(obj_args));
+        let resolved = if !declared.contains(name) {
+            name.strip_prefix("client_")
+                .filter(|stripped| declared.contains(*stripped))
+                .map(str::to_string)
+                .unwrap_or_else(|| name.to_string())
+        } else {
+            name.to_string()
+        };
+        return (resolved, Value::Object(obj_args));
     }
     let raw_inner = obj_args
         .get("tool_name")

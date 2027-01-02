@@ -11,6 +11,7 @@ use super::{
     client, credentials, device, endpoints, errors, headers, media, models, payload, refresh,
     stream::{parse_session_usage, session_cache_matches, SessionCacheUsage},
     util, v5,
+    v5_session::{self, SessionFingerprint},
     v5_stream::{HttpChunkReader, SdkV5Opener, V5Runner},
 };
 
@@ -43,6 +44,8 @@ pub enum ChannelAttempt {
 pub enum V5Next {
     /// 已处理或收到 v5 明确失败，直接返回结果，不再回退已被封严的旧通道/v3 通道。
     Return(Result<()>),
+    /// 仅当 v5 首帧前返回 403 `trae_access_rejected` 时，受控回退尝试一次 `agent_v3`（严禁落入 `legacy`）。
+    FallbackV3Only(Error),
     /// 允许进入旧通道兜底（仅 `Skipped` 如外链图片，或 `EndpointNotFound` 如上游无 v5 端点）。
     Fallback(Option<Error>),
 }
@@ -52,14 +55,40 @@ pub fn is_v5_endpoint_not_found(status: u16, body: &Value) -> bool {
     status == 404 && !matches!(errors::code(body), Some(4001 | 4023))
 }
 
-/// 决定 v5 主通道结束后的下一步：除 `Skipped` 与 `EndpointNotFound` 外一律直接透出真实结果。
+/// 决定 v5 主通道结束后的下一步：
+/// - `Skipped` / `EndpointNotFound` 走旧通道兜底；
+/// - 首帧前 `403 trae_access_rejected` 仅允许受控回退一次 `agent_v3`（严禁落入 `legacy`）；
+/// - 其余错误直接透出真实结果。
 pub fn resolve_v5_attempt(attempt: ChannelAttempt) -> V5Next {
     match attempt {
         ChannelAttempt::Handled(result) => V5Next::Return(result),
         ChannelAttempt::Skipped => V5Next::Fallback(None),
         ChannelAttempt::EndpointNotFound(error) => V5Next::Fallback(Some(error)),
+        ChannelAttempt::PreStreamError { error, .. }
+            if error.status == Some(403)
+                && error.code.as_deref() == Some("trae_access_rejected") =>
+        {
+            V5Next::FallbackV3Only(error)
+        }
         ChannelAttempt::PreStreamError { error, .. } => V5Next::Return(Err(error)),
     }
+}
+
+pub fn should_retry_after_compaction(
+    error: &Error,
+    used_after_compaction: bool,
+    force_after_compaction: bool,
+) -> bool {
+    error.code.as_deref() == Some("trae_compaction_required")
+        && !used_after_compaction
+        && !force_after_compaction
+}
+
+pub fn should_fallback_full_on_resume_error(error: &Error) -> bool {
+    !matches!(
+        error.code.as_deref(),
+        Some("aborted" | "trae_session_expired")
+    )
 }
 
 pub fn load_shape_mode(secret: &Value) -> DeviceShapeMode {
@@ -153,6 +182,7 @@ pub fn is_request_level_error(error: &Error) -> bool {
         Some(
             "trae_model_unavailable"
                 | "trae_input_too_large"
+                | "trae_compaction_required"
                 | "trae_content_blocked"
                 | "trae_route_capability"
                 | "trae_v5_stall"
@@ -393,6 +423,7 @@ pub fn try_agent_v5(
     renewed: &mut bool,
     model: &str,
     shown: &str,
+    session: &str,
     routes: &[Route],
     prepared: &payload::Prepared,
     uploaded_images: &HashMap<String, String>,
@@ -423,6 +454,8 @@ pub fn try_agent_v5(
             ));
             continue;
         }
+        let mut tried_session_resume = false;
+        let mut force_after_compaction = false;
         loop {
             let secret = credentials::parse(&record["secret"])?;
             account::unchanged(&record["secret"])?;
@@ -436,17 +469,58 @@ pub fn try_agent_v5(
             let using_shaped = derived.is_some();
             let active_secret = derived.as_ref().unwrap_or(&secret);
 
-            let Some(req) = v5::build_v5_request(prepared, active_secret, &route, uploaded_images)?
-            else {
-                return Ok(ChannelAttempt::Skipped);
+            let resumed = if !tried_session_resume && !force_after_compaction {
+                v5_session::try_resume(session, prepared, active_secret, &route, uploaded_images)?
+            } else {
+                None
             };
-            let v5::V5Request {
+            let (
+                using_session_resume,
                 body,
                 user_message_id,
                 offered,
                 declared,
                 continuation,
-            } = req;
+                initial_context_id,
+                initial_history_ids,
+            ) = if let Some(resumed) = resumed {
+                tried_session_resume = true;
+                (
+                    true,
+                    resumed.body,
+                    resumed.user_message_id,
+                    resumed.offered,
+                    resumed.declared,
+                    resumed.continuation,
+                    resumed.context_id,
+                    resumed.history_ids,
+                )
+            } else {
+                let Some(req) = v5::build_v5_request(
+                    prepared,
+                    active_secret,
+                    &route,
+                    uploaded_images,
+                    force_after_compaction,
+                )?
+                else {
+                    return Ok(ChannelAttempt::Skipped);
+                };
+                (
+                    false,
+                    req.body,
+                    req.user_message_id,
+                    req.offered,
+                    req.declared,
+                    req.continuation,
+                    String::new(),
+                    Vec::new(),
+                )
+            };
+            let used_after_compaction = continuation.after_compaction;
+            let fingerprint =
+                SessionFingerprint::compute(prepared, active_secret, &route, &offered, &declared);
+
             let plain = serde_json::to_vec(&body)
                 .map_err(|_| Error::http(500, "Trae v5 请求体序列化失败"))?;
             drop(body);
@@ -462,62 +536,64 @@ pub fn try_agent_v5(
             .map_err(errors::transport);
             drop(sealed);
 
-            let response = match response {
-                Ok(resp) => resp,
-                Err(error) => {
-                    return Ok(ChannelAttempt::PreStreamError {
-                        request_level: is_request_level_error(&error),
-                        error,
-                    });
-                }
-            };
-
-            let status = response.status;
-            let json_response = response.headers["content-type"]
-                .as_str()
-                .unwrap_or("")
-                .contains("application/json");
             let mut started = false;
-            let result = if status == 404 {
-                let body = client::read(response)
-                    .map(|reply| reply.body)
-                    .unwrap_or(Value::Null);
-                let err = errors::upstream_on("v5", status, &body);
-                if is_v5_endpoint_not_found(status, &body) {
-                    return Ok(ChannelAttempt::EndpointNotFound(err));
+            let mut session_snap = None;
+            let result = match response {
+                Err(error) => Err(error),
+                Ok(response) => {
+                    let status = response.status;
+                    let json_response = response.headers["content-type"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("application/json");
+                    if status == 404 {
+                        let body = client::read(response)
+                            .map(|reply| reply.body)
+                            .unwrap_or(Value::Null);
+                        let err = errors::upstream_on("v5", status, &body);
+                        if !using_session_resume && is_v5_endpoint_not_found(status, &body) {
+                            return Ok(ChannelAttempt::EndpointNotFound(err));
+                        }
+                        Err(err)
+                    } else if !(200..300).contains(&status) || json_response {
+                        match client::read(response) {
+                            Ok(reply) => Err(errors::upstream_on("v5", status, &reply.body)),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        let mut runner = V5Runner::new(
+                            SdkSink,
+                            shown,
+                            &user_message_id,
+                            &declared,
+                            &offered,
+                            &continuation,
+                        )?
+                        .with_session_state(initial_context_id, initial_history_ids);
+                        let mut opener = SdkV5Opener {
+                            secret: active_secret,
+                        };
+                        let res = runner.run(
+                            HttpChunkReader(response),
+                            &mut opener,
+                            |sid, input, output| {
+                                fetch_session_usage_on(
+                                    endpoints::BILLING,
+                                    active_secret,
+                                    route.ide_client,
+                                    sid,
+                                    input,
+                                    output,
+                                )
+                            },
+                        );
+                        started = runner.started;
+                        if res.is_ok() {
+                            session_snap = Some(runner.session_snapshot().clone());
+                        }
+                        res
+                    }
                 }
-                Err(err)
-            } else if !(200..300).contains(&status) || json_response {
-                match client::read(response) {
-                    Ok(reply) => Err(errors::upstream_on("v5", status, &reply.body)),
-                    Err(error) => Err(error),
-                }
-            } else {
-                let mut runner = V5Runner::new(
-                    SdkSink,
-                    shown,
-                    &user_message_id,
-                    &declared,
-                    &offered,
-                    &continuation,
-                )?;
-                let mut opener = SdkV5Opener { secret: active_secret };
-                let res = runner.run(
-                    HttpChunkReader(response),
-                    &mut opener,
-                    |sid, input, output| {
-                        fetch_session_usage_on(
-                            endpoints::BILLING,
-                            active_secret,
-                            route.ide_client,
-                            sid,
-                            input,
-                            output,
-                        )
-                    },
-                );
-                started = runner.started;
-                res
             };
 
             if started {
@@ -526,6 +602,20 @@ pub fn try_agent_v5(
                 }
                 if result.is_ok() {
                     let _ = models::remember(&record["secret"], model, &route);
+                    if let Some(snap) = session_snap.filter(|s| s.clean_for_session) {
+                        let next_state = fingerprint.into_state(
+                            snap.context_id,
+                            snap.history_ids,
+                            continuation,
+                            snap.pending_calls,
+                            snap.can_continue_user,
+                        );
+                        v5_session::save(session, &next_state);
+                    } else {
+                        v5_session::clear(session);
+                    }
+                } else {
+                    v5_session::clear(session);
                 }
                 return Ok(ChannelAttempt::Handled(result));
             }
@@ -536,16 +626,50 @@ pub fn try_agent_v5(
                         save_shape_mode(&secret, "shaped");
                     }
                     let _ = models::remember(&record["secret"], model, &route);
+                    if let Some(snap) = session_snap.filter(|s| s.clean_for_session) {
+                        let next_state = fingerprint.into_state(
+                            snap.context_id,
+                            snap.history_ids,
+                            continuation,
+                            snap.pending_calls,
+                            snap.can_continue_user,
+                        );
+                        v5_session::save(session, &next_state);
+                    } else {
+                        v5_session::clear(session);
+                    }
                     return Ok(ChannelAttempt::Handled(Ok(())));
+                }
+                Err(error)
+                    if using_session_resume && should_fallback_full_on_resume_error(&error) =>
+                {
+                    // 跨轮续接在首帧前失败：清除会话状态并无感回退全量请求。
+                    v5_session::clear(session);
                 }
                 Err(error)
                     if using_shaped && error.code.as_deref() == Some("trae_session_expired") =>
                 {
+                    if using_session_resume {
+                        v5_session::clear(session);
+                    }
                     save_shape_mode(&secret, "rejected");
                 }
                 Err(error) if error.code.as_deref() == Some("trae_session_expired") && !*renewed => {
+                    if using_session_resume {
+                        v5_session::clear(session);
+                    }
                     *record = refresh::ensure(true, Some(&record["secret"]))?;
                     *renewed = true;
+                }
+                // #1232: 未启用 after_compaction 时在首帧前触发 compaction_required，强制带 after_compaction: true 原地重试 1 次。
+                Err(error)
+                    if should_retry_after_compaction(
+                        &error,
+                        used_after_compaction,
+                        force_after_compaction,
+                    ) =>
+                {
+                    force_after_compaction = true;
                 }
                 // 普通 `chat_v3`（约 100k 上限）触发 4026 时，自动补试一次窗口更大的 `solo_agent`（约 168k）。
                 Err(error) if error.upstream_code == Some(4026) && !tried_solo_agent => {
@@ -570,6 +694,9 @@ pub fn try_agent_v5(
                     break;
                 }
                 Err(error) => {
+                    if using_session_resume {
+                        v5_session::clear(session);
+                    }
                     return Ok(ChannelAttempt::PreStreamError {
                         request_level: is_request_level_error(&error),
                         error,
@@ -741,175 +868,5 @@ pub fn try_agent_v3(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_usage_only_retries_5xx_statuses() {
-        for status in [400, 401, 403, 404, 429] {
-            assert!(!should_retry_session_usage_status(status));
-        }
-        for status in [500, 502, 503, 504] {
-            assert!(should_retry_session_usage_status(status));
-        }
-    }
-
-    #[test]
-    fn v3_preference_window_enforces_binding_and_one_hour_ttl() {
-        let now = 1_766_724_000_000_i64;
-        let state = json!({ "binding": "bind-a", "at": now - 10_000 });
-        assert!(is_v3_preferred_at(&state, "bind-a", now));
-        assert!(!is_v3_preferred_at(&state, "bind-b", now));
-        assert!(!is_v3_preferred_at(&state, "bind-a", now + V3_HOLD_MS));
-        assert!(!is_v3_preferred_at(&json!({ "binding": "bind-a", "at": 0 }), "bind-a", now));
-    }
-
-    #[test]
-    fn classifies_request_level_vs_channel_level_errors() {
-        assert!(is_request_level_error(&errors::upstream(200, &json!({ "code": 4001 }))));
-        let too_large = errors::upstream(200, &json!({ "code": 4026 }));
-        assert_eq!(too_large.code.as_deref(), Some("trae_input_too_large"));
-        assert!(is_request_level_error(&too_large));
-        assert!(is_request_level_error(&errors::upstream(400, &json!({ "providerCode": "trae_v5_stall" }))));
-        assert!(is_request_level_error(
-            &Error::http(502, "too large").with_code("trae_v5_event_too_large")
-        ));
-        assert!(is_request_level_error(&errors::upstream(403, &json!({ "providerCode": "trae_content_blocked" }))));
-        assert!(!is_request_level_error(&errors::upstream(500, &json!({ "code": 5900000 }))));
-        assert!(!is_request_level_error(&errors::upstream(200, &json!({ "code": 4011 }))));
-        assert!(!is_request_level_error(&errors::upstream(403, &json!({ "code": 4011, "message": "access_rejected [U002]" }))));
-        assert!(!is_request_level_error(&errors::upstream(200, &json!({ "code": 4008 }))));
-        assert!(!is_request_level_error(&errors::expired()));
-        assert!(!is_request_level_error(&errors::upstream(502, &Value::Null)));
-    }
-
-    #[test]
-    fn orders_solo_agent_first_for_v5_routes() {
-        let make = |f: &str| Route {
-            config_name: "glm-5.3".into(),
-            function: f.into(),
-            model_name: None,
-            max_tokens: None,
-            max_window: None,
-            supports_images: Some(true),
-            reasoning: vec![],
-            ide_client: false,
-        };
-        let ordered = order_v5_routes(&[make("chat_v3"), make("solo_agent"), make("solo_work_lite")]);
-        let names: Vec<&str> = ordered.iter().map(|r| r.function.as_str()).collect();
-        assert_eq!(names, vec!["solo_agent", "chat_v3", "solo_work_lite"]);
-
-        let with_tools = order_v5_routes_for(&[make("chat_v3")], true);
-        let tool_names: Vec<&str> = with_tools.iter().map(|r| r.function.as_str()).collect();
-        assert_eq!(tool_names, vec!["solo_agent", "chat_v3"]);
-    }
-
-    #[test]
-    fn v5_endpoint_not_found_distinguishes_http_404_from_route_codes() {
-        assert!(is_v5_endpoint_not_found(404, &Value::Null));
-        assert!(is_v5_endpoint_not_found(404, &json!({ "message": "not found" })));
-        assert!(!is_v5_endpoint_not_found(404, &json!({ "code": 4001 })));
-        assert!(!is_v5_endpoint_not_found(404, &json!({ "code": 4023 })));
-        assert!(!is_v5_endpoint_not_found(500, &json!({ "code": 5900000 })));
-        assert!(!is_v5_endpoint_not_found(403, &json!({ "code": 4011 })));
-    }
-
-    #[test]
-    fn v5_only_falls_back_on_skipped_or_endpoint_not_found() {
-        assert!(matches!(resolve_v5_attempt(ChannelAttempt::Handled(Ok(()))), V5Next::Return(Ok(()))));
-        assert!(matches!(resolve_v5_attempt(ChannelAttempt::Skipped), V5Next::Fallback(None)));
-        match resolve_v5_attempt(ChannelAttempt::EndpointNotFound(errors::upstream(404, &Value::Null))) {
-            V5Next::Fallback(Some(err)) => assert_eq!(err.status, Some(404)),
-            _ => panic!("expected Fallback(Some(404))"),
-        }
-        let cases = [
-            (errors::upstream(500, &json!({ "code": 5900000 })), Some(500), Some(5900000), None),
-            (errors::upstream(403, &json!({ "code": 4011, "message": "access_rejected [U002]" })), Some(403), Some(4011), Some("trae_access_rejected")),
-            (errors::transport(Error::http(502, "connect")), Some(502), None, Some("trae_transport")),
-            (errors::transport(Error::http(504, "timeout").with_code("timeout")), Some(504), None, Some("timeout")),
-            (Error::http(502, "interrupted").with_code("trae_missing_terminal"), Some(502), None, Some("trae_missing_terminal")),
-            (errors::upstream(200, &json!({ "code": 4026 })), Some(413), Some(4026), Some("trae_input_too_large")),
-        ];
-        for (input, status, upstream_code, code) in cases {
-            match resolve_v5_attempt(ChannelAttempt::PreStreamError { error: input, request_level: false }) {
-                V5Next::Return(Err(err)) => {
-                    assert_eq!(err.status, status);
-                    if upstream_code.is_some() {
-                        assert_eq!(err.upstream_code, upstream_code);
-                    }
-                    if code.is_some() {
-                        assert_eq!(err.code.as_deref(), code);
-                    }
-                }
-                _ => panic!("expected Return(Err) without fallback"),
-            }
-        }
-    }
-
-    #[test]
-    fn inline_image_upload_errors_never_fallback_to_legacy() {
-        let aborted = Error::http(499, "cancel").with_code("aborted");
-        assert_eq!(decide_upload_error(&aborted, true, false, false), UploadErrorAction::ReturnError);
-        let upload_4011 = errors::upload_apply_failed(403, &json!({ "code": 4011 }));
-        assert_eq!(decide_upload_error(&upload_4011, true, false, false), UploadErrorAction::ReturnError);
-        let timed_out = Error::http(504, "timeout").with_code("timeout");
-        assert_eq!(decide_upload_error(&timed_out, false, false, false), UploadErrorAction::ReturnError);
-
-        let expired = errors::expired();
-        assert_eq!(decide_upload_error(&expired, true, false, false), UploadErrorAction::FallbackShape);
-        assert_eq!(decide_upload_error(&expired, true, true, false), UploadErrorAction::RefreshToken);
-        assert_eq!(decide_upload_error(&expired, false, false, false), UploadErrorAction::RefreshToken);
-        assert_eq!(decide_upload_error(&expired, false, false, true), UploadErrorAction::ReturnError);
-        let device_20401 = errors::upload_apply_failed(403, &json!({ "code": 20401 }));
-        assert_eq!(decide_upload_error(&device_20401, true, false, false), UploadErrorAction::FallbackShape);
-        assert_eq!(decide_upload_error(&device_20401, false, false, false), UploadErrorAction::ReturnError);
-
-        // 上传失败直接返回 Err 且不将 cache 写成 Some(None)。
-        let mut record = json!({ "secret": { "uid": "u1" } });
-        let mut renewed = false;
-        let mut cache = None;
-        let err = run_image_upload_loop(
-            &mut record,
-            &mut renewed,
-            &[],
-            &mut cache,
-            |secret, _| Ok((secret.clone(), None)),
-            |_, _| Err(errors::upload_apply_failed(403, &json!({ "code": 4011 }))),
-            |_| panic!("must not save rejected"),
-            |_| panic!("must not refresh"),
-        )
-        .unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("trae_image_upload_failed"));
-        assert_eq!(err.upstream_code, Some(4011));
-        assert!(cache.is_none());
-
-        // 旧派生形态触发会话过期时先回退原设备形态重传一次，成功即不再刷令牌。
-        let mut rejected = false;
-        let mut calls = 0usize;
-        let res = run_image_upload_loop(
-            &mut record,
-            &mut renewed,
-            &[],
-            &mut cache,
-            |secret, shape_fallback_used| {
-                let derived = (!shape_fallback_used).then(|| json!({ "derived": true }));
-                Ok((secret.clone(), derived))
-            },
-            |active, _| {
-                calls += 1;
-                if active["derived"] == json!(true) {
-                    Err(errors::expired())
-                } else {
-                    Ok(HashMap::from([("h1".to_string(), "img_1".to_string())]))
-                }
-            },
-            |_| rejected = true,
-            |_| panic!("must not refresh after shape fallback succeeds"),
-        )
-        .expect("fallback retry succeeds");
-        assert!(rejected);
-        assert_eq!(calls, 2);
-        assert!(!renewed);
-        assert_eq!(res.unwrap().get("h1").map(String::as_str), Some("img_1"));
-    }
-}
+#[path = "chat_channels_tests.rs"]
+mod tests;

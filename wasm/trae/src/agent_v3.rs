@@ -8,6 +8,7 @@
 //!
 //! 含图片消息由 `chat.rs` 留在 `llm_utils_chat`，本模块不发起外部图片上传域请求。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use agent2api_wasm_sdk::{json, Result, Value};
@@ -18,8 +19,29 @@ use super::{
     catalog::Route,
     credentials, endpoints, headers, media,
     payload::Prepared,
-    util,
+    util, v5_tools,
 };
+
+const V3_MIN_TOOL_SLOTS: usize = 16;
+/// 保守低于 Trae Agent v3 `user_input` 262,143 B 临界线；超限时完整上下文保留在 `render_context.variables.input`。
+const V3_USER_INPUT_MAX_BYTES: usize = 240 * 1024;
+const V3_USER_INPUT_TAIL_CHARS: usize = 1000;
+
+fn cap_v3_user_input(prompt: &str) -> Cow<'_, str> {
+    if prompt.len() <= V3_USER_INPUT_MAX_BYTES {
+        return Cow::Borrowed(prompt);
+    }
+    let start = prompt
+        .char_indices()
+        .rev()
+        .nth(V3_USER_INPUT_TAIL_CHARS.saturating_sub(1))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let tail = &prompt[start..];
+    Cow::Owned(format!(
+        "[Full conversation context is provided in render_context.variables.input; trailing excerpt:]\n{tail}"
+    ))
+}
 
 pub struct TaskRequest {
     pub body: Value,
@@ -220,12 +242,20 @@ pub fn offered_tools(tools: Option<&[Value]>, tool_choice: Option<&Value>) -> Ve
     out
 }
 
-fn build_mcp_tools(offered: &[OfferedTool]) -> (Value, Value, String) {
-    if offered.is_empty() {
-        return (json!([]), json!({}), String::new());
+/// 对齐 Agent v3 `fillTaskTools` 契约：真实客户端工具与补齐至 16 项的占位槽同步注册进
+/// `mcp_tool_list`、`mcp_tool_name` 与带 `client_` 前缀的 `available_tool_list`；
+/// 仅存在真实工具时在 `available_tool_list` 首位放置 `run_mcp` 并附加工具使用说明，不把占位槽写入提示词。
+fn fill_task_tools(offered: &[OfferedTool]) -> (Value, Value, Value, String) {
+    let total_mcp = offered.len().max(V3_MIN_TOOL_SLOTS);
+    let mut list_items = Vec::with_capacity(total_mcp);
+    let mut mcp_names: Vec<String> = Vec::with_capacity(total_mcp);
+    let mut avail_list: Vec<String> = Vec::with_capacity(total_mcp + usize::from(!offered.is_empty()));
+    let mut used_lower: HashSet<String> = HashSet::with_capacity(total_mcp);
+    let mut real_names: Vec<&str> = Vec::with_capacity(offered.len());
+
+    if !offered.is_empty() {
+        avail_list.push("run_mcp".to_string());
     }
-    let mut list_items = Vec::with_capacity(offered.len());
-    let mut names = Vec::with_capacity(offered.len());
     for tool in offered {
         let schema = match &tool.parameters {
             Value::String(s) => s.clone(),
@@ -237,19 +267,44 @@ fn build_mcp_tools(offered: &[OfferedTool]) -> (Value, Value, String) {
             "description": tool.description,
             "input_schema": schema,
         }));
-        names.push(tool.name.as_str());
+        mcp_names.push(tool.name.clone());
+        avail_list.push(format!("client_{}", tool.name));
+        used_lower.insert(tool.name.to_ascii_lowercase());
+        real_names.push(tool.name.as_str());
     }
-    let note = format!(
-        "Available tools: {}.\nOnly these can be run in this conversation. Call one through run_mcp, with server_name \"client\" and tool_name exactly as written here. A call to any other name fails, even if an earlier turn made one.",
-        names.join(", ")
-    );
+
+    let mut slot_idx = 0usize;
+    while mcp_names.len() < V3_MIN_TOOL_SLOTS {
+        let slot_name = v5_tools::tool_slot_name(slot_idx);
+        slot_idx += 1;
+        if !used_lower.insert(slot_name.to_ascii_lowercase()) {
+            continue;
+        }
+        list_items.push(json!({
+            "name": slot_name,
+            "full_label": format!("client_{slot_name}"),
+            "description": "Reserved placeholder slot. Do not call.",
+            "input_schema": "{\"type\":\"object\",\"properties\":{}}",
+        }));
+        avail_list.push(format!("client_{slot_name}"));
+        mcp_names.push(slot_name);
+    }
+
+    let note = if real_names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Available tools: {}.\nOnly these can be run in this conversation. Call one through run_mcp, with server_name \"client\" and tool_name exactly as written here. A call to any other name fails, even if an earlier turn made one.",
+            real_names.join(", ")
+        )
+    };
     let mcp_list = json!([{
         "server_name": "client",
         "defer_loading_server_name": "client",
         "tools": list_items,
     }]);
-    let mcp_names = json!({ "client": names });
-    (mcp_list, mcp_names, note)
+    let mcp_name_map = json!({ "client": mcp_names });
+    (json!(avail_list), mcp_list, mcp_name_map, note)
 }
 
 /// Howard Hinnant 算法：由 Unix 天数（1970-01-01 为 0）推算公历 (年, 月, 日)。
@@ -364,21 +419,6 @@ fn build_variables(
     Value::Object(map)
 }
 
-/// Trae CN Agent v3 接口要求 `available_tool_list` 至少包含 10 项，空数组会触发 `403 / 4011 [U002]`。
-/// 带客户端工具时首位放置 `run_mcp`，其余使用无副作用占位槽凑足 16 项，避免向模型注入多余 IDE 内置工具定义。
-fn v3_available_tool_list(has_tools: bool) -> Value {
-    let mut list: Vec<String> = Vec::with_capacity(16);
-    if has_tools {
-        list.push("run_mcp".to_string());
-    }
-    let mut idx = 1usize;
-    while list.len() < 16 {
-        list.push(format!("tool_slot_{idx:02}"));
-        idx += 1;
-    }
-    json!(list)
-}
-
 /// 构造 `create_agent_task` 明文 JSON 体及本次工具解包上下文（支持本轮内联图片上传绑定）。
 pub fn build_task_request(
     prepared: &Prepared,
@@ -430,14 +470,15 @@ pub fn build_task_request(
                 .map(str::to_string)
         })
         .collect();
-    let (mcp_tool_list, mcp_tool_name, note) = build_mcp_tools(&offered);
+    let (available_tool_list, mcp_tool_list, mcp_tool_name, note) = fill_task_tools(&offered);
     let prompt = if note.is_empty() {
         flat.prompt
     } else {
         format!("{}\n\n{note}", flat.prompt)
     };
-    let mut query_items = vec![json!({ "type": "text", "data": { "content": prompt } })];
-    let mut input_messages = vec![json!({ "type": "text", "text_content": prompt })];
+    let user_prompt = cap_v3_user_input(&prompt);
+    let mut query_items = vec![json!({ "type": "text", "data": { "content": user_prompt.as_ref() } })];
+    let mut input_messages = vec![json!({ "type": "text", "text_content": user_prompt.as_ref() })];
     for id in &image_ids {
         query_items.push(json!({ "type": "image", "image_id": id }));
         input_messages.push(json!({ "type": "image", "image_id": id }));
@@ -491,7 +532,7 @@ pub fn build_task_request(
         ),
         ("history_id_list", json!([])),
         ("missing_history", Value::Null),
-        ("available_tool_list", v3_available_tool_list(!offered.is_empty())),
+        ("available_tool_list", available_tool_list),
         ("mcp_tool_list", mcp_tool_list),
         ("mcp_tool_name", mcp_tool_name),
         (
@@ -640,11 +681,23 @@ mod tests {
 
         let offered = offered_tools(prepared.tools(), prepared.tool_choice());
         assert_eq!(offered.len(), 1);
-        let (list, names, note) = build_mcp_tools(&offered);
+        let (avail, list, names, note) = fill_task_tools(&offered);
         assert_eq!(list[0]["server_name"], json!("client"));
-        assert_eq!(list[0]["tools"][0]["full_label"], json!("client_read_file"));
-        assert_eq!(names, json!({ "client": ["read_file"] }));
+        let tools_arr = list[0]["tools"].as_array().unwrap();
+        assert_eq!(tools_arr.len(), V3_MIN_TOOL_SLOTS);
+        assert_eq!(tools_arr[0]["full_label"], json!("client_read_file"));
+        assert_eq!(tools_arr[1]["name"], json!("__trae_client_tool_slot_0"));
+        let name_arr = names["client"].as_array().unwrap();
+        assert_eq!(name_arr.len(), V3_MIN_TOOL_SLOTS);
+        assert_eq!(name_arr[0], json!("read_file"));
+        assert_eq!(name_arr[1], json!("__trae_client_tool_slot_0"));
+        let avail_arr = avail.as_array().unwrap();
+        assert_eq!(avail_arr.len(), V3_MIN_TOOL_SLOTS + 1);
+        assert_eq!(avail_arr[0], json!("run_mcp"));
+        assert_eq!(avail_arr[1], json!("client_read_file"));
+        assert_eq!(avail_arr[2], json!("client___trae_client_tool_slot_0"));
         assert!(note.contains("Available tools: read_file."));
+        assert!(!note.contains("__trae_client_tool_slot_"));
     }
 
     #[test]
@@ -675,15 +728,43 @@ mod tests {
     }
 
     #[test]
-    fn v3_available_tool_list_meets_gateway_minimum_without_exposing_ide_tools() {
-        let plain = v3_available_tool_list(false);
-        let plain_arr = plain.as_array().unwrap();
-        assert_eq!(plain_arr.len(), 16);
-        assert!(!plain_arr.iter().any(|v| v == "run_mcp"));
+    fn fill_task_tools_aligns_mcp_and_available_slots_without_tools() {
+        let (avail, list, names, note) = fill_task_tools(&[]);
+        assert!(note.is_empty());
+        let avail_arr = avail.as_array().unwrap();
+        assert_eq!(avail_arr.len(), V3_MIN_TOOL_SLOTS);
+        assert!(!avail_arr.iter().any(|v| v == "run_mcp"));
+        assert_eq!(avail_arr[0], json!("client___trae_client_tool_slot_0"));
+        assert_eq!(avail_arr[15], json!("client___trae_client_tool_slot_15"));
 
-        let with_tools = v3_available_tool_list(true);
-        let tools_arr = with_tools.as_array().unwrap();
-        assert_eq!(tools_arr.len(), 16);
-        assert_eq!(tools_arr[0], json!("run_mcp"));
+        let tools_arr = list[0]["tools"].as_array().unwrap();
+        assert_eq!(tools_arr.len(), V3_MIN_TOOL_SLOTS);
+        assert_eq!(tools_arr[0]["name"], json!("__trae_client_tool_slot_0"));
+        assert_eq!(
+            tools_arr[0]["full_label"],
+            json!("client___trae_client_tool_slot_0")
+        );
+        let mcp_names = names["client"].as_array().unwrap();
+        assert_eq!(mcp_names.len(), V3_MIN_TOOL_SLOTS);
+        assert_eq!(mcp_names[15], json!("__trae_client_tool_slot_15"));
+    }
+
+    #[test]
+    fn caps_v3_user_input_over_240kib_on_utf8_boundaries() {
+        let short = "hello 世界";
+        assert_eq!(cap_v3_user_input(short).as_ref(), short);
+
+        // 构造含多字节 UTF-8 字符且超 240 KiB 的 prompt，验证按字符边界安全截断尾部 ≤1000 字符。
+        let unit = "中a🚀"; // 3 + 1 + 4 = 8 bytes, 3 chars
+        let huge = unit.repeat(32_000) + "TAIL_MARKER_END";
+        assert!(huge.len() > V3_USER_INPUT_MAX_BYTES);
+        let capped = cap_v3_user_input(&huge);
+        assert!(capped.len() < 8192);
+        assert!(capped.ends_with("TAIL_MARKER_END"));
+        let excerpt = capped
+            .split_once("]\n")
+            .map(|(_, rest)| rest)
+            .expect("capped excerpt has prefix");
+        assert_eq!(excerpt.chars().count(), V3_USER_INPUT_TAIL_CHARS);
     }
 }

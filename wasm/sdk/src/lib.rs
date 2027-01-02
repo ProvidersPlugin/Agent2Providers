@@ -21,6 +21,7 @@ pub mod state;
 pub mod tasks;
 pub mod text_tools;
 pub mod text_tools_parse;
+pub mod text_tools_xml;
 pub mod thinking;
 pub mod tool_bridge;
 pub mod cookie_login;

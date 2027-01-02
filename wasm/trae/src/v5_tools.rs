@@ -105,11 +105,55 @@ impl V5SseDecoder {
     }
 }
 
+pub(crate) const TOOL_SLOT_PREFIX: &str = "__trae_client_tool_slot_";
+
 fn norm_name(s: &str) -> String {
     s.chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
         .map(|ch| ch.to_ascii_lowercase())
         .collect()
+}
+
+pub(crate) fn is_tool_search_name(name: &str) -> bool {
+    norm_name(name) == "toolsearch"
+}
+
+pub(crate) fn is_defer_execute_name(name: &str) -> bool {
+    norm_name(name) == "deferexecutetool"
+}
+
+pub(crate) fn tool_slot_name(idx: usize) -> String {
+    format!("{TOOL_SLOT_PREFIX}{idx}")
+}
+
+/// 循环剥离 `mcp__<server>__`、`client.`、`client_` 前缀，返回去前缀后的工具名。
+pub(crate) fn strip_slot_prefixes(name: &str) -> &str {
+    let mut s = name.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("mcp__") {
+            if let Some(rel) = s[5..].find("__").filter(|&r| r > 0) {
+                s = &s[5 + rel + 2..];
+                continue;
+            }
+        }
+        if lower.starts_with("client.") || lower.starts_with("client_") {
+            s = &s[7..];
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+/// 严格识别网关最小工具数占位槽：支持 `__trae_client_tool_slot_<digits>` 与历史 `tool_slot_<digits>`，
+/// 自动剥离嵌套 `mcp__...__` / `client.` / `client_` 前缀并大小写不敏感匹配。
+pub(crate) fn is_tool_slot_name(name: &str) -> bool {
+    let lower = strip_slot_prefixes(name).to_ascii_lowercase();
+    let digits = lower
+        .strip_prefix(TOOL_SLOT_PREFIX)
+        .or_else(|| lower.strip_prefix("tool_slot_"));
+    digits.is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub fn resolve_declared<'a>(
@@ -192,15 +236,47 @@ pub fn tool_search_text(names: &[String], offered: &[OfferedTool]) -> String {
 pub fn extract_search_names(args: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for key in ["tool_names", "names"] {
-        if let Some(arr) = args.get(key).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    out.push(s.to_string());
+        match args.get(key) {
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push(s.to_string());
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
                 }
             }
-            if !out.is_empty() {
-                return out;
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(Value::Array(arr)) => {
+                            for item in arr {
+                                if let Some(s) =
+                                    item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    out.push(s.to_string());
+                                }
+                            }
+                        }
+                        Ok(Value::String(s)) => {
+                            let s = s.trim();
+                            if !s.is_empty() {
+                                out.push(s.to_string());
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
             }
+            _ => {}
         }
     }
     for key in ["tool_name", "query"] {
@@ -449,5 +525,72 @@ mod tests {
         assert_eq!(out["completion_tokens"], json!(105));
         assert_eq!(out["total_tokens"], json!(7020));
         assert_eq!(out["cache_read_input_tokens"], json!(5504));
+    }
+
+    #[test]
+    fn extracts_search_names_from_json_string_arrays_and_single_strings() {
+        assert_eq!(
+            extract_search_names(&json!({ "tool_names": "[\"exec_command\", \"read_file\"]" })),
+            vec!["exec_command", "read_file"]
+        );
+        assert_eq!(
+            extract_search_names(&json!({ "names": "[\"bash\"]" })),
+            vec!["bash"]
+        );
+        assert_eq!(
+            extract_search_names(&json!({ "tool_names": "exec_command" })),
+            vec!["exec_command"]
+        );
+        assert_eq!(
+            extract_search_names(&json!({ "tool_names": "[]" })),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_search_names(&json!({ "tool_names": "[]", "query": "grep" })),
+            vec!["grep"]
+        );
+    }
+
+    #[test]
+    fn recognizes_meta_tools_and_placeholder_slots_with_nested_prefixes() {
+        for name in ["ToolSearch", "tool_search", "tool-search", "TOOL_SEARCH"] {
+            assert!(is_tool_search_name(name));
+            assert!(!is_defer_execute_name(name));
+        }
+        for name in [
+            "DeferExecuteTool",
+            "defer_execute_tool",
+            "defer-execute-tool",
+            "DEFER_EXECUTE_TOOL",
+        ] {
+            assert!(is_defer_execute_name(name));
+            assert!(!is_tool_search_name(name));
+        }
+        assert_eq!(tool_slot_name(0), "__trae_client_tool_slot_0");
+        assert_eq!(tool_slot_name(13), "__trae_client_tool_slot_13");
+
+        for slot in [
+            "__trae_client_tool_slot_0",
+            "__TRAE_CLIENT_TOOL_SLOT_15",
+            "client___trae_client_tool_slot_3",
+            "client.__trae_client_tool_slot_4",
+            "mcp__client____trae_client_tool_slot_5",
+            "mcp__srv__client_tool_slot_01",
+            "tool_slot_01",
+            "  client.tool_slot_16  ",
+        ] {
+            assert!(is_tool_slot_name(slot), "{slot} should match placeholder slot");
+        }
+        for non_slot in [
+            "__trae_client_tool_slot_",
+            "__trae_client_tool_slot_1a",
+            "tool_slot_",
+            "tool_slot_foo",
+            "my_tool_slot_1",
+            "read_file",
+            "ToolSearch",
+        ] {
+            assert!(!is_tool_slot_name(non_slot), "{non_slot} must not match placeholder slot");
+        }
     }
 }

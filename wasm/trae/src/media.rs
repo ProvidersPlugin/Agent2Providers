@@ -451,27 +451,54 @@ fn unwrap_upload_envelope(body: &Value) -> &Value {
     body
 }
 
-fn first_upload_host(value: Option<&Value>) -> Option<String> {
-    match value? {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        Value::Array(items) => items.iter().find_map(|item| match item {
-            Value::String(s) => {
-                let trimmed = s.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            }
-            Value::Object(map) => ["host", "url", "upload_host", "domain"]
-                .iter()
-                .find_map(|key| map.get(*key).and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            _ => None,
-        }),
-        _ => None,
+fn push_host_candidate(out: &mut Vec<String>, seen: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return;
     }
+    let lowered = trimmed.trim_end_matches('/').to_ascii_lowercase();
+    let key = lowered.strip_prefix("https://").unwrap_or(&lowered).to_string();
+    if !key.is_empty() && !seen.contains(&key) {
+        seen.push(key);
+        out.push(trimmed.to_string());
+    }
+}
+
+fn extract_host_from_map(map: &serde_json::Map<String, Value>) -> Option<&str> {
+    ["host", "url", "upload_host", "domain"]
+        .iter()
+        .find_map(|key| map.get(*key).and_then(Value::as_str))
+}
+
+fn collect_upload_hosts(value: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    let Some(value) = value else {
+        return out;
+    };
+    match value {
+        Value::String(s) => push_host_candidate(&mut out, &mut seen, s),
+        Value::Object(map) => {
+            if let Some(s) = extract_host_from_map(map) {
+                push_host_candidate(&mut out, &mut seen, s);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::String(s) => push_host_candidate(&mut out, &mut seen, s),
+                    Value::Object(map) => {
+                        if let Some(s) = extract_host_from_map(map) {
+                            push_host_candidate(&mut out, &mut seen, s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn find_override_id(value: &Value) -> Option<String> {
@@ -499,12 +526,28 @@ fn find_override_id(value: &Value) -> Option<String> {
     }
 }
 
+fn is_full_http_url(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+        || trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+}
+
 fn build_put_url(host_raw: &str, store_uri: &str) -> Result<String> {
     let uri = store_uri.trim();
     if uri.is_empty() || uri.bytes().any(|b| b.is_ascii_control()) {
         return Err(errors::image_upload_failed(502, "Trae 图片上传地址无效", None));
     }
-    if uri.starts_with("https://") {
+    if uri
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         let parsed = url::Url::parse(uri)
             .map_err(|_| errors::image_upload_failed(502, "Trae 图片上传地址无效", None))?;
         if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
@@ -512,11 +555,22 @@ fn build_put_url(host_raw: &str, store_uri: &str) -> Result<String> {
         }
         return Ok(uri.to_string());
     }
+    if uri
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        return Err(errors::image_upload_failed(502, "Trae 图片上传仅支持 HTTPS 节点", None));
+    }
     let trimmed_host = host_raw.trim().trim_end_matches('/');
     if trimmed_host.is_empty() || trimmed_host.bytes().any(|b| b.is_ascii_control()) {
         return Err(errors::image_upload_failed(502, "Trae 图片上传节点缺失", None));
     }
-    let base = if trimmed_host.starts_with("https://") {
+    let base = if trimmed_host
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         trimmed_host.to_string()
     } else if trimmed_host.contains("://") {
         return Err(errors::image_upload_failed(502, "Trae 图片上传仅支持 HTTPS 节点", None));
@@ -542,11 +596,64 @@ fn build_put_url(host_raw: &str, store_uri: &str) -> Result<String> {
     Ok(format!("{base}/{clean_uri}"))
 }
 
+fn resolve_put_urls(hosts: &[String], store_uri: &str) -> Result<Vec<String>> {
+    let uri = store_uri.trim();
+    if is_full_http_url(uri) || hosts.is_empty() {
+        return build_put_url("", uri).map(|url| vec![url]);
+    }
+    let mut urls = Vec::with_capacity(hosts.len());
+    let mut first_err = None;
+    for host in hosts {
+        match build_put_url(host, uri) {
+            Ok(url) => {
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if !urls.is_empty() {
+        Ok(urls)
+    } else {
+        Err(first_err
+            .unwrap_or_else(|| errors::image_upload_failed(502, "Trae 图片上传节点缺失", None)))
+    }
+}
+
+fn extract_safe_host(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    errors::is_safe_host_token(&host).then_some(host)
+}
+
+fn is_private_ip_forbidden(err: &Error) -> bool {
+    err.code.as_deref() == Some("forbidden")
+        && (err.message.contains("解析到本机") || err.message.contains("私网"))
+}
+
+fn format_host_summary(hosts: &[String]) -> Option<String> {
+    let mut unique: Vec<&str> = Vec::new();
+    for host in hosts {
+        if errors::is_safe_host_token(host) && !unique.contains(&host.as_str()) {
+            unique.push(host.as_str());
+            if unique.len() >= 3 {
+                break;
+            }
+        }
+    }
+    (!unique.is_empty()).then(|| unique.join("、"))
+}
+
 fn map_upload_apply_transport(err: Error) -> Error {
     match err.code.as_deref() {
         Some("aborted" | "timeout") => errors::transport(err),
         Some("forbidden") => {
-            errors::image_upload_failed(403, "Trae 图片上传接口未获插件授权", None)
+            errors::image_upload_failed(502, "Trae 图片上传接口未获插件授权", None)
         }
         _ => errors::image_upload_failed(502, "Trae 图片上传地址申请失败", None),
     }
@@ -573,11 +680,23 @@ fn map_upload_apply_response(status: u16, body: &Value) -> Error {
     errors::upload_apply_failed(status, body)
 }
 
-fn map_upload_put_transport(err: Error) -> Error {
+fn map_upload_put_transport(err: Error, host: Option<&str>) -> Error {
     match err.code.as_deref() {
         Some("aborted" | "timeout") => errors::transport(err),
         Some("forbidden") => {
-            errors::image_upload_failed(403, "Trae 图片上传目标域名未获插件授权", None)
+            let safe_host = host.filter(|h| errors::is_safe_host_token(h));
+            let msg = if is_private_ip_forbidden(&err) {
+                match safe_host {
+                    Some(h) => format!("Trae 图片上传目标域名（{h}）解析到受限内网地址，已拦截直连"),
+                    None => "Trae 图片上传目标域名解析到受限内网地址，已拦截直连".to_string(),
+                }
+            } else {
+                match safe_host {
+                    Some(h) => format!("Trae 图片上传目标域名（{h}）未获插件授权"),
+                    None => "Trae 图片上传目标域名未获插件授权".to_string(),
+                }
+            };
+            errors::image_upload_failed(502, msg, None)
         }
         _ => errors::image_upload_failed(502, "Trae 图片直传失败", None),
     }
@@ -590,6 +709,64 @@ fn map_upload_put_status(put_status: u16) -> Error {
         "Trae 图片直传失败".to_string()
     };
     errors::image_upload_failed(502, message, None)
+}
+
+fn upload_put_with_fallback<F>(put_urls: &[String], mut send_put: F) -> Result<()>
+where
+    F: FnMut(&str) -> Result<u16>,
+{
+    let mut origin_forbidden_hosts: Vec<String> = Vec::new();
+    let mut private_forbidden_hosts: Vec<String> = Vec::new();
+    let mut last_http_error: Option<Error> = None;
+    let mut last_error: Option<Error> = None;
+
+    for put_url in put_urls {
+        match send_put(put_url) {
+            Ok(status) if (200..300).contains(&status) => return Ok(()),
+            Ok(status) => {
+                last_http_error = Some(map_upload_put_status(status));
+            }
+            Err(err) if err.code.as_deref() == Some("aborted") => {
+                return Err(errors::transport(err));
+            }
+            Err(err) => {
+                let host = extract_safe_host(put_url);
+                if err.code.as_deref() == Some("forbidden") {
+                    if is_private_ip_forbidden(&err) {
+                        if let Some(ref h) = host {
+                            if !private_forbidden_hosts.contains(h) {
+                                private_forbidden_hosts.push(h.clone());
+                            }
+                        }
+                    } else if let Some(ref h) = host {
+                        if !origin_forbidden_hosts.contains(h) {
+                            origin_forbidden_hosts.push(h.clone());
+                        }
+                    }
+                }
+                last_error = Some(map_upload_put_transport(err, host.as_deref()));
+            }
+        }
+    }
+
+    if let Some(http_err) = last_http_error {
+        return Err(http_err);
+    }
+    if let Some(summary) = format_host_summary(&origin_forbidden_hosts) {
+        return Err(errors::image_upload_failed(
+            502,
+            format!("Trae 图片上传目标域名（{summary}）未获插件授权"),
+            None,
+        ));
+    }
+    if let Some(summary) = format_host_summary(&private_forbidden_hosts) {
+        return Err(errors::image_upload_failed(
+            502,
+            format!("Trae 图片上传目标域名（{summary}）解析到受限内网地址，已拦截直连"),
+            None,
+        ));
+    }
+    Err(last_error.unwrap_or_else(|| errors::image_upload_failed(502, "Trae 图片直传失败", None)))
 }
 
 fn post_upload_api(secret: &Value, path: &str, body: &Value, timeout_ms: u64) -> Result<Value> {
@@ -629,12 +806,11 @@ fn upload_one(secret: &Value, image: &InlineImage) -> Result<String> {
     if override_id.is_empty() {
         override_id = find_override_id(info).unwrap_or_default();
     }
-    let host = first_upload_host(
+    let hosts = collect_upload_hosts(
         info.get("upload_hosts")
             .or_else(|| info.get("uploadHosts")),
-    )
-    .unwrap_or_default();
-    let put_url = build_put_url(&host, &store_uri)?;
+    );
+    let put_urls = resolve_put_urls(&hosts, &store_uri)?;
 
     // 存储直传仅带本次签发的存储凭证与 CRC32，绝不发送用户账号令牌。
     let mut put_headers = serde_json::Map::with_capacity(3);
@@ -643,20 +819,20 @@ fn upload_one(secret: &Value, image: &InlineImage) -> Result<String> {
     }
     put_headers.insert("Content-CRC32".to_string(), Value::String(crc32_hex(&image.data)));
     put_headers.insert("Content-Type".to_string(), Value::String(image.mime.to_string()));
+    let put_headers = Value::Object(put_headers);
 
-    let put_resp = http::open_raw_timeout(
-        "PUT",
-        &put_url,
-        Value::Object(put_headers),
-        Some(&image.data),
-        UPLOAD_PUT_TIMEOUT_MS,
-    )
-    .map_err(map_upload_put_transport)?;
-    let put_status = put_resp.status;
-    drop(put_resp);
-    if !(200..300).contains(&put_status) {
-        return Err(map_upload_put_status(put_status));
-    }
+    upload_put_with_fallback(&put_urls, |put_url| {
+        let put_resp = http::open_raw_timeout(
+            "PUT",
+            put_url,
+            put_headers.clone(),
+            Some(&image.data),
+            UPLOAD_PUT_TIMEOUT_MS,
+        )?;
+        let put_status = put_resp.status;
+        drop(put_resp);
+        Ok(put_status)
+    })?;
 
     // 提交确认非致命：PUT 已落盘时，commit 失败不撤销已成功上传的图片。
     if !session_key.is_empty() {
@@ -716,140 +892,5 @@ pub fn upload_images(secret: &Value, images: &[InlineImage]) -> Result<HashMap<S
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-
-    #[test]
-    fn crc32_matches_ieee_802_3_standard_vector() {
-        assert_eq!(crc32_hex(b"123456789"), "cbf43926");
-        assert_eq!(crc32_hex(b""), "00000000");
-    }
-
-    #[test]
-    fn flattens_only_active_turn_images_and_marks_unuploadable_links() {
-        let messages = vec![
-            json!({ "role": "system", "content": "You are helpful." }),
-            json!({
-                "role": "user",
-                "content": [
-                    { "type": "text", "text": "older turn" },
-                    { "type": "image_url", "image_url": { "url": PNG_1X1 } }
-                ]
-            }),
-            json!({ "role": "assistant", "content": "seen older" }),
-            json!({
-                "role": "user",
-                "content": [
-                    { "type": "text", "text": "current screenshot" },
-                    { "type": "image_url", "image_url": { "url": PNG_1X1 } }
-                ]
-            }),
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{ "id": "tc1", "function_call": { "name": "read", "arguments": "{}" } }]
-            }),
-            json!({ "role": "tool", "tool_call_id": "tc1", "content": "ok" }),
-        ];
-
-        let flat = flatten_messages(&messages, true).expect("flatten ok");
-        assert_eq!(flat.system, "You are helpful.");
-        assert!(!flat.has_unuploadable);
-        // 旧轮图片不上传，保留历史占位；最新连续 user 段的图片在工具结果续轮中仍被保留上传。
-        assert_eq!(flat.images.len(), 1);
-        assert_eq!(flat.images[0].mime, "image/png");
-        assert_eq!(flat.images[0].ext, "png");
-        assert!(flat.prompt.contains(OLD_IMAGE_PLACEHOLDER));
-        assert!(flat.prompt.contains("[Image #1]"));
-
-        // 外链图片在最新一轮出现时必须标记 has_unuploadable，绝不静默丢图。
-        let with_link = vec![json!({
-            "role": "user",
-            "content": [
-                { "type": "text", "text": "look" },
-                { "type": "image_url", "image_url": { "url": "https://example.com/a.png" } }
-            ]
-        })];
-        let link_flat = flatten_messages(&with_link, true).expect("flatten link");
-        assert!(link_flat.has_unuploadable);
-        assert!(link_flat.images.is_empty());
-    }
-
-    #[test]
-    fn build_put_url_validates_https_and_rejects_traversal() {
-        assert_eq!(
-            build_put_url("tos-cn-beijing.volces.com", "tos-cn-i-abc/img.png").unwrap(),
-            "https://tos-cn-beijing.volces.com/tos-cn-i-abc/img.png"
-        );
-        assert_eq!(
-            build_put_url("https://tos-d-x-hl.snssdk.com/", "/a/b.jpg").unwrap(),
-            "https://tos-d-x-hl.snssdk.com/a/b.jpg"
-        );
-        assert!(build_put_url("http://insecure.example.com", "a.png").is_err());
-        assert!(build_put_url("tos-cn-beijing.volces.com", "../secret").is_err());
-        let bad = build_put_url("user:pass@tos-cn-beijing.volces.com", "a.png").unwrap_err();
-        assert_eq!(bad.code.as_deref(), Some("trae_image_upload_failed"));
-    }
-
-    #[test]
-    fn maps_apply_and_put_upload_errors_by_stage() {
-        // 阶段 1 传输：保留 aborted / timeout，forbidden 提示接口未授权。
-        assert_eq!(
-            map_upload_apply_transport(Error::http(499, "cancel").with_code("aborted"))
-                .code
-                .as_deref(),
-            Some("aborted")
-        );
-        assert_eq!(
-            map_upload_apply_transport(Error::http(504, "timeout").with_code("timeout"))
-                .code
-                .as_deref(),
-            Some("timeout")
-        );
-        let apply_forbidden =
-            map_upload_apply_transport(Error::http(403, "denied").with_code("forbidden"));
-        assert_eq!(apply_forbidden.status, Some(403));
-        assert_eq!(apply_forbidden.code.as_deref(), Some("trae_image_upload_failed"));
-        assert_eq!(apply_forbidden.message, "Trae 图片上传接口未获插件授权");
-
-        // 阶段 1 响应：保留 trae_session_expired，403/4011 等转为 trae_image_upload_failed。
-        assert_eq!(
-            map_upload_apply_response(401, &json!({ "code": 1001 }))
-                .code
-                .as_deref(),
-            Some("trae_session_expired")
-        );
-        let apply_4011 = map_upload_apply_response(
-            403,
-            &json!({ "code": 4011, "message": "access_rejected Bearer tok" }),
-        );
-        assert_eq!(apply_4011.status, Some(403));
-        assert_eq!(apply_4011.code.as_deref(), Some("trae_image_upload_failed"));
-        assert_eq!(apply_4011.upstream_code, Some(4011));
-        assert_eq!(apply_4011.message, "Trae 图片上传地址申请失败（HTTP 403，业务码 4011）");
-
-        let read_html = map_upload_apply_read_error(403, errors::upstream(403, &Value::Null));
-        assert_eq!(read_html.status, Some(403));
-        assert_eq!(read_html.code.as_deref(), Some("trae_image_upload_failed"));
-        assert_eq!(read_html.message, "Trae 图片上传地址申请失败（HTTP 403）");
-
-        // 阶段 2 直传：forbidden 明确提示目标域名未授权，timeout 保留，非 2xx 带 HTTP 码。
-        let put_forbidden =
-            map_upload_put_transport(Error::http(403, "denied").with_code("forbidden"));
-        assert_eq!(put_forbidden.status, Some(403));
-        assert_eq!(put_forbidden.code.as_deref(), Some("trae_image_upload_failed"));
-        assert_eq!(put_forbidden.message, "Trae 图片上传目标域名未获插件授权");
-        assert_eq!(
-            map_upload_put_transport(Error::http(504, "slow").with_code("timeout"))
-                .code
-                .as_deref(),
-            Some("timeout")
-        );
-        let put_503 = map_upload_put_status(503);
-        assert_eq!(put_503.status, Some(502));
-        assert_eq!(put_503.code.as_deref(), Some("trae_image_upload_failed"));
-        assert_eq!(put_503.message, "Trae 图片直传失败（HTTP 503）");
-    }
-}
+#[path = "media_tests.rs"]
+mod tests;

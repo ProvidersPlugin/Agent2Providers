@@ -40,7 +40,8 @@
     "https://*.bytedanceapi.com",
     "https://*.bytevcloudapi.com",
     "https://*.volcengineapi.com",
-    "https://*.bytegecko.com"
+    "https://*.bytegecko.com",
+    "https://*.bytedancevod.com"
   ],
   "memory_mib": 128,
   "concurrency": 8

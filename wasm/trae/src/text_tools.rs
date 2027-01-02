@@ -15,9 +15,9 @@ use agent2api_wasm_sdk::{Error, Result, Value};
 
 use super::text_tools_parse::{
     attr_value, could_start_known_tag, find_json_object_end, find_tool_call_close,
-    parse_attributes, parse_dsml_invoke_body, parse_dsml_tag, parse_glm_args,
-    parse_tool_call_json, parse_xml_invoke_body, skip_ws, BlockParse, DsmlTagMatch,
-    MAX_XML_HEAD_BYTES,
+    parse_attributes, parse_dsml_invoke_body, parse_dsml_tag, parse_flat_tool_call, parse_glm_args,
+    parse_tool_call_json, parse_tool_use_body, parse_xml_invoke_body, skip_ws, BlockParse,
+    DsmlTagMatch, MAX_XML_HEAD_BYTES,
 };
 
 const MAX_HOLD_BYTES: usize = 4 * 1024 * 1024;
@@ -238,6 +238,25 @@ impl TextToolParser {
             || self.allowed_norm.contains(&norm_name(trimmed))
     }
 
+    /// 把标签里的大小写/下划线变体映射回会话声明的规范工具名，保证下游精确名匹配生效。
+    fn canonical_allowed_name(&self, name: &str) -> Option<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.allowed_exact.contains(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        let norm = norm_name(trimmed);
+        let mut hits: Vec<&String> = self
+            .allowed_exact
+            .iter()
+            .filter(|candidate| norm_name(candidate) == norm)
+            .collect();
+        hits.sort();
+        hits.first().map(|candidate| (*candidate).clone())
+    }
+
     fn is_quoted_after(&self, prefix: &str) -> bool {
         let mut q = self.quote.clone();
         q.advance(prefix);
@@ -278,7 +297,7 @@ impl TextToolParser {
         let mut calls = Vec::new();
         let mut holding_call = false;
 
-        loop {
+        'drain: loop {
             if self.buf.is_empty() {
                 break;
             }
@@ -378,10 +397,17 @@ impl TextToolParser {
             }
 
             // 2) <tool_call> / <toolcall> 及残留闭合标签
-            if let Some(close_len) = ["</tool_call>", "</tool_calls>", "</toolcall>"]
-                .iter()
-                .find(|t| self.buf.starts_with(*t))
-                .map(|t| t.len())
+            if let Some(close_len) = [
+                "</tool_call>",
+                "</tool_calls>",
+                "</toolcall>",
+                "</tool_use>",
+                "</tool_search>",
+                "</defer_execute_tool>",
+            ]
+            .iter()
+            .find(|t| self.buf.starts_with(*t))
+            .map(|t| t.len())
             {
                 self.buf.drain(..close_len);
                 self.after_tag = true;
@@ -458,6 +484,116 @@ impl TextToolParser {
                 break;
             }
 
+            // 2.5) <tool_use name="X">...</tool_use>（Anthropic XML 属性形态）
+            if self.buf.starts_with("<tool_use ") {
+                const PREFIX: &str = "<tool_use ";
+                let Some(head_rel) = self.buf[PREFIX.len()..].find('>') else {
+                    if !end && self.buf.len() <= MAX_XML_HEAD_BYTES {
+                        holding_call = true;
+                        break;
+                    }
+                    let one = self.buf[..1].to_string();
+                    self.buf.drain(..1);
+                    self.emit_visible(&mut text, &one);
+                    continue;
+                };
+                let open_len = PREFIX.len() + head_rel + 1;
+                let attrs = parse_attributes(&self.buf[PREFIX.len()..PREFIX.len() + head_rel]);
+                let raw_name = attr_value(&attrs, "name").map(str::trim).unwrap_or("");
+                if let Some(name) = self.canonical_allowed_name(raw_name) {
+                    match parse_tool_use_body(&self.buf[open_len..], &name, end) {
+                        BlockParse::Wait => {
+                            holding_call = true;
+                            break;
+                        }
+                        BlockParse::Ready { call, consumed } => {
+                            calls.push(call);
+                            self.buf.drain(..open_len + consumed);
+                            self.after_tag = true;
+                            continue;
+                        }
+                        BlockParse::Truncated => {
+                            self.truncated = true;
+                            self.buf.clear();
+                            break;
+                        }
+                    }
+                } else {
+                    // 未声明的工具不转成调用，整块原样作为正文保留，避免半截标签漏出。
+                    if let Some(close_rel) = self.buf.find("</tool_use>") {
+                        let whole_len = close_rel + "</tool_use>".len();
+                        let whole = self.buf[..whole_len].to_string();
+                        self.buf.drain(..whole_len);
+                        self.emit_visible(&mut text, &whole);
+                        continue;
+                    }
+                    if !end {
+                        holding_call = true;
+                        break;
+                    }
+                    let whole = std::mem::take(&mut self.buf);
+                    self.emit_visible(&mut text, &whole);
+                    break;
+                }
+            }
+
+            // 2.6) 下划线扁平标签 <tool_search>{...}</tool_search> / <defer_execute_tool>{...}</defer_execute_tool>
+            const FLAT_TAGS: [(&str, &str, &str); 2] = [
+                ("<tool_search>", "</tool_search>", "ToolSearch"),
+                ("<defer_execute_tool>", "</defer_execute_tool>", "DeferExecuteTool"),
+            ];
+            for (open, close, canonical) in FLAT_TAGS {
+                if !self.buf.starts_with(open) {
+                    continue;
+                }
+                if !self.is_allowed_tool(canonical) {
+                    if let Some(close_rel) = self.buf[open.len()..].find(close) {
+                        let whole_len = open.len() + close_rel + close.len();
+                        let whole = self.buf[..whole_len].to_string();
+                        self.buf.drain(..whole_len);
+                        self.emit_visible(&mut text, &whole);
+                        continue 'drain;
+                    }
+                    if !end {
+                        holding_call = true;
+                        break 'drain;
+                    }
+                    let whole = std::mem::take(&mut self.buf);
+                    self.emit_visible(&mut text, &whole);
+                    break 'drain;
+                }
+                let open_len = open.len();
+                if let Some(close_rel) = self.buf[open_len..].find(close) {
+                    let region = self.buf[open_len..open_len + close_rel].to_string();
+                    if let Some(call) = parse_flat_tool_call(&region, canonical) {
+                        calls.push(call);
+                        self.buf.drain(..open_len + close_rel + close.len());
+                        self.after_tag = true;
+                        continue 'drain;
+                    }
+                    let head_txt = self.buf[..open_len].to_string();
+                    self.buf.drain(..open_len);
+                    self.emit_visible(&mut text, &head_txt);
+                    continue 'drain;
+                }
+                if !end {
+                    holding_call = true;
+                    break 'drain;
+                }
+                let rest = self.buf[open_len..].to_string();
+                if let Some(obj_len) = find_json_object_end(&rest) {
+                    if let Some(call) = parse_flat_tool_call(&rest[..obj_len], canonical) {
+                        calls.push(call);
+                        self.buf.drain(..open_len + obj_len);
+                        self.after_tag = true;
+                        continue 'drain;
+                    }
+                }
+                self.truncated = true;
+                self.buf.clear();
+                break 'drain;
+            }
+
             // 3) Anthropic / XML <function_calls> 与 <invoke name="...">
             if let Some(wrap_len) = [
                 "<function_calls>",
@@ -482,19 +618,24 @@ impl TextToolParser {
                         break;
                     }
                     let rest = &self.buf[next_ws..];
+                    let nested_invoke =
+                        rest.starts_with("<invoke ") || rest.starts_with("<antml:invoke ");
+                    let nested_tool_use = rest.starts_with("<tool_use ");
                     if could_start_known_tag(rest)
-                        && !rest.starts_with("<invoke ")
-                        && !rest.starts_with("<antml:invoke ")
+                        && !nested_invoke
+                        && !nested_tool_use
                         && !end
                     {
                         holding_call = true;
                         break;
                     }
-                    if rest.starts_with("<invoke ") || rest.starts_with("<antml:invoke ") {
+                    if nested_invoke || nested_tool_use {
                         let inv_prefix = if rest.starts_with("<antml:invoke ") {
                             "<antml:invoke ".len()
-                        } else {
+                        } else if rest.starts_with("<invoke ") {
                             "<invoke ".len()
+                        } else {
+                            "<tool_use ".len()
                         };
                         match rest[inv_prefix..].find('>') {
                             None if !end && rest.len() <= MAX_XML_HEAD_BYTES => {

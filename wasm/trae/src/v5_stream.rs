@@ -1292,6 +1292,94 @@ mod tests {
     }
 
     #[test]
+    fn recovers_flat_underscore_tool_search_then_defer_execute_without_leaking_tags() {
+        let declared: HashSet<String> = ["exec_command".to_string()].into_iter().collect();
+        let offered = vec![OfferedTool {
+            name: "exec_command".into(),
+            description: "Run command".into(),
+            parameters: json!({ "type": "object", "properties": { "cmd": { "type": "string" } } }),
+        }];
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(
+            MockSink::default(),
+            "deepseek-v4.1-flash-1214",
+            "umid-flat-1",
+            &declared,
+            &offered,
+            &ctx,
+        )
+        .unwrap();
+
+        let flat_search = "<tool_search>\n{\"tool_names\":[\"exec_command\"]}\n</tool_search>";
+        let mut round1 = String::from(
+            "event: context_config\ndata: {\"context_id\":\"ctx_flat\"}\n\n\
+             event: history\ndata: {\"history\":{\"history_id\":\"h_flat_1\"}}\n\n",
+        );
+        for chunk in flat_search.as_bytes().chunks(5) {
+            let piece = std::str::from_utf8(chunk).unwrap();
+            round1.push_str(&format!(
+                "event: output_text_delta\ndata: {}\n\n",
+                json!({ "delta": piece })
+            ));
+        }
+        round1.push_str(
+            "event: token_usage\ndata: {\"prompt_tokens\":1000,\"completion_tokens\":20}\n\n\
+             event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+
+        let flat_defer = "<defer_execute_tool>{\"toolName\":\"exec_command\",\"params\":{\"cmd\":\"git status\"}}</defer_execute_tool>";
+        let mut round2 = String::new();
+        for chunk in flat_defer.as_bytes().chunks(6) {
+            let piece = std::str::from_utf8(chunk).unwrap();
+            round2.push_str(&format!(
+                "event: output_text_delta\ndata: {}\n\n",
+                json!({ "delta": piece })
+            ));
+        }
+        round2.push_str(
+            "event: token_usage\ndata: {\"prompt_tokens\":1100,\"completion_tokens\":15}\n\n\
+             event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n",
+        );
+
+        let mut opener = MockOpener {
+            replies: VecDeque::from([MemReader::from_str(&round2)]),
+            seen: Vec::new(),
+        };
+        runner.run(MemReader::from_str(&round1), &mut opener, |_, _, _| None).unwrap();
+
+        assert_eq!(opener.seen.len(), 1);
+        let follow_up = opener.seen[0]["input"]["user_message"]["messages"][0]["text_content"]
+            .as_str()
+            .unwrap();
+        assert!(follow_up.contains("[ToolSearch result]"));
+        assert!(follow_up.contains("## exec_command"));
+
+        let sink = runner.into_sink();
+        let emitted_text: String = sink
+            .events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(emitted_text, "", "不应向客户端泄漏任何文本标签");
+
+        let tc = sink
+            .events
+            .iter()
+            .find_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+            .expect("应产出标准 tool_calls");
+        assert_eq!(tc.len(), 1);
+        assert_eq!(tc[0]["function"]["name"], json!("exec_command"));
+        assert_eq!(
+            serde_json::from_str::<Value>(tc[0]["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({ "cmd": "git status" })
+        );
+        assert_eq!(
+            sink.events.last().unwrap()["choices"][0]["finish_reason"],
+            json!("tool_calls")
+        );
+    }
+
+    #[test]
     fn slow_history_frame_refreshes_stall_clock_while_progress_notice_still_stalls() {
         struct ClockSink {
             times: VecDeque<i64>,

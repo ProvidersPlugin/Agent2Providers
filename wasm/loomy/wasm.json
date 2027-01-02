@@ -6,7 +6,8 @@
     "clock.v1", "random.v1", "state.v1", "catalog.v1", "catalog.accounts.v1",
     "chat.stream.v1", "protocol.convert.v1", "errors.v1", "login.forms.v1",
     "login.sms.v1", "login.interaction.v1", "images.v1", "resources.v1", "resources.fetch-public.v1",
-    "native.helpers.v1", "desktop.credentials.v1"
+    "native.helpers.v1", "desktop.credentials.v1",
+    "verification.account.v1", "verification.claim.v1"
   ],
   "helpers": ["desktop.credentials.loomy.v1"],
   "origins": [

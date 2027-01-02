@@ -18,6 +18,7 @@ mod reasoning;
 mod sign;
 mod sms;
 mod sms_methods;
+mod verification;
 
 use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
@@ -110,6 +111,12 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         {
             sms::verify(&params)
         }
+        "admin.action" if params["action"] == "claim.verification.poll" => {
+            verification::poll(&params["payload"])
+        }
+        "admin.action" if params["action"] == "claim.verification.complete" => {
+            verification::complete(&params["payload"])
+        }
         "account.normalize" => account::normalize(&params),
         "account.view" => account::view(&params["secret"]),
         "account.identity" => Ok(json!(account::identity(&params["secret"]))),
@@ -122,7 +129,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "models.list" => models::list(&params),
         "models.refresh" => models::refresh(&params),
         "usage.query" => balance::query(),
-        "checkin.claim" => checkin::claim(),
+        "checkin.claim" => checkin::claim(params["manual"].as_bool().unwrap_or(false)),
         "claim" => onboarding::claim(params["claim"].as_str().unwrap_or("")),
         "claim.status" => onboarding::status(params["refresh"].as_bool().unwrap_or(false)),
         "conversation" => {

@@ -173,8 +173,8 @@ pub fn stable_secret_for_binding(secret: &Value) -> Value {
     stable
 }
 
-pub fn token_expired(token: &str) -> bool {
-    expiry(token).is_some_and(|at| at <= sdk::now())
+pub fn token_expired_at(token: &str, now_ms: i64, skew_ms: i64) -> bool {
+    expiry(token).is_some_and(|at| now_ms.saturating_add(skew_ms.max(0)) >= at)
 }
 
 fn expiry(token: &str) -> Option<i64> {
@@ -225,6 +225,14 @@ pub fn view(secret: &Value) -> Result<Value> {
                     "refreshToken",
                     "refresh_token",
                 ],
+            )),
+            &strip_bearer(&text(
+                secret,
+                &["zaiCnAccessToken", "zai_cn_access_token"],
+            )),
+            &strip_bearer(&text(
+                secret,
+                &["zaiCnRefreshToken", "zai_cn_refresh_token"],
             )),
         ]
         .iter()
@@ -335,7 +343,7 @@ pub fn normalize(params: &Value) -> Result<Value> {
         if extracted.saw_encrypted {
             return Err(Error::http(
                 400,
-                "凭据中的令牌为 ZCode 本机加密格式（enc:v1），当前环境无法直接明文解析；请在同一台电脑上使用「从 zcode-switch 导入」或先在原电脑导出解密后再导入",
+                "凭据中的令牌为 ZCode 本机加密格式（enc:v1 / enc:v2），当前环境无法直接明文解析；请优先使用网页登录，或在同一台电脑上使用「从 zcode-switch 导入」导入可解密的备份",
             ));
         }
         return Err(Error::http(
@@ -403,6 +411,9 @@ pub fn normalize(params: &Value) -> Result<Value> {
             }
         }
     }
+    if !extracted.oauth_provider.is_empty() {
+        secret["oauthProvider"] = json!(extracted.oauth_provider);
+    }
     if !extracted.oauth_access.is_empty()
         && extracted.oauth_access.len() <= 32 * 1024
         && !extracted.oauth_access.contains(['\r', '\n', '\0'])
@@ -414,6 +425,24 @@ pub fn normalize(params: &Value) -> Result<Value> {
         && !extracted.oauth_refresh.contains(['\r', '\n', '\0'])
     {
         secret["oauthRefreshToken"] = json!(extracted.oauth_refresh);
+    }
+    if !extracted.zai_cn_access.is_empty()
+        && extracted.zai_cn_access.len() <= 32 * 1024
+        && !extracted.zai_cn_access.contains(['\r', '\n', '\0'])
+    {
+        secret["zaiCnAccessToken"] = json!(extracted.zai_cn_access);
+    }
+    if !extracted.zai_cn_refresh.is_empty()
+        && extracted.zai_cn_refresh.len() <= 32 * 1024
+        && !extracted.zai_cn_refresh.contains(['\r', '\n', '\0'])
+    {
+        secret["zaiCnRefreshToken"] = json!(extracted.zai_cn_refresh);
+    }
+    if !extracted.bigmodel_customer_id.is_empty()
+        && extracted.bigmodel_customer_id.len() <= 256
+        && !extracted.bigmodel_customer_id.chars().any(char::is_control)
+    {
+        secret["bigmodelCustomerId"] = json!(extracted.bigmodel_customer_id);
     }
     if !extracted.name.is_empty() {
         secret["name"] = json!(extracted.name);

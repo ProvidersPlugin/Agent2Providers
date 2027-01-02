@@ -12,8 +12,12 @@ const OTHER_FAMILY: &str = "zai";
 pub struct Extracted {
     pub access: String,
     pub jwt: String,
+    pub oauth_provider: String,
     pub oauth_access: String,
     pub oauth_refresh: String,
+    pub zai_cn_access: String,
+    pub zai_cn_refresh: String,
+    pub bigmodel_customer_id: String,
     pub user_id: String,
     pub name: String,
     pub email: String,
@@ -148,6 +152,14 @@ fn has_family_signals(sources: &[&Value], providers: Option<&serde_json::Map<Str
         };
         for (key, value) in map {
             if key.starts_with(&prefix)
+                && value
+                    .as_str()
+                    .is_some_and(|raw| !raw.trim().is_empty())
+            {
+                return true;
+            }
+            if family == FAMILY
+                && (key.starts_with("oauth:zai_cn:") || key == "oauth:linked_bigmodel")
                 && value
                     .as_str()
                     .is_some_and(|raw| !raw.trim().is_empty())
@@ -399,12 +411,23 @@ pub fn extract(root: &Value, remark: &str) -> Result<Extracted> {
         ],
         &mut saw_encrypted,
     );
-    if oauth_access.is_empty() {
-        if let Some(linked) = parse_user_info(&sources, "oauth:linked_bigmodel", &mut saw_encrypted) {
-            let linked_token = strip_bearer(&text(&linked, &["accessToken", "access_token"]));
+    let mut bigmodel_customer_id = first_text(
+        &sources,
+        &["bigmodelCustomerId", "bigmodel_customer_id"],
+        &mut saw_encrypted,
+    );
+    if let Some(linked) = parse_user_info(&sources, "oauth:linked_bigmodel", &mut saw_encrypted) {
+        if oauth_access.is_empty() {
+            let linked_token = clean_secret(
+                &text(&linked, &["accessToken", "access_token"]),
+                &mut saw_encrypted,
+            );
             if !linked_token.is_empty() {
                 oauth_access = linked_token;
             }
+        }
+        if bigmodel_customer_id.is_empty() {
+            bigmodel_customer_id = text(&linked, &["customerId", "customer_id"]);
         }
     }
     let oauth_refresh = first_secret(
@@ -418,10 +441,43 @@ pub fn extract(root: &Value, remark: &str) -> Result<Extracted> {
         ],
         &mut saw_encrypted,
     );
+    let zai_cn_access = first_secret(
+        &sources,
+        &[
+            "zaiCnAccessToken",
+            "zai_cn_access_token",
+            "oauth:zai_cn:access_token",
+        ],
+        &mut saw_encrypted,
+    );
+    let zai_cn_refresh = first_secret(
+        &sources,
+        &[
+            "zaiCnRefreshToken",
+            "zai_cn_refresh_token",
+            "oauth:zai_cn:refresh_token",
+        ],
+        &mut saw_encrypted,
+    );
+    let explicit_oauth_provider = first_text(
+        &sources,
+        &["oauthProvider", "oauth_provider"],
+        &mut saw_encrypted,
+    );
+    let oauth_provider = if matches!(active_provider.as_str(), "zai_cn" | FAMILY) {
+        active_provider.clone()
+    } else if matches!(explicit_oauth_provider.as_str(), "zai_cn" | FAMILY) {
+        explicit_oauth_provider
+    } else if !zai_cn_access.is_empty() {
+        "zai_cn".to_string()
+    } else {
+        String::new()
+    };
 
     if active_provider.is_empty()
         && access.is_empty()
         && oauth_access.is_empty()
+        && zai_cn_access.is_empty()
         && !has_family_signals(&sources, providers, FAMILY)
         && has_family_signals(&sources, providers, OTHER_FAMILY)
     {
@@ -506,8 +562,12 @@ pub fn extract(root: &Value, remark: &str) -> Result<Extracted> {
     Ok(Extracted {
         access,
         jwt,
+        oauth_provider,
         oauth_access,
         oauth_refresh,
+        zai_cn_access,
+        zai_cn_refresh,
+        bigmodel_customer_id,
         user_id,
         name,
         email,

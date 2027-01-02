@@ -392,7 +392,7 @@ pub fn build_task_request(
         return Ok(None);
     }
     let sees = route.supports_images != Some(false);
-    let Some(flat) = media::flatten_messages(prepared.messages(), sees) else {
+    let Some(flat) = media::flatten_messages_for_request(prepared.messages(), sees, route.max_window) else {
         return Ok(None);
     };
     if flat.has_unuploadable {

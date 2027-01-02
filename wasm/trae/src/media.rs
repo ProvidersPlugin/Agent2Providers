@@ -23,6 +23,20 @@ const CACHE_TTL_MS: i64 = 60 * 60 * 1000;
 const CACHE_MAX_ENTRIES: usize = 32;
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_ACTIVE_IMAGES: usize = 24;
+/// 历史 assistant reasoning 带入拍平 prompt 的总预算上限（字节）。
+const MAX_HISTORY_REASONING_BYTES: usize = 512 * 1024;
+/// 基础 prompt 很小时也允许带入的最小 reasoning 预算。
+const MIN_HISTORY_REASONING_BYTES: usize = 32 * 1024;
+/// 单个历史 assistant 轮次最多带入的 reasoning 字节数。
+const MAX_REASONING_TURN_BYTES: usize = 32 * 1024;
+/// 最多带入的历史 assistant 轮次数（安全上限，实际主要由字节预算约束）。
+const MAX_REASONING_TURNS: usize = 64;
+/// 计算上下文余量时给输出、工具规则与模板预留的安全边距。
+const REASONING_BUDGET_MARGIN_BYTES: usize = 64 * 1024;
+/// 剩余预算低于此值时不再带入更早的思考，避免产生无意义的碎片。
+const REASONING_MIN_CHUNK_BYTES: usize = 256;
+const INTERNAL_REASONING_LABEL: &str = "[Assistant internal reasoning - reference only; never repeat this label or text in your reply]";
+const REASONING_TRUNCATION_MARKER: &str = "\n…\n";
 const UPLOAD_META_TIMEOUT_MS: u64 = 15_000;
 const UPLOAD_PUT_TIMEOUT_MS: u64 = 30_000;
 const UPLOAD_COMMIT_TIMEOUT_MS: u64 = 10_000;
@@ -186,6 +200,123 @@ fn role_of(msg: &Value) -> String {
         .to_ascii_lowercase()
 }
 
+/// 读取 assistant 历史思考文本；`reasoning_content` 优先，空值时回退 `reasoning`。
+pub(crate) fn assistant_reasoning(msg: &Value) -> Option<&str> {
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(text) = msg.get(key).and_then(Value::as_str) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// 按基础 prompt 字节数与窗口 token 估算可带入的历史 reasoning 预算。
+fn history_reasoning_budget(base_total_bytes: usize, max_window_tokens: Option<i64>) -> usize {
+    let window_bytes = max_window_tokens
+        .filter(|tokens| *tokens > 0)
+        .map(|tokens| usize::try_from(tokens).unwrap_or(usize::MAX).saturating_mul(2))
+        .unwrap_or(super::v5::MAX_V5_PROMPT_BYTES);
+    let ceiling = super::v5::MAX_V5_PROMPT_BYTES.min(window_bytes);
+    let headroom = ceiling.saturating_sub(base_total_bytes.saturating_add(REASONING_BUDGET_MARGIN_BYTES));
+    let proportional = base_total_bytes / 4;
+    let desired = proportional.max(MIN_HISTORY_REASONING_BYTES);
+    MAX_HISTORY_REASONING_BYTES.min(desired).min(headroom)
+}
+
+fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// 把单条 reasoning 截到 `limit` 字节内：保留头尾，中间用省略标记连接。
+fn truncate_reasoning_text(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    if limit == 0 {
+        return String::new();
+    }
+    if limit <= REASONING_TRUNCATION_MARKER.len() + 2 {
+        return text[..floor_char_boundary(text, limit)].to_string();
+    }
+    let avail = limit - REASONING_TRUNCATION_MARKER.len();
+    let head_end = floor_char_boundary(text, avail / 2);
+    let tail_target = avail - head_end;
+    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_target));
+    let mut out = String::with_capacity(limit);
+    out.push_str(&text[..head_end]);
+    out.push_str(REASONING_TRUNCATION_MARKER);
+    out.push_str(&text[tail_start..]);
+    out
+}
+
+/// 把历史 assistant reasoning 按预算从新到旧填入已渲染好的 assistant block。
+pub(crate) fn apply_history_reasoning(
+    blocks: &mut [String],
+    system: &[String],
+    candidates: Vec<(usize, String)>,
+    max_window_tokens: Option<i64>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let prompt_bytes = blocks.iter().map(String::len).sum::<usize>()
+        + blocks.len().saturating_sub(1) * 2;
+    let system_bytes = system.iter().map(String::len).sum::<usize>()
+        + system.len().saturating_sub(1) * 2;
+    let base_total = prompt_bytes
+        .saturating_add(system_bytes)
+        .saturating_add(if blocks.is_empty() || system.is_empty() { 0 } else { 2 });
+    let mut budget = history_reasoning_budget(base_total, max_window_tokens);
+    let label_cost = INTERNAL_REASONING_LABEL.len() + 2;
+    for (idx, raw) in candidates.into_iter().rev().take(MAX_REASONING_TURNS) {
+        if budget < REASONING_MIN_CHUNK_BYTES || budget <= label_cost {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let allowed = budget
+            .saturating_sub(label_cost)
+            .min(MAX_REASONING_TURN_BYTES);
+        if allowed < REASONING_MIN_CHUNK_BYTES {
+            break;
+        }
+        let text = truncate_reasoning_text(trimmed, allowed).replace(INTERNAL_REASONING_LABEL, "");
+        if text.trim().is_empty() {
+            break;
+        }
+        let cost = label_cost + text.len();
+        let mut out = String::with_capacity(cost + blocks[idx].len() + 1);
+        out.push_str(INTERNAL_REASONING_LABEL);
+        out.push('\n');
+        out.push_str(&text);
+        out.push('\n');
+        out.push_str(&blocks[idx]);
+        blocks[idx] = out;
+        budget = budget.saturating_sub(cost);
+    }
+}
+
 /// 将 OpenAI 消息数组扁平化为单一文本、系统提示词与当前活跃轮次待上传图片清单。
 ///
 /// 当 `sees = true` 时：
@@ -194,6 +325,25 @@ fn role_of(msg: &Value) -> String {
 /// - 历史更早轮次的图片保留 `[历史图片（早前轮次已发过，本轮未重新附上）]` 不再上传；
 /// - 若 `asked..end` 出现外链或无法解码的图片，置 `has_unuploadable = true`。
 pub fn flatten_messages(messages: &[Value], sees: bool) -> Option<FlattenedMediaChat> {
+    flatten_messages_inner(messages, sees, false, None)
+}
+
+/// 请求路径使用（v5 / v3 共用）：按 `max_window_tokens` 与基础 prompt 大小动态计算预算，
+/// 把最近有限轮次的历史 assistant 思考带入拍平文本，避免跨请求丢失思考连续性。
+pub fn flatten_messages_for_request(
+    messages: &[Value],
+    sees: bool,
+    max_window_tokens: Option<i64>,
+) -> Option<FlattenedMediaChat> {
+    flatten_messages_inner(messages, sees, true, max_window_tokens)
+}
+
+fn flatten_messages_inner(
+    messages: &[Value],
+    sees: bool,
+    include_reasoning: bool,
+    max_window_tokens: Option<i64>,
+) -> Option<FlattenedMediaChat> {
     let mut end = messages.len();
     while end > 0 && role_of(&messages[end - 1]) == "assistant" {
         end -= 1;
@@ -236,6 +386,7 @@ pub fn flatten_messages(messages: &[Value], sees: bool) -> Option<FlattenedMedia
     let mut has_unuploadable = false;
     let mut blocks: Vec<String> = Vec::new();
     let mut system: Vec<String> = Vec::new();
+    let mut reasoning_candidates: Vec<(usize, String)> = Vec::new();
 
     for (at, msg) in messages.iter().enumerate() {
         if !msg.is_object() {
@@ -291,6 +442,11 @@ pub fn flatten_messages(messages: &[Value], sees: bool) -> Option<FlattenedMedia
                     ));
                 }
                 blocks.push(out);
+                if include_reasoning {
+                    if let Some(reasoning) = assistant_reasoning(msg) {
+                        reasoning_candidates.push((blocks.len() - 1, reasoning.to_string()));
+                    }
+                }
             }
             "tool" | "function" => {
                 let id = msg
@@ -320,6 +476,9 @@ pub fn flatten_messages(messages: &[Value], sees: bool) -> Option<FlattenedMedia
 
     if blocks.is_empty() {
         return None;
+    }
+    if include_reasoning {
+        apply_history_reasoning(&mut blocks, &system, reasoning_candidates, max_window_tokens);
     }
     Some(FlattenedMediaChat {
         prompt: blocks.join("\n\n"),
@@ -852,4 +1011,90 @@ mod tests {
         assert_eq!(put_503.code.as_deref(), Some("trae_image_upload_failed"));
         assert_eq!(put_503.message, "Trae 图片直传失败（HTTP 503）");
     }
+
+    #[test]
+    fn assistant_reasoning_prefers_reasoning_content_and_ignores_blank() {
+        let preferred = json!({"role":"assistant","content":"x","reasoning_content":" primary ","reasoning":"alt"});
+        assert_eq!(assistant_reasoning(&preferred), Some("primary"));
+        let fallback = json!({"role":"assistant","reasoning_content":"   ","reasoning":"alt"});
+        assert_eq!(assistant_reasoning(&fallback), Some("alt"));
+        let blank = json!({"role":"assistant","reasoning_content":"   "});
+        assert_eq!(assistant_reasoning(&blank), None);
+    }
+
+    #[test]
+    fn history_reasoning_budget_scales_and_never_exceeds_headroom() {
+        assert_eq!(history_reasoning_budget(0, Some(1_000_000)), MIN_HISTORY_REASONING_BYTES);
+        assert_eq!(history_reasoning_budget(1_000_000, Some(1_000_000)), 250_000);
+        assert_eq!(history_reasoning_budget(1_950_000, Some(1_000_000)), 0);
+        assert_eq!(history_reasoning_budget(4 * 1024 * 1024, None), MAX_HISTORY_REASONING_BYTES);
+    }
+
+    #[test]
+    fn request_flatten_includes_history_reasoning_while_probe_path_does_not() {
+        let messages = vec![
+            json!({"role":"system","content":"sys"}),
+            json!({"role":"user","content":"q0"}),
+            json!({"role":"assistant","content":"answer0","reasoning_content":"THINK-ZERO","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call_1","content":"result"}),
+            json!({"role":"assistant","content":"answer1","reasoning":"THINK-ONE-FALLBACK"}),
+            json!({"role":"user","content":"q1"}),
+        ];
+        let flat = flatten_messages_for_request(&messages, false, Some(1_000_000)).unwrap();
+        assert!(flat.prompt.contains("THINK-ZERO"));
+        assert!(flat.prompt.contains("THINK-ONE-FALLBACK"));
+        assert!(flat.prompt.contains("answer0"));
+        assert!(flat.prompt.contains("[Assistant called tool read"));
+        assert!(flat.prompt.contains(INTERNAL_REASONING_LABEL));
+        let probe = flatten_messages(&messages, false).unwrap();
+        assert!(!probe.prompt.contains("THINK-ZERO"));
+        assert!(!probe.prompt.contains("THINK-ONE-FALLBACK"));
+    }
+
+    #[test]
+    fn history_reasoning_truncates_per_turn_but_keeps_head_and_tail() {
+        let mut long = String::from("HEAD-");
+        long.push_str(&"x".repeat(MAX_REASONING_TURN_BYTES + 1024));
+        long.push_str("--TAIL");
+        let messages = vec![
+            json!({"role":"user","content":"q"}),
+            json!({"role":"assistant","content":"a","reasoning_content":long}),
+            json!({"role":"user","content":"q2"}),
+        ];
+        let flat = flatten_messages_for_request(&messages, false, Some(1_000_000)).unwrap();
+        assert!(flat.prompt.contains("HEAD-"));
+        assert!(flat.prompt.contains("--TAIL"));
+        assert!(flat.prompt.contains(REASONING_TRUNCATION_MARKER));
+        assert!(!flat.prompt.contains(&"x".repeat(MAX_REASONING_TURN_BYTES)));
+    }
+
+    #[test]
+    fn history_reasoning_keeps_only_recent_max_turns() {
+        let mut messages = vec![json!({"role":"user","content":"start"})];
+        for i in 0..(MAX_REASONING_TURNS + 3) {
+            messages.push(json!({"role":"assistant","reasoning_content":format!("TURN-{i:02}-THINK")}));
+            messages.push(json!({"role":"user","content":format!("u{i}")}));
+        }
+        let flat = flatten_messages_for_request(&messages, false, Some(1_000_000)).unwrap();
+        let newest = MAX_REASONING_TURNS + 2;
+        assert!(flat.prompt.contains(&format!("TURN-{newest:02}-THINK")));
+        let oldest_kept = newest + 1 - MAX_REASONING_TURNS;
+        assert!(flat.prompt.contains(&format!("TURN-{oldest_kept:02}-THINK")));
+        for old in 0..oldest_kept {
+            assert!(!flat.prompt.contains(&format!("TURN-{old:02}-THINK")));
+        }
+    }
+
+    #[test]
+    fn history_reasoning_strips_embedded_label() {
+        let messages = vec![
+            json!({"role":"user","content":"q"}),
+            json!({"role":"assistant","content":"a","reasoning_content":format!("before {INTERNAL_REASONING_LABEL} after")}),
+            json!({"role":"user","content":"q2"}),
+        ];
+        let flat = flatten_messages_for_request(&messages, false, Some(1_000_000)).unwrap();
+        assert_eq!(flat.prompt.matches(INTERNAL_REASONING_LABEL).count(), 1);
+        assert!(flat.prompt.contains("before  after"));
+    }
+
 }

@@ -103,10 +103,6 @@ struct RoundResult {
     truncated_text_call: bool,
 }
 
-fn has_at_least_chars(text: &str, min: usize) -> bool {
-    text.len() >= min && text.chars().nth(min - 1).is_some()
-}
-
 fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
@@ -152,7 +148,6 @@ pub struct V5Runner<'a, S: StreamSink> {
     said_text: bool,
     reasoning_buf: String,
     reasoning_chars: usize,
-    last_reasoning: String,
     last_keepalive: Option<i64>,
     context_id: String,
     history_ids: Vec<String>,
@@ -186,7 +181,6 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
             said_text: false,
             reasoning_buf: String::new(),
             reasoning_chars: 0,
-            last_reasoning: String::new(),
             last_keepalive: None,
             context_id: String::new(),
             history_ids: Vec::new(),
@@ -255,28 +249,25 @@ impl<'a, S: StreamSink> V5Runner<'a, S> {
 
     fn dedup_reasoning(&mut self, incoming: &str) -> Result<String> {
         if incoming.is_empty() {
-            self.last_reasoning.clear();
             return Ok(String::new());
         }
         if incoming.len() > MAX_REASONING_BUFFER {
             return Err(Error::http(502, "Trae v5 思考流超过受控缓冲大小"));
         }
-        let duplicate = (incoming == self.last_reasoning && has_at_least_chars(incoming, 8))
-            || (self.reasoning_chars >= 16
-                && has_at_least_chars(incoming, 16)
-                && self.reasoning_buf.ends_with(incoming));
-        self.last_reasoning.clear();
-        self.last_reasoning.push_str(incoming);
-        if duplicate {
-            return Ok(String::new());
-        }
-        let delta = if self.reasoning_chars >= 16 {
-            incoming
-                .strip_prefix(self.reasoning_buf.as_str())
-                .unwrap_or(incoming)
+        // 只处理真正的累计快照：已累计足够长（>=16 字符）且 incoming 以整个已累计缓冲为前缀。
+        // 完全等于累计缓冲 → 整段重发，返回空；更长 → 只发送新增后缀；
+        // 其它任何情况都按普通 delta 原样透传，不再用“等于上一块(>=8字符)”或
+        // “累计尾部后缀(>=16字符)”猜测重复，避免误删模型合法的重复思考。
+        let delta = if self.reasoning_chars >= 16
+            && incoming.starts_with(self.reasoning_buf.as_str())
+        {
+            &incoming[self.reasoning_buf.len()..]
         } else {
             incoming
         };
+        if delta.is_empty() {
+            return Ok(String::new());
+        }
         if self.reasoning_buf.len().saturating_add(delta.len()) > MAX_REASONING_BUFFER {
             return Err(Error::http(502, "Trae v5 思考流超过受控缓冲大小"));
         }
@@ -1348,4 +1339,31 @@ mod tests {
             .expect_err("history 后持续 95s 仅 progress_notice 应触发 stall");
         assert_eq!(err.code.as_deref(), Some("trae_v5_stall"));
     }
+
+    #[test]
+    fn dedup_reasoning_preserves_legitimate_repeats_and_dedups_only_cumulative_snapshots() {
+        let declared = HashSet::new();
+        let ctx = dummy_ctx();
+        let mut runner = V5Runner::new(MockSink::default(), "m", "u", &declared, &[], &ctx).unwrap();
+        let repeated = "这是一段合法重复的思考内容";
+        assert_eq!(runner.dedup_reasoning(repeated).unwrap(), repeated);
+        assert_eq!(runner.dedup_reasoning(repeated).unwrap(), repeated, "连续相同 >=8 字符不得被丢弃");
+
+        let supplied = runner.dedup_reasoning("").unwrap();
+        assert_eq!(supplied, "");
+        let mut runner2 = V5Runner::new(MockSink::default(), "m", "u", &declared, &[], &ctx).unwrap();
+        let head = "0123456789abcdefghij";
+        assert_eq!(runner2.dedup_reasoning(head).unwrap(), head);
+        let suffix = &head[4..];
+        assert_eq!(suffix.chars().count(), 16);
+        assert_eq!(runner2.dedup_reasoning(suffix).unwrap(), suffix, "累计尾部重复 >=16 字符不得被丢弃");
+
+        let mut runner3 = V5Runner::new(MockSink::default(), "m", "u", &declared, &[], &ctx).unwrap();
+        let base = "0123456789abcdef";
+        assert_eq!(runner3.dedup_reasoning(base).unwrap(), base);
+        let snapshot = format!("{base}延伸思考");
+        assert_eq!(runner3.dedup_reasoning(&snapshot).unwrap(), "延伸思考", "累计快照扩展只发后缀");
+        assert_eq!(runner3.dedup_reasoning(&snapshot).unwrap(), "", "整段快照重发应去重");
+    }
+
 }
